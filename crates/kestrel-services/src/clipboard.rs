@@ -494,14 +494,18 @@ pub fn plain_text(text: &str) -> Zeroizing<String> {
     output
 }
 
+/// Trailing spaces that end a line in Markdown without ending the paragraph.
+const MARKDOWN_HARD_BREAK: usize = 2;
+
 /// The left margin, in spaces, of text copied from a terminal window, which
 /// pads every row but the last with spaces to the window's width. `None` when
 /// `text` lacks that shape: at least two rows but the last of one display
-/// width, at least half of them ending in padding, and a last row no wider.
+/// width, at least half of them ending in padding, one padded wider than a
+/// Markdown hard break, and a last row no wider.
 fn terminal_margin(text: &str) -> Option<usize> {
     let mut rows = text.strip_suffix('\n').unwrap_or(text).split('\n');
     let last = rows.next_back()?;
-    let (mut width, mut full, mut padded) = (0, 0, 0);
+    let (mut width, mut full, mut padded, mut widest_padding) = (0, 0, 0, 0);
     for row in rows {
         let cells = row.width();
         if full > 0 && cells != width {
@@ -509,9 +513,16 @@ fn terminal_margin(text: &str) -> Option<usize> {
         }
         width = cells;
         full += 1;
-        padded += usize::from(row.ends_with(' '));
+        let padding = row.len() - row.trim_end_matches(' ').len();
+        padded += usize::from(padding > 0);
+        widest_padding = widest_padding.max(padding);
     }
-    if full < 2 || width < MIN_TERMINAL_COLUMNS || padded * 2 < full || last.width() > width {
+    if full < 2
+        || width < MIN_TERMINAL_COLUMNS
+        || padded * 2 < full
+        || widest_padding <= MARKDOWN_HARD_BREAK
+        || last.width() > width
+    {
         return None;
     }
     let margin = text
@@ -3841,6 +3852,10 @@ mod tests {
                 "    def f():\n        return 1",
             ),
             ("one  \ntwo  \nend", "one  \ntwo  \nend"),
+            (
+                "This is a long enough first line.  \nThis is a long enough other line.  \nEnd",
+                "This is a long enough first line.  \nThis is a long enough other line.  \nEnd",
+            ),
         ] {
             assert_eq!(plain_text(input).as_str(), expected, "{input:?}");
         }
