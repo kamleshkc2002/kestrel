@@ -25,6 +25,7 @@ use kestrel_platform::clipboard::{
 use kestrel_platform::pin_store::{self, PinStoreError, SavedPin};
 use kestrel_platform::secret_service::{PinKeyError, PinKeyStore};
 use kestrel_platform::snippets::InsertionBackend;
+use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use crate::clipboard_pins::{PIN_RETRY_INTERVAL, PinPersistence};
@@ -435,88 +436,91 @@ fn has_long_mixed_token(text: &str) -> bool {
     run >= 48 && has_digit && has_upper && has_lower
 }
 
-/// The plain-text paste form: ANSI escapes removed, line endings as `\n`, no
-/// trailing spaces on any line, no shared indentation, and at most one blank
-/// line between paragraphs.
+/// Narrowest window a terminal copy is recognised from, so short text that
+/// happens to have rows of equal length keeps its trailing spaces.
+const MIN_TERMINAL_COLUMNS: usize = 20;
+
+/// Removes ANSI escape sequences and trailing whitespace for plain-text pasting,
+/// and the padding a terminal adds to text copied from its window.
 pub fn plain_text(text: &str) -> Zeroizing<String> {
     let bytes = text.as_bytes();
-    let mut clean = Zeroizing::new(String::with_capacity(text.len()));
+    let mut output = Zeroizing::new(String::with_capacity(text.len()));
     let mut index = 0;
     while index < bytes.len() {
-        match bytes[index] {
-            0x1b => {
-                index += 1;
-                match bytes.get(index) {
-                    Some(b'[') => {
-                        index += 1;
-                        while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
-                            index += 1;
-                        }
+        if bytes[index] == 0x1b {
+            index += 1;
+            match bytes.get(index) {
+                Some(b'[') => {
+                    index += 1;
+                    while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
                         index += 1;
                     }
-                    Some(b']') => {
-                        index += 1;
-                        while index < bytes.len() && bytes[index] != 0x07 && bytes[index] != 0x1b {
-                            index += 1;
-                        }
-                        if bytes.get(index) == Some(&0x1b) {
-                            index += 1;
-                        }
-                        index += 1;
-                    }
-                    _ => {}
-                }
-            }
-            b'\r' => {
-                clean.push('\n');
-                index += 1;
-                if bytes.get(index) == Some(&b'\n') {
                     index += 1;
                 }
+                Some(b']') => {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != 0x07 && bytes[index] != 0x1b {
+                        index += 1;
+                    }
+                    if bytes.get(index) == Some(&0x1b) {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                _ => {}
             }
-            _ => {
-                let character = text[index..].chars().next().unwrap_or_default();
-                clean.push(character);
-                index += character.len_utf8();
-            }
-        }
-    }
-    let mut indent: Option<&str> = None;
-    for line in clean.split('\n').map(str::trim_end) {
-        if line.is_empty() {
             continue;
         }
-        let lead = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-        indent = Some(match indent {
-            None => lead,
-            Some(shared) => {
-                let common = shared
-                    .bytes()
-                    .zip(lead.bytes())
-                    .take_while(|(left, right)| left == right)
-                    .count();
-                &shared[..common]
-            }
-        });
+        let character = text[index..].chars().next().unwrap_or_default();
+        output.push(character);
+        index += character.len_utf8();
     }
-    let indent = indent.map_or(0, str::len);
-    let mut output = Zeroizing::new(String::with_capacity(clean.len()));
-    let mut blank_before = false;
-    for line in clean.split('\n').map(str::trim_end) {
-        if line.is_empty() {
-            blank_before = !output.is_empty();
-            continue;
-        }
-        if !output.is_empty() {
-            output.push('\n');
-            if blank_before {
-                output.push('\n');
+    if let Some(margin) = terminal_margin(&output) {
+        let mut unpadded = Zeroizing::new(String::with_capacity(output.len()));
+        let rows = output
+            .split('\n')
+            .map(|row| row.trim_end_matches(' '))
+            .skip_while(|row| row.is_empty());
+        for (index, row) in rows.enumerate() {
+            if index > 0 {
+                unpadded.push('\n');
             }
+            unpadded.push_str(row.get(margin..).unwrap_or_default());
         }
-        blank_before = false;
-        output.push_str(&line[indent..]);
+        output = unpadded;
     }
+    let kept = output.trim_end().len();
+    output.truncate(kept);
     output
+}
+
+/// The left margin, in spaces, of text copied from a terminal window, which
+/// pads every row but the last with spaces to the window's width. `None` when
+/// `text` lacks that shape: at least two rows but the last of one display
+/// width, at least half of them ending in padding, and a last row no wider.
+fn terminal_margin(text: &str) -> Option<usize> {
+    let mut rows = text.strip_suffix('\n').unwrap_or(text).split('\n');
+    let last = rows.next_back()?;
+    let (mut width, mut full, mut padded) = (0, 0, 0);
+    for row in rows {
+        let cells = row.width();
+        if full > 0 && cells != width {
+            return None;
+        }
+        width = cells;
+        full += 1;
+        padded += usize::from(row.ends_with(' '));
+    }
+    if full < 2 || width < MIN_TERMINAL_COLUMNS || padded * 2 < full || last.width() > width {
+        return None;
+    }
+    let margin = text
+        .split('\n')
+        .map(|row| row.trim_end_matches(' '))
+        .filter(|row| !row.is_empty())
+        .map(|row| row.len() - row.trim_start_matches(' ').len())
+        .min();
+    Some(margin.unwrap_or(0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3807,20 +3811,36 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_strips_escape_sequences_and_padding() {
+    fn plain_text_strips_escape_sequences_and_terminal_padding() {
         for (input, expected) in [
             ("\u{1b}[31mred\u{1b}[0m text  \n\n", "red text"),
             ("\u{1b}]0;title\u{7}body", "body"),
             ("no escapes", "no escapes"),
             ("µnicode ✓  ", "µnicode ✓"),
             (
-                "\r\n\r\n  Title \u{a0}\r\n\r\n\r\n\r\n  Body line\t\r\n    indented\r\n\r\n",
-                "Title\n\nBody line\n  indented",
+                concat!(
+                    "                        \n",
+                    " Hey everyone!          \n",
+                    "                        \n",
+                    " - one item that wraps I\n",
+                    "   onto the next row.   \n",
+                    " \u{1b}[1mBye\u{1b}[0m\n",
+                ),
+                "Hey everyone!\n\n- one item that wraps I\n  onto the next row.\nBye",
             ),
-            ("    let x = 1;   ", "let x = 1;"),
-            ("\tfirst\n\n\n\tsecond\rthird", "\tfirst\n\n\tsecond\nthird"),
-            ("one\n\ntwo", "one\n\ntwo"),
-            (" \n\t\n", ""),
+            (
+                concat!(
+                    "  漢字 漢字             \n",
+                    "  wide cells pad less   \n",
+                    "  end                   ",
+                ),
+                "漢字 漢字\nwide cells pad less\nend",
+            ),
+            (
+                "    def f():\n        return 1  \n",
+                "    def f():\n        return 1",
+            ),
+            ("one  \ntwo  \nend", "one  \ntwo  \nend"),
         ] {
             assert_eq!(plain_text(input).as_str(), expected, "{input:?}");
         }

@@ -6,4 +6,4 @@
 
 [[change]]
 feature = "clipboard.history"
-text = "Pasting an entry as plain text drops the extra blank lines, trailing spaces, and shared indentation that web pages and documents add to copied text."
+text = "Pasting an entry as plain text drops the spaces, left margin, and leading blank rows that a terminal adds to text copied from its window."
