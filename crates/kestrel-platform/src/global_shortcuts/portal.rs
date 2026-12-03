@@ -651,7 +651,7 @@ mod tests {
 
     #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
     impl FakePortal {
-        fn create_session(
+        async fn create_session(
             &self,
             options: HashMap<String, OwnedValue>,
             #[zbus(connection)] connection: &zbus::Connection,
@@ -676,18 +676,16 @@ mod tests {
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             let response_emitter = SignalEmitter::new(connection, path)
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-            zbus::block_on(response_emitter.emit(
-                REQUEST_INTERFACE,
-                RESPONSE_MEMBER,
-                &(0u32, results),
-            ))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            response_emitter
+                .emit(REQUEST_INTERFACE, RESPONSE_MEMBER, &(0u32, results))
+                .await
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             let _ = emitter;
             Ok(request_path)
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn bind_shortcuts(
+        async fn bind_shortcuts(
             &self,
             session: OwnedObjectPath,
             shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
@@ -742,12 +740,10 @@ mod tests {
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             let mut results = HashMap::new();
             results.insert("shortcuts".to_owned(), returned_value);
-            zbus::block_on(response_emitter.emit(
-                REQUEST_INTERFACE,
-                RESPONSE_MEMBER,
-                &(code, results),
-            ))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            response_emitter
+                .emit(REQUEST_INTERFACE, RESPONSE_MEMBER, &(code, results))
+                .await
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             if code == 0 {
                 let activated = (
                     session,
@@ -755,7 +751,9 @@ mod tests {
                     1u64,
                     HashMap::<String, OwnedValue>::new(),
                 );
-                zbus::block_on(emitter.emit(GLOBAL_INTERFACE, ACTIVATED_MEMBER, &activated))
+                emitter
+                    .emit(GLOBAL_INTERFACE, ACTIVATED_MEMBER, &activated)
+                    .await
                     .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             }
             Ok(request_path)
