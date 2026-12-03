@@ -21,12 +21,13 @@ pub(crate) struct PrivateBus {
 
 impl PrivateBus {
     /// Starts a bus on which a connection owning `name` serves what `serve`
-    /// adds; `None` when `dbus-daemon` is missing.
+    /// adds; `None` when `dbus-daemon` is missing. The bus owns the daemon
+    /// from the moment it spawns, so a start that fails part-way stops it.
     pub(crate) fn start(
         name: &'static str,
         serve: impl FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send + 'static,
     ) -> Option<Self> {
-        let Ok(mut daemon) = Command::new("dbus-daemon")
+        let Ok(daemon) = Command::new("dbus-daemon")
             .args(["--session", "--print-address", "--nofork"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -35,16 +36,20 @@ impl PrivateBus {
             eprintln!("skipping: dbus-daemon is not available");
             return None;
         };
-        let mut address = String::new();
-        BufReader::new(daemon.stdout.take().expect("piped stdout"))
-            .read_line(&mut address)
+        let mut bus = Self {
+            address: String::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            daemon,
+            thread: None,
+        };
+        BufReader::new(bus.daemon.stdout.take().expect("piped stdout"))
+            .read_line(&mut bus.address)
             .expect("read the private bus address");
-        let address = address.trim().to_owned();
-        assert!(!address.is_empty(), "dbus-daemon printed an address");
-        let stop = Arc::new(AtomicBool::new(false));
+        bus.address.truncate(bus.address.trim_end().len());
+        assert!(!bus.address.is_empty(), "dbus-daemon printed an address");
         let (ready_tx, ready_rx) = mpsc::channel();
-        let worker_address = address.clone();
-        let worker_stop = Arc::clone(&stop);
+        let worker_address = bus.address.clone();
+        let worker_stop = Arc::clone(&bus.stop);
         let serve: Serve = Box::new(serve);
         let thread = thread::Builder::new()
             .name("kestrel-test-bus".to_owned())
@@ -67,16 +72,12 @@ impl PrivateBus {
                 let _ = connection.close();
             })
             .expect("spawn the fake service");
+        bus.thread = Some(thread);
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("fake service starts")
             .expect("fake service owns its name");
-        Some(Self {
-            address,
-            stop,
-            daemon,
-            thread: Some(thread),
-        })
+        Some(bus)
     }
 }
 
