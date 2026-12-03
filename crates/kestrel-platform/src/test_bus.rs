@@ -27,6 +27,15 @@ impl PrivateBus {
         name: &'static str,
         serve: impl FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send + 'static,
     ) -> Option<Self> {
+        Self::start_observed(name, serve, |_| {})
+    }
+
+    /// [`Self::start`], handing `spawned` the daemon's process ID once it runs.
+    fn start_observed(
+        name: &'static str,
+        serve: impl FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send + 'static,
+        spawned: impl FnOnce(u32),
+    ) -> Option<Self> {
         let Ok(daemon) = Command::new("dbus-daemon")
             .args(["--session", "--print-address", "--nofork"])
             .stdout(Stdio::piped())
@@ -36,6 +45,7 @@ impl PrivateBus {
             eprintln!("skipping: dbus-daemon is not available");
             return None;
         };
+        spawned(daemon.id());
         let mut bus = Self {
             address: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -89,5 +99,34 @@ impl Drop for PrivateBus {
         }
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_fake_service_that_cannot_start_stops_its_daemon() {
+        let pid = Arc::new(AtomicU32::new(0));
+        let observed = Arc::clone(&pid);
+        let start = std::panic::catch_unwind(move || {
+            PrivateBus::start_observed(
+                "org.example.Unavailable",
+                |_| Err(zbus::Error::Failure("forced start failure".to_owned())),
+                move |spawned| observed.store(spawned, Ordering::Release),
+            )
+        });
+        let pid = pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return; // dbus-daemon is missing, so nothing was spawned.
+        }
+        assert!(start.is_err(), "a service that cannot start fails the test");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the daemon is stopped and reaped"
+        );
     }
 }
