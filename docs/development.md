@@ -267,6 +267,18 @@ cargo build --workspace --all-targets
 cargo test --workspace --all-targets
 ```
 
+To run part of the suite, filter the workspace run instead of selecting one
+package, so every crate builds with the features CI and the released app use:
+
+```bash
+cargo test --workspace --all-targets global_shortcuts::
+```
+
+`cargo test -p <crate>` resolves features for that crate alone, so a
+dependency can compile differently than it does in CI. Tests that need a tool
+the machine lacks (Xvfb, dbus-daemon, GStreamer, a PulseAudio server) print
+`skipping: …` and pass; add `-- --nocapture` to see which ones skipped.
+
 Incremental compilation is off for the `dev` and `test` profiles to keep
 `target/` small; set `CARGO_INCREMENTAL=1` to turn it on for one command.
 

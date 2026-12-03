@@ -72,11 +72,11 @@ cargo test --workspace --all-targets
 
 Debug builds run as `io.github.kamleshkc2002.Kestrel.Devel` ("Kestrel (Development)") with `kestrel-devel` config/data folders (`kestrel_core::DEVELOPMENT_BUILD`), so `cargo run` never forwards to or shares state with the user's installed release. `bash scripts/install-local.sh` installs a release build from the checkout to `~/.local`.
 
-Focused examples:
+Focused examples filter the workspace run rather than selecting a package, so dependencies build with the same features as CI and the shipped app (`cargo test -p <crate>` resolves features for that crate alone, which can change what a dependency compiles to):
 
 ```bash
-cargo test -p kestrel-services
-cargo test -p kestrel-services clipboard::tests::stop_releases_owned_selection_and_joins_worker -- --exact
+cargo test --workspace --all-targets clipboard::
+cargo test --workspace --all-targets clipboard::tests::stop_releases_owned_selection_and_joins_worker -- --exact
 ```
 
 AppImage preview:
@@ -145,6 +145,7 @@ The packaging script performs a locked release build and writes `dist/Kestrel-<v
 - Cover new code by extending or adjusting an existing test of the same behaviour (a new table case, an extra assertion, a wider fixture) before adding a test; add a new test only when none fits.
 - Use trait fakes, queued deterministic samples, and `tempfile::TempDir` for `/proc`/`/sys` fixtures. Explicitly stop threaded services so workers join.
 - Ordinary tests must tolerate unavailable desktop, audio, clipboard, and logind services. Do not assume a particular session backend.
+- A test that returns early because a tool is missing (Xvfb, dbus-daemon, GStreamer, a PulseAudio server) counts as passed. Print `skipping: <reason>` when it does, and when checking a change that such a test covers, confirm it ran with `-- --nocapture`.
 - `cargo test --workspace --all-targets` does not prove production clipboard ownership lifecycle; that integration test is environment-gated.
 - Run isolated clipboard QA with:
 
