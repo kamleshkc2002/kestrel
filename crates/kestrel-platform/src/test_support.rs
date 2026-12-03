@@ -1,8 +1,8 @@
 //! Helpers for tests that need a tool or service the machine may lack.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -23,6 +23,31 @@ pub fn skip(reason: &str) {
     eprintln!("skipping: {reason}");
 }
 
+/// Attempts at a fresh private directory before giving up.
+const PRIVATE_ROOT_ATTEMPTS: usize = 100;
+
+/// Creates the first of `candidates` under `base` that does not exist yet, as
+/// a new directory only this user can enter. Each attempt is one `mkdir`, so
+/// an existing directory, file, or symlink of that name is never reused, and
+/// the caller owns exactly what was created.
+fn create_private_root(
+    base: &Path,
+    candidates: impl IntoIterator<Item = String>,
+) -> io::Result<PathBuf> {
+    for name in candidates.into_iter().take(PRIVATE_ROOT_ATTEMPTS) {
+        let root = base.join(name);
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => return Ok(root),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "every candidate private directory already exists",
+    ))
+}
+
 /// A throwaway `gnome-keyring-daemon` on its own `dbus-daemon`. Both run with
 /// a cleared environment whose home, runtime, data, and config directories sit
 /// in one temporary directory, so a test never reaches the user's session bus
@@ -36,22 +61,27 @@ pub struct PrivateKeyring {
 impl PrivateKeyring {
     /// Starts the daemons with an unlocked default `login` collection; `None`,
     /// through [`skip`], when either daemon is not installed. The keyring owns
-    /// each daemon from the moment it spawns, so a start that fails part-way
-    /// stops them and removes the directory.
+    /// its newly created directory and each daemon from the moment it spawns,
+    /// so a start that fails part-way stops them and removes only that
+    /// directory.
     pub fn start() -> Option<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let process = std::process::id();
+        let directory = create_private_root(
+            &std::env::temp_dir(),
+            std::iter::repeat_with(|| {
+                let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+                format!("kestrel-keyring-{process}-{serial}")
+            }),
+        )
+        .expect("create the private keyring directory");
         let mut keyring = Self {
             address: String::new(),
-            directory: std::env::temp_dir().join(format!(
-                "kestrel-keyring-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )),
+            directory,
             daemons: Vec::new(),
         };
         for name in ["home", "run", "data", "config"] {
             std::fs::DirBuilder::new()
-                .recursive(true)
                 .mode(0o700)
                 .create(keyring.directory.join(name))
                 .expect("create the private keyring directories");
@@ -151,5 +181,51 @@ impl Drop for PrivateKeyring {
             let _ = daemon.wait();
         }
         let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_private_root;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_private_root_never_reuses_or_removes_an_existing_path() {
+        let base = tempfile::TempDir::new().expect("temporary directory");
+        let outside = tempfile::TempDir::new().expect("temporary directory");
+        std::fs::create_dir(base.path().join("taken")).expect("existing directory");
+        std::fs::write(base.path().join("taken/kept"), b"data").expect("existing file");
+        std::os::unix::fs::symlink(outside.path(), base.path().join("linked"))
+            .expect("existing symlink");
+
+        let root =
+            create_private_root(base.path(), ["taken", "linked", "fresh"].map(str::to_owned))
+                .expect("the first free name is created");
+
+        assert_eq!(root, base.path().join("fresh"));
+        assert_eq!(
+            std::fs::metadata(&root)
+                .expect("created")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read(base.path().join("taken/kept")).expect("untouched"),
+            b"data"
+        );
+        assert!(
+            std::fs::symlink_metadata(base.path().join("linked"))
+                .expect("untouched")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            create_private_root(base.path(), ["taken", "linked"].map(str::to_owned))
+                .expect_err("no free name")
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
     }
 }
