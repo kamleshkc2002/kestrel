@@ -4,8 +4,8 @@ use super::widgets::{icon_button, plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, gio};
-use kestrel::ApplicationCommand;
 use kestrel::view_model::ShelfItemViewModel;
+use kestrel::{ApplicationCommand, ShelfCommand};
 use kestrel_core::ShelfContent;
 use kestrel_platform::install_handoff::{self, InstallTarget, InstallTargetKind, Provider};
 
@@ -57,7 +57,9 @@ pub(super) fn add_handoff_button(
     let sender = commands.clone();
     let path = path.clone();
     button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::InstallHandoff { path: path.clone() });
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::InstallHandoff {
+            path: path.clone(),
+        }));
     });
     row.add_suffix(&button);
 }
@@ -105,7 +107,10 @@ pub(super) fn install_entry_row(commands: &Sender<ApplicationCommand>) -> adw::A
         let commands = commands.clone();
         dialog.open(Some(&window), gio::Cancellable::NONE, move |result| {
             if let Some(path) = result.ok().and_then(|file| file.path()) {
-                let _ = commands.try_send(ApplicationCommand::InstallHandoff { path });
+                let _ =
+                    commands.try_send(ApplicationCommand::Shelf(ShelfCommand::InstallHandoff {
+                        path,
+                    }));
             }
         });
     });
@@ -157,10 +162,12 @@ pub(crate) fn present_handoff(
     dialog.connect_response(None, move |dialog, response| {
         dialog.close();
         if response == "open" {
-            let _ = commands.try_send(ApplicationCommand::ConfirmInstallHandoff {
-                target: target.clone(),
-                provider: provider.clone(),
-            });
+            let _ = commands.try_send(ApplicationCommand::Shelf(
+                ShelfCommand::ConfirmInstallHandoff {
+                    target: target.clone(),
+                    provider: provider.clone(),
+                },
+            ));
         }
     });
     dialog.present(parent);

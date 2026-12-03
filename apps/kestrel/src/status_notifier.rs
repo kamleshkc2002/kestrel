@@ -1,6 +1,6 @@
 use crate::{
     ApplicationCommand, ApplicationViewModel, FocusTarget, KeepAwakeStamp, QuickToggleId,
-    QuickToggleViewModel, RecordingRequest, RecordingViewModel,
+    QuickToggleViewModel, RecordingRequest, RecordingViewModel, ShelfCommand,
     tray_icon::{application_icons as application_icon_pixmaps, readout_icon},
 };
 use async_channel::Sender;
@@ -661,7 +661,7 @@ impl Tray for KestrelTray {
                     label: "Shelf".to_owned(),
                     icon_name: "folder-symbolic".to_owned(),
                     activate: Box::new(move |_: &mut Self| {
-                        send_present(&sender, ApplicationCommand::OpenShelfFloat)
+                        send_present(&sender, ApplicationCommand::Shelf(ShelfCommand::OpenFloat))
                     }),
                     ..StandardItem::default()
                 }

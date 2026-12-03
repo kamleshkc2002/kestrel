@@ -482,6 +482,53 @@ pub enum ProcessRequest {
     },
 }
 
+/// Shelf entries, the floating shelf, and the install handoff for dropped files.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShelfCommand {
+    /// Adds dropped or pasted content to the shelf.
+    Add(kestrel_services::shelf::ShelfInput),
+    /// Adds the current clipboard text, link, or files.
+    AddClipboard,
+    Remove(u64),
+    Pin(u64, bool),
+    Clear {
+        include_pinned: bool,
+    },
+    /// Copies one entry through the window's clipboard.
+    Copy(u64),
+    /// Opens one image entry, or an image file entry, in the capture editor.
+    EditImage(u64),
+    /// Classifies a package or disk-image file and offers its default app.
+    InstallHandoff {
+        path: std::path::PathBuf,
+    },
+    /// Launches the confirmed app with the classified file.
+    ConfirmInstallHandoff {
+        target: kestrel_platform::install_handoff::InstallTarget,
+        provider: kestrel_platform::install_handoff::Provider,
+    },
+    /// Keeps entries in a private file across restarts.
+    SetKeep(bool),
+    /// Adds every new screenshot to the shelf.
+    SetAddScreenshots(bool),
+    /// Moves one file entry into a folder the dialog confirmed.
+    Move {
+        id: u64,
+        dest_dir: std::path::PathBuf,
+        expected: kestrel_platform::file_actions::FileIdentity,
+    },
+    /// Renames one file entry after the dialog confirmed its identity.
+    Rename {
+        id: u64,
+        new_name: String,
+        expected: kestrel_platform::file_actions::FileIdentity,
+    },
+    /// Shows one file entry in the file manager, or opens its folder.
+    Reveal(u64),
+    /// Opens the floating shelf without closing it when it is already open.
+    OpenFloat,
+}
+
 /// Scratchpad tab and editor actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScratchpadCommand {
@@ -710,54 +757,14 @@ pub enum ApplicationCommand {
     SetSnippetProvider(SnippetProviderPreference),
     /// Scratchpad tab and editor actions.
     Scratchpad(ScratchpadCommand),
-    /// Adds dropped or pasted content to the shelf.
-    AddToShelf(kestrel_services::shelf::ShelfInput),
-    /// Adds the current clipboard text, link, or files.
-    AddClipboardToShelf,
-    RemoveShelfItem(u64),
-    PinShelfItem(u64, bool),
-    ClearShelf {
-        include_pinned: bool,
-    },
-    /// Copies one entry through the window's clipboard.
-    CopyShelfItem(u64),
-    /// Opens one image entry, or an image file entry, in the capture editor.
-    EditShelfImage(u64),
-    /// Classifies a package or disk-image file and offers its default app.
-    InstallHandoff {
-        path: std::path::PathBuf,
-    },
-    /// Launches the confirmed app with the classified file.
-    ConfirmInstallHandoff {
-        target: kestrel_platform::install_handoff::InstallTarget,
-        provider: kestrel_platform::install_handoff::Provider,
-    },
-    /// Keeps entries in a private file across restarts.
-    SetShelfKeep(bool),
-    /// Adds every new screenshot to the shelf.
-    SetShelfAddScreenshots(bool),
-    /// Moves one file entry into a folder the dialog confirmed.
-    ShelfMoveItem {
-        id: u64,
-        dest_dir: std::path::PathBuf,
-        expected: kestrel_platform::file_actions::FileIdentity,
-    },
-    /// Renames one file entry after the dialog confirmed its identity.
-    ShelfRenameItem {
-        id: u64,
-        new_name: String,
-        expected: kestrel_platform::file_actions::FileIdentity,
-    },
-    /// Shows one file entry in the file manager, or opens its folder.
-    ShelfRevealItem(u64),
+    /// Shelf entries, the floating shelf, and the install handoff.
+    Shelf(ShelfCommand),
     /// Saves one clipboard image entry as a bounded PNG.
     ExportClipboardImage {
         entry_id: u64,
         dest: std::path::PathBuf,
         replace: bool,
     },
-    /// Opens the floating shelf without closing it when it is already open.
-    OpenShelfFloat,
     /// Runs the command bar query whose results the window shows.
     CommandQuery(String),
     CommandBar(CommandBarCommand),

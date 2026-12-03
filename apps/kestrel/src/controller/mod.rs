@@ -1,0 +1,5 @@
+//! The GTK controller, one module per feature, mirroring `runtime/`. Each
+//! feature module adds its commands, operations, and handlers to
+//! `ApplicationController` and `ControllerState` in its own `impl` blocks.
+
+pub(crate) mod shelf;

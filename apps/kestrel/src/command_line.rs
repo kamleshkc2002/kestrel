@@ -22,7 +22,7 @@ use kestrel_services::{
 
 use crate::{
     ApplicationCommand, CaptureRequest, FeaturePreset, FocusTarget, RecordingRequest,
-    ScreenToolRequest,
+    ScreenToolRequest, ShelfCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -318,10 +318,10 @@ impl CommandLineAction {
             Self::ScratchpadOpen => ApplicationCommand::Focus(FocusTarget::Scratchpad),
             Self::ShelfOpen => ApplicationCommand::Focus(FocusTarget::ShelfFloat),
             Self::ShelfPage => ApplicationCommand::Focus(FocusTarget::Shelf),
-            Self::ShelfClear => ApplicationCommand::ClearShelf {
+            Self::ShelfClear => ApplicationCommand::Shelf(ShelfCommand::Clear {
                 include_pinned: false,
-            },
-            Self::ShelfAddClipboard => ApplicationCommand::AddClipboardToShelf,
+            }),
+            Self::ShelfAddClipboard => ApplicationCommand::Shelf(ShelfCommand::AddClipboard),
             Self::QuickPaste => ApplicationCommand::Focus(FocusTarget::Clipboard),
             Self::RefreshCapabilities => ApplicationCommand::RefreshCapabilities,
             Self::Quit => ApplicationCommand::Quit,
@@ -606,7 +606,7 @@ mod tests {
         parse_arguments, take_after_exit,
     };
     use crate::FocusTarget;
-    use crate::{ApplicationCommand, FeaturePreset};
+    use crate::{ApplicationCommand, FeaturePreset, ShelfCommand};
 
     fn arguments(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -679,13 +679,13 @@ mod tests {
         );
         assert_eq!(
             CommandLineAction::parse("shelf.clear").map(CommandLineAction::to_command),
-            Ok(ApplicationCommand::ClearShelf {
+            Ok(ApplicationCommand::Shelf(ShelfCommand::Clear {
                 include_pinned: false
-            })
+            }))
         );
         assert_eq!(
             CommandLineAction::parse("shelf.add-clipboard").map(CommandLineAction::to_command),
-            Ok(ApplicationCommand::AddClipboardToShelf)
+            Ok(ApplicationCommand::Shelf(ShelfCommand::AddClipboard))
         );
         assert_eq!(
             CommandLineAction::parse("keep-awake.start-25h"),
