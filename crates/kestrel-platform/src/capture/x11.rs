@@ -343,7 +343,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some((_server, display)) = start_private_server() else {
-            eprintln!("skipping: Xvfb is not available");
+            crate::test_support::skip("Xvfb is not available");
             return;
         };
         let (connection, screen_number) =

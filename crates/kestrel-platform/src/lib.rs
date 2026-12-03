@@ -34,6 +34,8 @@ pub mod speed_test;
 pub mod system_monitor;
 #[cfg(test)]
 mod test_bus;
+#[doc(hidden)]
+pub mod test_support;
 pub mod tray_host;
 pub mod uninstall;
 pub mod update_install;
