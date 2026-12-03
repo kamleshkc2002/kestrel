@@ -25,6 +25,7 @@ use kestrel_platform::clipboard::{
 use kestrel_platform::pin_store::{self, PinStoreError, SavedPin};
 use kestrel_platform::secret_service::{PinKeyError, PinKeyStore};
 use kestrel_platform::snippets::InsertionBackend;
+use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
 
 use crate::clipboard_pins::{PIN_RETRY_INTERVAL, PinPersistence};
@@ -435,10 +436,15 @@ fn has_long_mixed_token(text: &str) -> bool {
     run >= 48 && has_digit && has_upper && has_lower
 }
 
-/// Removes ANSI escape sequences and trailing whitespace for plain-text pasting.
+/// Narrowest window a terminal copy is recognised from, so short text that
+/// happens to have rows of equal length keeps its trailing spaces.
+const MIN_TERMINAL_COLUMNS: usize = 20;
+
+/// Removes ANSI escape sequences and trailing whitespace for plain-text pasting,
+/// and the padding a terminal adds to text copied from its window.
 pub fn plain_text(text: &str) -> Zeroizing<String> {
     let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
+    let mut output = Zeroizing::new(String::with_capacity(text.len()));
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == 0x1b {
@@ -469,8 +475,63 @@ pub fn plain_text(text: &str) -> Zeroizing<String> {
         output.push(character);
         index += character.len_utf8();
     }
-    let trimmed = output.trim_end();
-    Zeroizing::new(trimmed.to_string())
+    if let Some(margin) = terminal_margin(&output) {
+        let mut unpadded = Zeroizing::new(String::with_capacity(output.len()));
+        let rows = output
+            .split('\n')
+            .map(|row| row.trim_end_matches(' '))
+            .skip_while(|row| row.is_empty());
+        for (index, row) in rows.enumerate() {
+            if index > 0 {
+                unpadded.push('\n');
+            }
+            unpadded.push_str(row.get(margin..).unwrap_or_default());
+        }
+        output = unpadded;
+    }
+    let kept = output.trim_end().len();
+    output.truncate(kept);
+    output
+}
+
+/// Trailing spaces that end a line in Markdown without ending the paragraph.
+const MARKDOWN_HARD_BREAK: usize = 2;
+
+/// The left margin, in spaces, of text copied from a terminal window, which
+/// pads every row but the last with spaces to the window's width. `None` when
+/// `text` lacks that shape: at least two rows but the last of one display
+/// width, at least half of them ending in padding, one padded wider than a
+/// Markdown hard break, and a last row no wider.
+fn terminal_margin(text: &str) -> Option<usize> {
+    let mut rows = text.strip_suffix('\n').unwrap_or(text).split('\n');
+    let last = rows.next_back()?;
+    let (mut width, mut full, mut padded, mut widest_padding) = (0, 0, 0, 0);
+    for row in rows {
+        let cells = row.width();
+        if full > 0 && cells != width {
+            return None;
+        }
+        width = cells;
+        full += 1;
+        let padding = row.len() - row.trim_end_matches(' ').len();
+        padded += usize::from(padding > 0);
+        widest_padding = widest_padding.max(padding);
+    }
+    if full < 2
+        || width < MIN_TERMINAL_COLUMNS
+        || padded * 2 < full
+        || widest_padding <= MARKDOWN_HARD_BREAK
+        || last.width() > width
+    {
+        return None;
+    }
+    let margin = text
+        .split('\n')
+        .map(|row| row.trim_end_matches(' '))
+        .filter(|row| !row.is_empty())
+        .map(|row| row.len() - row.trim_start_matches(' ').len())
+        .min();
+    Some(margin.unwrap_or(0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3761,12 +3822,40 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_strips_escape_sequences_and_trailing_whitespace() {
+    fn plain_text_strips_escape_sequences_and_terminal_padding() {
         for (input, expected) in [
             ("\u{1b}[31mred\u{1b}[0m text  \n\n", "red text"),
             ("\u{1b}]0;title\u{7}body", "body"),
             ("no escapes", "no escapes"),
             ("µnicode ✓  ", "µnicode ✓"),
+            (
+                concat!(
+                    "                        \n",
+                    " Hey everyone!          \n",
+                    "                        \n",
+                    " - one item that wraps I\n",
+                    "   onto the next row.   \n",
+                    " \u{1b}[1mBye\u{1b}[0m\n",
+                ),
+                "Hey everyone!\n\n- one item that wraps I\n  onto the next row.\nBye",
+            ),
+            (
+                concat!(
+                    "  漢字 漢字             \n",
+                    "  wide cells pad less   \n",
+                    "  end                   ",
+                ),
+                "漢字 漢字\nwide cells pad less\nend",
+            ),
+            (
+                "    def f():\n        return 1  \n",
+                "    def f():\n        return 1",
+            ),
+            ("one  \ntwo  \nend", "one  \ntwo  \nend"),
+            (
+                "This is a long enough first line.  \nThis is a long enough other line.  \nEnd",
+                "This is a long enough first line.  \nThis is a long enough other line.  \nEnd",
+            ),
         ] {
             assert_eq!(plain_text(input).as_str(), expected, "{input:?}");
         }
