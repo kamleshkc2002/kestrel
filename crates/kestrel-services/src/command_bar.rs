@@ -606,60 +606,116 @@ impl MathParser {
     }
 }
 
-const UNIT_TABLE: [(&str, &str, f64); 29] = [
-    ("mm", "length", 0.001),
-    ("cm", "length", 0.01),
-    ("m", "length", 1.0),
-    ("km", "length", 1000.0),
-    ("in", "length", 0.0254),
-    ("ft", "length", 0.3048),
-    ("yd", "length", 0.9144),
-    ("mi", "length", 1609.344),
-    ("mg", "mass", 0.001),
-    ("g", "mass", 1.0),
-    ("kg", "mass", 1000.0),
-    ("oz", "mass", 28.349523125),
-    ("lb", "mass", 453.59237),
-    ("ml", "volume", 0.001),
-    ("l", "volume", 1.0),
-    ("gal", "volume", 3.785411784),
+/// Each unit's abbreviation, family, size in the family's base unit, and the
+/// other words that name it.
+const UNIT_TABLE: &[(&str, &str, f64, &[&str])] = &[
+    (
+        "mm",
+        "length",
+        0.001,
+        &["millimeter", "millimeters", "millimetre", "millimetres"],
+    ),
+    (
+        "cm",
+        "length",
+        0.01,
+        &["centimeter", "centimeters", "centimetre", "centimetres"],
+    ),
+    ("m", "length", 1.0, &["meter", "meters", "metre", "metres"]),
+    (
+        "km",
+        "length",
+        1000.0,
+        &["kilometer", "kilometers", "kilometre", "kilometres"],
+    ),
+    ("in", "length", 0.0254, &["inch", "inches"]),
+    ("ft", "length", 0.3048, &["foot", "feet"]),
+    ("yd", "length", 0.9144, &["yard", "yards"]),
+    ("mi", "length", 1609.344, &["mile", "miles"]),
+    ("mg", "mass", 0.001, &["milligram", "milligrams"]),
+    ("g", "mass", 1.0, &["gram", "grams"]),
+    (
+        "kg",
+        "mass",
+        1000.0,
+        &["kilogram", "kilograms", "kilo", "kilos"],
+    ),
+    ("oz", "mass", 28.349523125, &["ounce", "ounces"]),
+    ("lb", "mass", 453.59237, &["lbs", "pound", "pounds"]),
+    (
+        "ml",
+        "volume",
+        0.001,
+        &["milliliter", "milliliters", "millilitre", "millilitres"],
+    ),
+    ("l", "volume", 1.0, &["liter", "liters", "litre", "litres"]),
+    ("gal", "volume", 3.785411784, &["gallon", "gallons"]),
     // Decimal and binary byte units are distinct.
-    ("b", "data", 1.0),
-    ("kb", "data", 1000.0),
-    ("mb", "data", 1_000_000.0),
-    ("gb", "data", 1_000_000_000.0),
-    ("kib", "data", 1024.0),
-    ("mib", "data", 1_048_576.0),
-    ("gib", "data", 1_073_741_824.0),
-    ("s", "time", 1.0),
-    ("min", "time", 60.0),
-    ("h", "time", 3600.0),
-    ("day", "time", 86_400.0),
-    ("kmh", "speed", 0.2777777777777778),
-    ("mph", "speed", 0.44704),
+    ("b", "data", 1.0, &["byte", "bytes"]),
+    ("kb", "data", 1000.0, &["kilobyte", "kilobytes"]),
+    ("mb", "data", 1_000_000.0, &["megabyte", "megabytes"]),
+    ("gb", "data", 1_000_000_000.0, &["gigabyte", "gigabytes"]),
+    ("kib", "data", 1024.0, &["kibibyte", "kibibytes"]),
+    ("mib", "data", 1_048_576.0, &["mebibyte", "mebibytes"]),
+    ("gib", "data", 1_073_741_824.0, &["gibibyte", "gibibytes"]),
+    ("s", "time", 1.0, &["sec", "secs", "second", "seconds"]),
+    ("min", "time", 60.0, &["mins", "minute", "minutes"]),
+    ("h", "time", 3600.0, &["hr", "hrs", "hour", "hours"]),
+    ("day", "time", 86_400.0, &["d", "days"]),
+    ("kmh", "speed", 0.2777777777777778, &["km/h", "kph"]),
+    ("mph", "speed", 0.44704, &[]),
 ];
 
-/// Converts a query shaped like `10 km to mi`.
+/// Temperature units by abbreviation and the other words that name them;
+/// their conversion is affine, so they stay out of `UNIT_TABLE`.
+const TEMPERATURE_UNITS: &[(&str, &[&str])] = &[
+    ("c", &["°c", "celsius"]),
+    ("f", &["°f", "fahrenheit"]),
+    ("k", &["kelvin"]),
+];
+
+/// Converts a quantity to another unit of its family, written as
+/// `<number> <unit> <to|in|as> <unit>` with the first unit optionally right
+/// after the number (`5kg in lb`). Units go by abbreviation, name, or plural;
+/// the word before the last one is always the connector, so `12 in in cm`
+/// converts inches.
 pub fn convert_units(query: &str) -> Option<UnitConversion> {
     let lowered = query.trim().to_lowercase();
-    let (left, right) = lowered.split_once(" to ")?;
-    let mut left_parts = left.split_whitespace();
-    let value: f64 = left_parts.next()?.replace(',', "").parse().ok()?;
-    let from_unit = left_parts.next()?.to_string();
-    if left_parts.next().is_some() {
+    let mut words = lowered.split_whitespace();
+    let to_unit = canonical_unit(words.next_back()?)?;
+    if !matches!(words.next_back()?, "to" | "in" | "as") {
         return None;
     }
-    let to_unit = right.trim().to_string();
-    if to_unit.contains(' ') {
+    let quantity = words.next()?;
+    let (number, from_word) = match words.next() {
+        Some(unit) => (quantity, unit),
+        None => quantity.split_at(quantity.find(|c: char| c.is_alphabetic() || c == '°')?),
+    };
+    if words.next().is_some() {
         return None;
     }
-    let converted = convert_value(value, &from_unit, &to_unit)?;
+    let value: f64 = number.replace(',', "").parse().ok()?;
+    let from_unit = canonical_unit(from_word)?;
+    let converted = convert_value(value, from_unit, to_unit)?;
     Some(UnitConversion {
         value,
-        from_unit,
+        from_unit: from_unit.to_string(),
         converted,
-        to_unit,
+        to_unit: to_unit.to_string(),
     })
+}
+
+/// The abbreviation for a lowercase unit word, or `None` for unknown words.
+fn canonical_unit(word: &str) -> Option<&'static str> {
+    let units = UNIT_TABLE
+        .iter()
+        .map(|(name, _, _, aliases)| (*name, *aliases));
+    TEMPERATURE_UNITS
+        .iter()
+        .copied()
+        .chain(units)
+        .find(|(name, aliases)| *name == word || aliases.contains(&word))
+        .map(|(name, _)| name)
 }
 
 fn convert_value(value: f64, from: &str, to: &str) -> Option<f64> {
@@ -678,20 +734,20 @@ fn convert_value(value: f64, from: &str, to: &str) -> Option<f64> {
 fn unit_factor(unit: &str) -> Option<(f64, &'static str)> {
     UNIT_TABLE
         .iter()
-        .find(|(name, _, _)| *name == unit)
-        .map(|(_, family, factor)| (*factor, *family))
+        .find(|(name, _, _, _)| *name == unit)
+        .map(|(_, family, factor, _)| (*factor, *family))
 }
 
 fn convert_temperature(value: f64, from: &str, to: &str) -> Option<f64> {
     let celsius = match from {
-        "c" | "°c" => value,
-        "f" | "°f" => (value - 32.0) * 5.0 / 9.0,
+        "c" => value,
+        "f" => (value - 32.0) * 5.0 / 9.0,
         "k" => value - 273.15,
         _ => return None,
     };
     match to {
-        "c" | "°c" => Some(celsius),
-        "f" | "°f" => Some(celsius * 9.0 / 5.0 + 32.0),
+        "c" => Some(celsius),
+        "f" => Some(celsius * 9.0 / 5.0 + 32.0),
         "k" => Some(celsius + 273.15),
         _ => None,
     }
@@ -1727,9 +1783,37 @@ mod tests {
         let data = convert_units("1 mib to kib").expect("binary data converts");
         assert!((data.converted - 1024.0).abs() < 1e-9);
 
+        for (query, from, expected, to) in [
+            ("12 inch in cm", "in", 30.48, "cm"),
+            ("12 inches to centimetres", "in", 30.48, "cm"),
+            ("12 in in cm", "in", 30.48, "cm"),
+            ("12 in to cm", "in", 30.48, "cm"),
+            ("12in to cm", "in", 30.48, "cm"),
+            ("5kg in lb", "kg", 11.023113109243878, "lb"),
+            ("3 feet as m", "ft", 0.9144, "m"),
+            ("2 Kilograms to pounds", "kg", 4.409245243697551, "lb"),
+            ("2 litres in liters", "l", 2.0, "l"),
+            ("1,000 miles to km", "mi", 1609.344, "km"),
+            ("90 minutes in hours", "min", 1.5, "h"),
+            ("3 days to hrs", "day", 72.0, "h"),
+            ("-40°C in fahrenheit", "c", -40.0, "f"),
+        ] {
+            let conversion = convert_units(query).unwrap_or_else(|| panic!("{query} converts"));
+            assert_eq!(
+                (conversion.from_unit.as_str(), conversion.to_unit.as_str()),
+                (from, to),
+                "{query}"
+            );
+            assert!((conversion.converted - expected).abs() < 1e-9, "{query}");
+        }
+
         assert_eq!(convert_units("10 km to kg"), None, "families never mix");
         assert_eq!(convert_units("10 km"), None);
         assert_eq!(convert_units("hello to world"), None);
+        assert_eq!(convert_units("12 in cm"), None, "the connector is required");
+        assert_eq!(convert_units("12 inch for cm"), None);
+        assert_eq!(convert_units("12 big inches to cm"), None);
+        assert_eq!(convert_units("in to cm"), None, "a number is required");
     }
 
     #[test]
