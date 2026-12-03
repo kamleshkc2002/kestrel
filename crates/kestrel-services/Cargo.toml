@@ -21,5 +21,5 @@ log = "0.4"
 unicode-width = "0.2"
 
 [dev-dependencies]
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 tempfile = "3"
