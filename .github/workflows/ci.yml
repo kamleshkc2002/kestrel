@@ -64,7 +64,7 @@ jobs:
         with:
           # Tests that need these fail instead of skipping here
           # (KESTREL_REQUIRE_TEST_TOOLS below).
-          packages: dbus xvfb pulseaudio pulseaudio-utils
+          packages: dbus xvfb pulseaudio pulseaudio-utils gnome-keyring
 
       - name: Restore dependency cache
         uses: Swatinem/rust-cache@v2

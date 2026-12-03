@@ -276,9 +276,11 @@ cargo test --workspace --all-targets global_shortcuts::
 
 `cargo test -p <crate>` resolves features for that crate alone, so a
 dependency can compile differently than it does in CI. Tests that need a tool
-the machine lacks (Xvfb, dbus-daemon, GStreamer, a PulseAudio server) print
-`skipping: …` and pass; add `-- --nocapture` to see which ones skipped, or set
-`KESTREL_REQUIRE_TEST_TOOLS=1` to make each of them fail instead.
+the machine lacks (Xvfb, dbus-daemon, GStreamer, a PulseAudio server,
+gnome-keyring-daemon) print `skipping: …` and pass; add `-- --nocapture` to see
+which ones skipped, or set `KESTREL_REQUIRE_TEST_TOOLS=1` to make each of them
+fail instead. Keyring tests run their own `gnome-keyring-daemon` on a private
+bus and never reach your keyring.
 
 Incremental compilation is off for the `dev` and `test` profiles to keep
 `target/` small; set `CARGO_INCREMENTAL=1` to turn it on for one command.

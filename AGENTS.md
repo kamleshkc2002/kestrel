@@ -145,7 +145,8 @@ The packaging script performs a locked release build and writes `dist/Kestrel-<v
 - Cover new code by extending or adjusting an existing test of the same behaviour (a new table case, an extra assertion, a wider fixture) before adding a test; add a new test only when none fits.
 - Use trait fakes, queued deterministic samples, and `tempfile::TempDir` for `/proc`/`/sys` fixtures. Explicitly stop threaded services so workers join.
 - Ordinary tests must tolerate unavailable desktop, audio, clipboard, and logind services. Do not assume a particular session backend.
-- A test that returns early because a tool is missing (Xvfb, dbus-daemon, GStreamer, a PulseAudio server) reports it through `kestrel_platform::test_support::skip(reason)`, which prints `skipping: <reason>` and counts as passed. With `KESTREL_REQUIRE_TEST_TOOLS=1`, as `Quality and test` sets, it fails instead, so CI never passes a test that did not run. When checking a change that such a test covers locally, confirm it ran with `-- --nocapture`.
+- A test that returns early because a tool is missing (Xvfb, dbus-daemon, GStreamer, a PulseAudio server, gnome-keyring-daemon) reports it through `kestrel_platform::test_support::skip(reason)`, which prints `skipping: <reason>` and counts as passed. With `KESTREL_REQUIRE_TEST_TOOLS=1`, as `Quality and test` sets, it fails instead, so CI never passes a test that did not run. When checking a change that such a test covers locally, confirm it ran with `-- --nocapture`.
+- Tests never touch the user's session bus, keyring, or clipboard. Keyring tests use `kestrel_platform::test_support::PrivateKeyring`, a throwaway `gnome-keyring-daemon` on a private bus, and connect with `SecretServiceKeyStore::connect_to`.
 - `cargo test --workspace --all-targets` does not prove production clipboard ownership lifecycle; that integration test is environment-gated.
 - Run isolated clipboard QA with:
 
