@@ -7,3 +7,7 @@
 [[change]]
 feature = "clipboard.history"
 text = "Pasting an entry as plain text drops the spaces, left margin, and leading blank rows that a terminal adds to text copied from its window."
+
+[[change]]
+feature = "commands.bar"
+text = "The command bar converts units written by full name or plural, joined by in or as as well as to, and typed right after the number, such as 12 inches in cm or 5kg in lb."
