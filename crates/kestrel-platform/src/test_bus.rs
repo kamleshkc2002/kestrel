@@ -21,12 +21,22 @@ pub(crate) struct PrivateBus {
 
 impl PrivateBus {
     /// Starts a bus on which a connection owning `name` serves what `serve`
-    /// adds; `None` when `dbus-daemon` is missing.
+    /// adds; `None` when `dbus-daemon` is missing. The bus owns the daemon
+    /// from the moment it spawns, so a start that fails part-way stops it.
     pub(crate) fn start(
         name: &'static str,
         serve: impl FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send + 'static,
     ) -> Option<Self> {
-        let Ok(mut daemon) = Command::new("dbus-daemon")
+        Self::start_observed(name, serve, |_| {})
+    }
+
+    /// [`Self::start`], handing `spawned` the daemon's process ID once it runs.
+    fn start_observed(
+        name: &'static str,
+        serve: impl FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send + 'static,
+        spawned: impl FnOnce(u32),
+    ) -> Option<Self> {
+        let Ok(daemon) = Command::new("dbus-daemon")
             .args(["--session", "--print-address", "--nofork"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -35,16 +45,21 @@ impl PrivateBus {
             eprintln!("skipping: dbus-daemon is not available");
             return None;
         };
-        let mut address = String::new();
-        BufReader::new(daemon.stdout.take().expect("piped stdout"))
-            .read_line(&mut address)
+        spawned(daemon.id());
+        let mut bus = Self {
+            address: String::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            daemon,
+            thread: None,
+        };
+        BufReader::new(bus.daemon.stdout.take().expect("piped stdout"))
+            .read_line(&mut bus.address)
             .expect("read the private bus address");
-        let address = address.trim().to_owned();
-        assert!(!address.is_empty(), "dbus-daemon printed an address");
-        let stop = Arc::new(AtomicBool::new(false));
+        bus.address.truncate(bus.address.trim_end().len());
+        assert!(!bus.address.is_empty(), "dbus-daemon printed an address");
         let (ready_tx, ready_rx) = mpsc::channel();
-        let worker_address = address.clone();
-        let worker_stop = Arc::clone(&stop);
+        let worker_address = bus.address.clone();
+        let worker_stop = Arc::clone(&bus.stop);
         let serve: Serve = Box::new(serve);
         let thread = thread::Builder::new()
             .name("kestrel-test-bus".to_owned())
@@ -67,16 +82,12 @@ impl PrivateBus {
                 let _ = connection.close();
             })
             .expect("spawn the fake service");
+        bus.thread = Some(thread);
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("fake service starts")
             .expect("fake service owns its name");
-        Some(Self {
-            address,
-            stop,
-            daemon,
-            thread: Some(thread),
-        })
+        Some(bus)
     }
 }
 
@@ -88,5 +99,34 @@ impl Drop for PrivateBus {
         }
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_fake_service_that_cannot_start_stops_its_daemon() {
+        let pid = Arc::new(AtomicU32::new(0));
+        let observed = Arc::clone(&pid);
+        let start = std::panic::catch_unwind(move || {
+            PrivateBus::start_observed(
+                "org.example.Unavailable",
+                |_| Err(zbus::Error::Failure("forced start failure".to_owned())),
+                move |spawned| observed.store(spawned, Ordering::Release),
+            )
+        });
+        let pid = pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return; // dbus-daemon is missing, so nothing was spawned.
+        }
+        assert!(start.is_err(), "a service that cannot start fails the test");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the daemon is stopped and reaped"
+        );
     }
 }

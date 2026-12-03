@@ -631,11 +631,8 @@ impl ShortcutBackend for PortalShortcutBackend {
 mod tests {
     use super::*;
     use kestrel_core::ShortcutTrigger;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use zbus::blocking::connection::Builder as ConnectionBuilder;
     use zbus::object_server::SignalEmitter;
     use zbus::zvariant::Value;
 
@@ -654,7 +651,7 @@ mod tests {
 
     #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
     impl FakePortal {
-        fn create_session(
+        async fn create_session(
             &self,
             options: HashMap<String, OwnedValue>,
             #[zbus(connection)] connection: &zbus::Connection,
@@ -679,18 +676,16 @@ mod tests {
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             let response_emitter = SignalEmitter::new(connection, path)
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-            zbus::block_on(response_emitter.emit(
-                REQUEST_INTERFACE,
-                RESPONSE_MEMBER,
-                &(0u32, results),
-            ))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            response_emitter
+                .emit(REQUEST_INTERFACE, RESPONSE_MEMBER, &(0u32, results))
+                .await
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             let _ = emitter;
             Ok(request_path)
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn bind_shortcuts(
+        async fn bind_shortcuts(
             &self,
             session: OwnedObjectPath,
             shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
@@ -745,12 +740,10 @@ mod tests {
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             let mut results = HashMap::new();
             results.insert("shortcuts".to_owned(), returned_value);
-            zbus::block_on(response_emitter.emit(
-                REQUEST_INTERFACE,
-                RESPONSE_MEMBER,
-                &(code, results),
-            ))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            response_emitter
+                .emit(REQUEST_INTERFACE, RESPONSE_MEMBER, &(code, results))
+                .await
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             if code == 0 {
                 let activated = (
                     session,
@@ -758,7 +751,9 @@ mod tests {
                     1u64,
                     HashMap::<String, OwnedValue>::new(),
                 );
-                zbus::block_on(emitter.emit(GLOBAL_INTERFACE, ACTIVATED_MEMBER, &activated))
+                emitter
+                    .emit(GLOBAL_INTERFACE, ACTIVATED_MEMBER, &activated)
+                    .await
                     .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             }
             Ok(request_path)
@@ -767,88 +762,13 @@ mod tests {
         fn close(&self) {}
     }
 
-    struct FakeBus {
-        address: String,
-        stop: Arc<AtomicBool>,
-        daemon: std::process::Child,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl FakeBus {
-        fn start(cancel_bind: bool) -> Option<Self> {
-            let mut daemon = Command::new("dbus-daemon")
-                .args(["--session", "--print-address", "--nofork"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let stdout = daemon.stdout.take()?;
-            let mut output = BufReader::new(stdout);
-            let mut address = String::new();
-            output.read_line(&mut address).ok()?;
-            let address = address.trim().to_owned();
-            if address.is_empty() {
-                return None;
-            }
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop);
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let worker_address = address.clone();
-            let thread = thread::Builder::new()
-                .name("kestrel-test-portal".to_owned())
-                .spawn(move || {
-                    let connection = match ConnectionBuilder::address(worker_address.as_str())
-                        .and_then(|builder| builder.build())
-                    {
-                        Ok(connection) => connection,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error.to_string()));
-                            return;
-                        }
-                    };
-                    if let Err(error) = connection.request_name(PORTAL_BUS) {
-                        let _ = ready_tx.send(Err(error.to_string()));
-                        return;
-                    }
-                    if let Err(error) = connection.object_server().at(
-                        PORTAL_PATH,
-                        FakePortal {
-                            cancel_bind: Arc::new(AtomicBool::new(cancel_bind)),
-                        },
-                    ) {
-                        let _ = ready_tx.send(Err(error.to_string()));
-                        return;
-                    }
-                    let _ = ready_tx.send(Ok(()));
-                    while !worker_stop.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    let _ = connection.close();
-                })
-                .ok()?;
-            if ready_rx.recv_timeout(Duration::from_secs(2)).ok()?.is_err() {
-                stop.store(true, Ordering::Release);
-                let _ = thread.join();
-                return None;
-            }
-            Some(Self {
-                address,
-                stop,
-                daemon,
-                thread: Some(thread),
-            })
-        }
-    }
-
-    impl Drop for FakeBus {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-        }
+    fn fake_portal(cancel_bind: bool) -> Option<crate::test_bus::PrivateBus> {
+        let portal = FakePortal {
+            cancel_bind: Arc::new(AtomicBool::new(cancel_bind)),
+        };
+        crate::test_bus::PrivateBus::start(PORTAL_BUS, move |builder| {
+            builder.serve_at(PORTAL_PATH, portal)
+        })
     }
 
     #[test]
@@ -899,7 +819,7 @@ mod tests {
 
     #[test]
     fn portal_binds_activates_and_stops_promptly() {
-        let Some(bus) = FakeBus::start(false) else {
+        let Some(bus) = fake_portal(false) else {
             return;
         };
         let mut backend = PortalShortcutBackend::with_bus_address("test.app", &bus.address);
@@ -939,7 +859,7 @@ mod tests {
 
     #[test]
     fn portal_cancelled_bind_fails_all_bindings() {
-        let Some(bus) = FakeBus::start(true) else {
+        let Some(bus) = fake_portal(true) else {
             return;
         };
         let mut backend = PortalShortcutBackend::with_bus_address("test.app", &bus.address);
