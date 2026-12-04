@@ -42,7 +42,7 @@ impl PrivateBus {
             .stderr(Stdio::null())
             .spawn()
         else {
-            eprintln!("skipping: dbus-daemon is not available");
+            crate::test_support::skip("dbus-daemon is not available");
             return None;
         };
         spawned(daemon.id());

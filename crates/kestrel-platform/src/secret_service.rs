@@ -102,10 +102,23 @@ pub struct SecretServiceKeyStore {
 }
 
 impl SecretServiceKeyStore {
-    /// Connects and confirms the service and a session are usable.
+    /// Connects on the session bus and confirms the service and a session are
+    /// usable.
     pub fn connect() -> Result<Self, PinKeyError> {
         let connection =
             zbus::blocking::Connection::session().map_err(|_| PinKeyError::Unavailable)?;
+        Self::with_connection(connection)
+    }
+
+    /// [`Self::connect`] on the bus at `address` instead of the session bus.
+    pub fn connect_to(address: &str) -> Result<Self, PinKeyError> {
+        let connection = zbus::blocking::connection::Builder::address(address)
+            .and_then(|builder| builder.build())
+            .map_err(|_| PinKeyError::Unavailable)?;
+        Self::with_connection(connection)
+    }
+
+    fn with_connection(connection: zbus::blocking::Connection) -> Result<Self, PinKeyError> {
         let store = Self { connection };
         if !store.service_available()? {
             return Err(PinKeyError::Unavailable);
@@ -372,21 +385,24 @@ mod tests {
 
     #[test]
     fn real_secret_service_round_trip() {
-        if std::env::var("KESTREL_SECRET_SERVICE_TEST").as_deref() != Ok("1") {
-            return;
-        }
         use super::{PinKeyStore, SecretServiceKeyStore};
 
-        let store = match SecretServiceKeyStore::connect() {
+        let Some(keyring) = crate::test_support::PrivateKeyring::start() else {
+            return;
+        };
+        let store = match SecretServiceKeyStore::connect_to(keyring.address()) {
             Ok(store) => store,
             Err(error) => panic!("connect failed: {error:?}"),
         };
-        let _ = store.delete();
+        assert!(
+            matches!(store.get(), Ok(None)),
+            "a fresh keyring holds no key"
+        );
         let created = match store.create() {
             Ok(key) => key,
             Err(error) => panic!("create failed: {error:?}"),
         };
-        let second = match SecretServiceKeyStore::connect() {
+        let second = match SecretServiceKeyStore::connect_to(keyring.address()) {
             Ok(store) => store,
             Err(error) => panic!("second connect failed: {error:?}"),
         };

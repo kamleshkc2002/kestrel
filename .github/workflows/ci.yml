@@ -59,8 +59,12 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Install build dependencies
+      - name: Install build and test-tool dependencies
         uses: ./.github/actions/linux-gtk-deps
+        with:
+          # Tests that need these fail instead of skipping here
+          # (KESTREL_REQUIRE_TEST_TOOLS below).
+          packages: dbus xvfb pulseaudio pulseaudio-utils gnome-keyring
 
       - name: Restore dependency cache
         uses: Swatinem/rust-cache@v2
@@ -71,7 +75,28 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
 
+      - name: Start a private PulseAudio server
+        # The production mixer test needs a PulseAudio-compatible server; a
+        # null sink gives it an output without audio hardware.
+        run: |
+          socket="$RUNNER_TEMP/pulse/native"
+          mkdir -p "$(dirname "$socket")"
+          pulseaudio -n --daemonize=yes --exit-idle-time=-1 --use-pid-file=no \
+            --load="module-native-protocol-unix socket=$socket auth-anonymous=1" \
+            --load="module-null-sink sink_name=ci-output"
+          echo "PULSE_SERVER=unix:$socket" >> "$GITHUB_ENV"
+          for _ in $(seq 1 50); do
+            if PULSE_SERVER="unix:$socket" pactl info >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "PulseAudio did not start" >&2
+          exit 1
+
       - name: Test
+        env:
+          KESTREL_REQUIRE_TEST_TOOLS: "1"
         run: cargo test --workspace --all-targets
 
   idle-cost:
