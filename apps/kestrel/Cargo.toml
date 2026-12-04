@@ -26,8 +26,10 @@ kestrel-services = { path = "../../crates/kestrel-services" }
 libc = "0.2"
 log = "0.4"
 # `current_xdg_activation_token` lets a Wayland host raise the window from a
-# tray click.
-ksni = { version = "0.3.7", features = ["blocking"] }
+# tray click. `async-io` instead of the default `tokio` keeps zbus on the same
+# executor as kestrel-platform; tokio would switch every zbus connection in the
+# workspace to a tokio runtime.
+ksni = { version = "0.3.7", default-features = false, features = ["blocking", "async-io"] }
 pangocairo = "0.22"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

@@ -43,8 +43,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Arguments are env(1) options and assignments for the session under test.
+# `--workspace` resolves dependency features as the shipped app does; `-p`
+# would build them for the selected package alone.
 run_lifecycle_test() {
-  env "$@" cargo test --quiet --manifest-path "$workspace_manifest" -p kestrel-services \
+  env "$@" cargo test --quiet --manifest-path "$workspace_manifest" --workspace \
     --test clipboard_production_lifecycle -- --exact \
     production_backend_reowns_and_releases_a_clean_session_selection
 }
@@ -133,5 +135,5 @@ env -u DISPLAY -u WAYLAND_SOCKET \
   WAYLAND_DISPLAY="$wayland_display" \
   XDG_SESSION_TYPE=wayland \
   KESTREL_EXPECT_CLIPBOARD_PROVIDER=wayland \
-  cargo test --quiet --manifest-path "$workspace_manifest" -p kestrel-platform \
+  cargo test --quiet --manifest-path "$workspace_manifest" --workspace \
     --test clipboard_replace -- --exact replacing_an_owned_selection_never_empties_the_clipboard
