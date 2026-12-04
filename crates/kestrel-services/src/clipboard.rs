@@ -5612,13 +5612,14 @@ mod tests {
 
     #[test]
     fn real_keyring_save_and_reload_with_a_new_instance() {
-        if std::env::var("KESTREL_SECRET_SERVICE_TEST").as_deref() != Ok("1") {
+        let Some(keyring) = kestrel_platform::test_support::PrivateKeyring::start() else {
             return;
-        }
+        };
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(pin_store::PIN_FILE_NAME);
-        let store = Arc::new(SecretServiceKeyStore::connect().expect("secret service connects"));
-        let _ = store.delete();
+        let store = Arc::new(
+            SecretServiceKeyStore::connect_to(keyring.address()).expect("secret service connects"),
+        );
         let shared: Arc<dyn PinKeyStore> = store;
         let first = PinPersistence::start(path.clone(), shared).expect("pin worker starts");
         wait_until(|| first.status().state == PinStoreState::Idle);
@@ -5629,8 +5630,10 @@ mod tests {
         wait_until(|| first.status().state == PinStoreState::Saved && path.exists());
         first.shutdown();
 
-        let second_store: Arc<dyn PinKeyStore> =
-            Arc::new(SecretServiceKeyStore::connect().expect("secret service reconnects"));
+        let second_store: Arc<dyn PinKeyStore> = Arc::new(
+            SecretServiceKeyStore::connect_to(keyring.address())
+                .expect("secret service reconnects"),
+        );
         let second = PinPersistence::start(path, second_store).expect("pin worker starts");
         second.request_load();
         let mut loaded = None;
@@ -5650,7 +5653,7 @@ mod tests {
         assert!(report.key_removed, "the keyring item is deleted");
         assert_eq!(report.key_error, None);
         assert!(
-            SecretServiceKeyStore::connect()
+            SecretServiceKeyStore::connect_to(keyring.address())
                 .expect("secret service reconnects")
                 .get()
                 .expect("get after wipe")

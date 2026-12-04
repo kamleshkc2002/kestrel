@@ -689,7 +689,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Skips only when no private server can run here.
         let Some((_server, display)) = start_private_server() else {
-            eprintln!("skipping: Xvfb is not available");
+            crate::test_support::skip("Xvfb is not available");
             return;
         };
         let (conflict_connection, screen_num) =

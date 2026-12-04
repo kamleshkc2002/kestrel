@@ -1098,7 +1098,7 @@ pub(crate) mod tests {
     /// Skips when the local GStreamer lacks test or encoding elements.
     pub(crate) fn ready(extra: &[&str]) -> bool {
         if init().is_err() {
-            eprintln!("skipping: GStreamer did not start");
+            kestrel_platform::test_support::skip("GStreamer did not start");
             return false;
         }
         let needed = [
@@ -1127,7 +1127,10 @@ pub(crate) mod tests {
             .filter(|element| gst::ElementFactory::find(element).is_none())
             .collect();
         if !missing.is_empty() {
-            eprintln!("skipping: GStreamer lacks {}", missing.join(", "));
+            kestrel_platform::test_support::skip(&format!(
+                "GStreamer lacks {}",
+                missing.join(", ")
+            ));
             return false;
         }
         true
