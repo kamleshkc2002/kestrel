@@ -2426,14 +2426,6 @@ impl ApplicationController {
         sink.publish(kestrel::TrayUpdate::from_view_model(view_model));
     }
 
-    /// Pushes the stop item and tooltip, only when the recording phase changes.
-    fn publish_tray_recording(&self, recording: &kestrel::RecordingViewModel) {
-        let Some(sink) = self.tray_recording.borrow().clone() else {
-            return;
-        };
-        sink.publish(kestrel::TrayRecording::from_recording(recording));
-    }
-
     /// Whether `stamp` is not older than the keep-awake state already shown.
     fn keep_awake_stamp_is_current(&self, stamp: Option<kestrel::KeepAwakeStamp>) -> bool {
         match (stamp, self.last_keep_awake_stamp.get()) {
@@ -3487,108 +3479,6 @@ impl ApplicationController {
         }
     }
 
-    /// Runs a recording request on the GTK thread; requests only signal the
-    /// recording worker.
-    fn recording_request(&self, request: kestrel::RecordingRequest) {
-        // The area view stays marked open until a tick shows the worker left
-        // ChoosingArea, so it is never opened twice for one frame.
-        let (result, recording) = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let result = guard.runtime.recording_request(request);
-            (result, guard.runtime.recording_view_model())
-        };
-        self.recording_running.set(recording.running);
-        self.overlay.set_recording(&recording);
-        self.publish_tray_recording(&recording);
-        if !recording.choosing_area {
-            self.recording_area_open.set(false);
-        }
-        if let Some(view) = self.window.borrow().as_ref() {
-            view.set_recording(&recording);
-            if let Err(error) = result {
-                view.show_message(&error);
-            }
-        }
-    }
-
-    /// Reads the take's length off the GTK thread, then opens the trim editor.
-    fn open_trim(self: &Rc<Self>, take: std::path::PathBuf) {
-        let (results, receiver) = async_channel::bounded(1);
-        let state = Arc::clone(&self.state);
-        let path = take.clone();
-        let spawned = thread::Builder::new()
-            .name("kestrel-recording-trim".to_owned())
-            .spawn(move || {
-                let trim = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .runtime
-                    .recording_trim(&path);
-                let trim = trim.and_then(|take| take.load());
-                let _ = results.send_blocking(trim);
-            });
-        if spawned.is_err() {
-            log::warn!("kestrel-recording-trim could not start");
-            self.show_message("The recording could not be opened");
-            return;
-        }
-        let controller = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let Ok(trim) = receiver.recv().await else {
-                return;
-            };
-            let window = controller.window.borrow();
-            let Some(view) = window.as_ref() else {
-                return;
-            };
-            match trim {
-                Ok((duration, preview)) => view.open_trim(take, duration, preview),
-                Err(error) => view.show_message(&error),
-            }
-        });
-    }
-
-    /// Opens the area view while the recording waits for an area.
-    fn open_recording_area(&self) {
-        if self.recording_area_open.get() {
-            return;
-        }
-        let window = self.window.borrow();
-        let Some(view) = window.as_ref() else {
-            return;
-        };
-        let frame = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .runtime
-            .recording_area_frame();
-        let Some(frame) = frame else {
-            return;
-        };
-        self.recording_area_open.set(true);
-        let commands = self.commands.clone();
-        screen_selection::open(
-            &view.window,
-            screen_selection::SelectionPurpose::RECORD_AREA,
-            frame,
-            move |choice| {
-                let request = match choice {
-                    Some(kestrel::Selection::Region(region)) => {
-                        kestrel::RecordingRequest::ChooseArea(region)
-                    }
-                    Some(kestrel::Selection::Pixel { .. }) | None => {
-                        kestrel::RecordingRequest::Cancel
-                    }
-                };
-                let _ = commands.try_send(ApplicationCommand::Recording(request));
-            },
-        );
-    }
-
     /// Opens the selection view for a waiting frame once a window exists.
     fn open_pending_selection(&self) {
         let Some(tool) = self.selection_pending.get() else {
@@ -4618,45 +4508,7 @@ impl ControllerState {
                 self.commit_configuration(candidate, config_path, message)?
             }
             ControllerOperation::SetRecordingSetting(setting) => {
-                let mut candidate = self.configuration.clone();
-                let message = match setting {
-                    kestrel::RecordingSetting::Framerate(framerate) => {
-                        candidate.recording.framerate = framerate;
-                        format!("Recordings use {framerate} frames per second")
-                    }
-                    kestrel::RecordingSetting::Cursor(cursor) => {
-                        candidate.recording.cursor = cursor;
-                        format!(
-                            "The pointer is {} recordings",
-                            if cursor { "drawn into" } else { "left out of" }
-                        )
-                    }
-                    kestrel::RecordingSetting::Track(track, enabled) => {
-                        match track {
-                            kestrel::AudioTrack::System => {
-                                candidate.recording.system_audio = enabled
-                            }
-                            kestrel::AudioTrack::Microphone => {
-                                candidate.recording.microphone = enabled;
-                            }
-                        }
-                        format!(
-                            "{} is {} recordings",
-                            track.label(),
-                            if enabled { "added to" } else { "left out of" }
-                        )
-                    }
-                    kestrel::RecordingSetting::SystemAudioApplication(application) => {
-                        let message = if application.is_some() {
-                            "System audio records one application"
-                        } else {
-                            "System audio records all apps"
-                        };
-                        candidate.recording.system_audio_app = application;
-                        message.to_owned()
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
+                self.set_recording_setting(setting, config_path)?
             }
             ControllerOperation::SetClipboardFilterSensitive(filter) => {
                 let mut candidate = self.configuration.clone();
@@ -5970,12 +5822,9 @@ fn dispatch_commands(
                 }
                 ApplicationCommand::ScreenTools(request) => controller.screen_tool_request(request),
                 ApplicationCommand::Camera(request) => controller.camera_request(request),
-                ApplicationCommand::Recording(request) => controller.recording_request(request),
-                ApplicationCommand::TrimRecording(take) => controller.open_trim(take),
-                ApplicationCommand::SetRecordingSetting(setting) => controller.request_operation(
-                    ControllerOperation::SetRecordingSetting(setting),
-                    "kestrel-recording-setting",
-                ),
+                ApplicationCommand::Recording(command) => {
+                    controller::recording::dispatch(&controller, command);
+                }
                 ApplicationCommand::SetScreenToolsSetting(setting) => controller.request_operation(
                     ControllerOperation::SetScreenToolsSetting(setting),
                     "kestrel-screen-tools-setting",

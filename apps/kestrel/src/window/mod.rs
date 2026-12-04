@@ -41,9 +41,9 @@ use gtk::{Align, Orientation, PolicyType, accessible::Property};
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, AudioViewModel, CameraFrameSlot, CaptureRequest,
     CaptureViewModel, FocusTarget, MicrophoneViewModel, MonitorViewModel, OverviewTool,
-    OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel, RecordingRequest,
-    RecordingSource, ScreenToolRequest, ShortcutsViewModel, SpeedTestViewModel, UpdateAction,
-    UpdatePhaseViewModel, UpdatesViewModel, view_model::accessory_module_status,
+    OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel, RecordingCommand,
+    RecordingRequest, RecordingSource, ScreenToolRequest, ShortcutsViewModel, SpeedTestViewModel,
+    UpdateAction, UpdatePhaseViewModel, UpdatesViewModel, view_model::accessory_module_status,
 };
 use kestrel_services::recording::RecordingClock;
 use monitor::{build_monitor_group, build_speed_test_group};
@@ -1173,7 +1173,9 @@ fn build_overview_tools_group(
                     } else {
                         RecordingRequest::Start(RecordingSource::Screen)
                     };
-                    let _ = sender.try_send(ApplicationCommand::Recording(request));
+                    let _ = sender.try_send(ApplicationCommand::Recording(
+                        RecordingCommand::Request(request),
+                    ));
                 });
                 record_tile = Some(OverviewRecordTile::new(
                     button.clone(),

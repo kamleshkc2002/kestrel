@@ -13,7 +13,8 @@ use gtk::{Align, Orientation, accessible::Property, glib};
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, AudioCommand, AudioViewModel, FocusTarget,
     MicrophoneCommand, MicrophoneViewModel, PeripheralKind, QuickToggleCommand, QuickToggleId,
-    QuickToggleMutation, QuickToggleViewModel, RecordingRequest, RecordingViewModel, output_icon,
+    QuickToggleMutation, QuickToggleViewModel, RecordingCommand, RecordingRequest,
+    RecordingViewModel, output_icon,
     view_model::{
         AccessoryLevel, AccessoryReading, ActiveAlertViewModel, ControlFeedback, ControlReadings,
         MicrophoneReading, MonitorViewModel, OverlayItem, OverlaySources, OverlayViewModel,
@@ -863,7 +864,9 @@ fn request_button(
     button.update_property(&[Property::Label(label)]);
     let commands = commands.clone();
     button.connect_clicked(move |_| {
-        let _ = commands.try_send(ApplicationCommand::Recording(request.clone()));
+        let _ = commands.try_send(ApplicationCommand::Recording(RecordingCommand::Request(
+            request.clone(),
+        )));
     });
     button
 }
