@@ -2,4 +2,5 @@
 //! feature module adds its commands, operations, and handlers to
 //! `ApplicationController` and `ControllerState` in its own `impl` blocks.
 
+pub(crate) mod scratchpad;
 pub(crate) mod shelf;

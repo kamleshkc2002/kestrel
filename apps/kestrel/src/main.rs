@@ -1185,7 +1185,6 @@ enum ControllerOperation {
     SetCaptureLimit(kestrel::CaptureLimit),
     SetCaptureAfterScreenshot(kestrel::CaptureAfterScreenshot),
     SetProcessLimit(kestrel::ProcessLimit),
-    SetScratchpadLimit(kestrel::ScratchpadLimit),
     SetLoggingSetting(kestrel::LoggingSetting),
     SetOverlayModule {
         module: kestrel::OverlayModule,
@@ -3702,27 +3701,6 @@ impl ApplicationController {
         }
     }
 
-    fn update_scratchpad(&self, command: kestrel::ScratchpadCommand) {
-        let model = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let kestrel::ScratchpadCommand::Update { id, text } = command else {
-                return;
-            };
-            if let Err(error) = guard.runtime.scratchpad_update(id, text) {
-                drop(guard);
-                self.show_message(&error);
-                return;
-            }
-            guard.runtime.scratchpad_view_model()
-        };
-        if let Some(view) = self.window.borrow().as_ref() {
-            view.set_scratchpad_preview(&model);
-        }
-    }
-
     /// Stops services and session resources, deletes the chosen paths on a
     /// worker, then reports each result before quitting.
     fn begin_uninstall(
@@ -4624,28 +4602,6 @@ impl ControllerState {
                 };
                 self.commit_configuration(candidate, config_path, message)?
             }
-            ControllerOperation::SetScratchpadLimit(limit) => {
-                let mut candidate = self.configuration.clone();
-                let message = match limit {
-                    kestrel::ScratchpadLimit::MaxNotes(notes) => {
-                        candidate.scratchpad.max_notes = notes;
-                        format!("The scratchpad keeps at most {notes} notes")
-                    }
-                    kestrel::ScratchpadLimit::MaxNoteBytes(bytes) => {
-                        candidate.scratchpad.max_note_bytes = bytes;
-                        format!("Scratchpad notes hold at most {} KiB", bytes / 1024)
-                    }
-                    kestrel::ScratchpadLimit::MaxAgeDays(0) => {
-                        candidate.scratchpad.max_age_days = 0;
-                        "Scratchpad notes never expire".to_owned()
-                    }
-                    kestrel::ScratchpadLimit::MaxAgeDays(days) => {
-                        candidate.scratchpad.max_age_days = days;
-                        format!("Scratchpad notes expire after {days} days")
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
-            }
             ControllerOperation::SetScreenToolsSetting(setting) => {
                 let mut candidate = self.configuration.clone();
                 let message = match setting {
@@ -5009,37 +4965,9 @@ impl ControllerState {
                 };
                 self.commit_configuration(candidate, config_path, message)?
             }
-            ControllerOperation::Scratchpad(command) => match command {
-                kestrel::ScratchpadCommand::New(title) => self
-                    .runtime
-                    .scratchpad_create(title)
-                    .map(|_| "Scratchpad tab created".to_owned()),
-                kestrel::ScratchpadCommand::Rename { id, title } => self
-                    .runtime
-                    .scratchpad_rename(id, title)
-                    .map(|_| "Scratchpad tab renamed".to_owned()),
-                kestrel::ScratchpadCommand::Switch(id) => self
-                    .runtime
-                    .scratchpad_switch(id)
-                    .map(|_| "Scratchpad tab selected".to_owned()),
-                kestrel::ScratchpadCommand::Close(id) => self
-                    .runtime
-                    .scratchpad_close(id)
-                    .map(|_| "Scratchpad tab closed".to_owned()),
-                kestrel::ScratchpadCommand::Update { id, text } => self
-                    .runtime
-                    .scratchpad_update(id, text)
-                    .map(|_| String::new()),
-                kestrel::ScratchpadCommand::RemoveExpired => self
-                    .runtime
-                    .scratchpad_remove_expired()
-                    .map(|count| format!("Removed {count} expired scratchpad note(s)")),
-                kestrel::ScratchpadCommand::Export { id, destination } => self
-                    .runtime
-                    .scratchpad_export(id, &destination)
-                    .map(|_| format!("Saved {}", destination.display())),
+            ControllerOperation::Scratchpad(command) => {
+                self.run_scratchpad_operation(command, config_path)?
             }
-            .unwrap_or_else(|error| error),
             ControllerOperation::Shelf(operation) => {
                 self.run_shelf_operation(operation, config_path)?
             }
@@ -6001,10 +5929,6 @@ fn dispatch_commands(
                     ControllerOperation::SetProcessLimit(limit),
                     "kestrel-process-limit",
                 ),
-                ApplicationCommand::SetScratchpadLimit(limit) => controller.request_operation(
-                    ControllerOperation::SetScratchpadLimit(limit),
-                    "kestrel-scratchpad-limit",
-                ),
                 ApplicationCommand::SetLoggingSetting(setting) => controller.request_operation(
                     ControllerOperation::SetLoggingSetting(setting),
                     "kestrel-logging-setting",
@@ -6233,16 +6157,9 @@ fn dispatch_commands(
                 ApplicationCommand::Shelf(command) => {
                     controller::shelf::dispatch(&controller, &application, command);
                 }
-                ApplicationCommand::Scratchpad(command) => match command {
-                    kestrel::ScratchpadCommand::Update { .. } => {
-                        controller.update_scratchpad(command)
-                    }
-                    command => controller.request_targeted_operation(
-                        ControllerOperation::Scratchpad(command),
-                        "kestrel-scratchpad",
-                        TargetedPanel::Scratchpad,
-                    ),
-                },
+                ApplicationCommand::Scratchpad(command) => {
+                    controller::scratchpad::dispatch(&controller, command);
+                }
                 ApplicationCommand::Uninstall(items) => {
                     controller.begin_uninstall(items, &application);
                 }

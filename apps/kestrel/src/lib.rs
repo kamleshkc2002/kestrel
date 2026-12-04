@@ -548,6 +548,8 @@ pub enum ScratchpadCommand {
         id: u64,
         destination: std::path::PathBuf,
     },
+    /// Changes one scratchpad bound from Settings.
+    SetLimit(ScratchpadLimit),
 }
 /// Why an update check started. Only a user-started check reports its outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,7 +701,6 @@ pub enum ApplicationCommand {
     SetCaptureLimit(CaptureLimit),
     SetCaptureAfterScreenshot(CaptureAfterScreenshot),
     SetProcessLimit(ProcessLimit),
-    SetScratchpadLimit(ScratchpadLimit),
     SetLoggingSetting(LoggingSetting),
     /// Shows or hides one status overlay module.
     SetOverlayModule {
