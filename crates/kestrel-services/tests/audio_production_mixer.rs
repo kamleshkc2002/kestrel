@@ -9,7 +9,9 @@ fn reachable_backend() -> Option<PulseAudioBackend> {
     match backend.discover() {
         Ok(_) => Some(backend),
         Err(error) => {
-            eprintln!("skipping audio production check: no usable server ({error})");
+            kestrel_platform::test_support::skip(&format!(
+                "no usable PulseAudio-compatible server ({error})"
+            ));
             None
         }
     }

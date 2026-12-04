@@ -1387,7 +1387,7 @@ mod tests {
     #[test]
     fn live_terminate_reaches_an_own_child_and_wait_sees_it_exit() {
         if !pidfd_available() {
-            eprintln!("skipping: pidfd is unavailable");
+            crate::test_support::skip("pidfd is unavailable");
             return;
         }
         let (mut child, identity) = spawn_sleeper();
@@ -1412,7 +1412,7 @@ mod tests {
     #[test]
     fn live_reused_identity_is_refused_and_the_process_survives() {
         if !pidfd_available() {
-            eprintln!("skipping: pidfd is unavailable");
+            crate::test_support::skip("pidfd is unavailable");
             return;
         }
         let (mut child, identity) = spawn_sleeper();
@@ -1436,11 +1436,11 @@ mod tests {
     #[test]
     fn live_init_is_refused_before_any_signal() {
         if !pidfd_available() {
-            eprintln!("skipping: pidfd is unavailable");
+            crate::test_support::skip("pidfd is unavailable");
             return;
         }
         let Some(init) = read_identity(Path::new("/proc"), 1) else {
-            eprintln!("skipping: /proc/1 is not visible");
+            crate::test_support::skip("/proc/1 is not visible");
             return;
         };
         let signaller = PidfdSignaller::for_current_user(ProcfsProcesses::new("/proc"));
