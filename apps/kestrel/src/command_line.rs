@@ -21,8 +21,8 @@ use kestrel_services::{
 };
 
 use crate::{
-    ApplicationCommand, CaptureRequest, FeaturePreset, FocusTarget, RecordingCommand,
-    RecordingRequest, ScreenToolRequest, ShelfCommand,
+    ApplicationCommand, CaptureRequest, FeaturePreset, FocusTarget, KeepAwakeCommand,
+    RecordingCommand, RecordingRequest, ScreenToolRequest, ShelfCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -365,8 +365,10 @@ impl CommandLineAction {
             Self::RemoveDesktopEntry => ApplicationCommand::RemoveDesktopEntry,
             Self::ApplyPreset(preset) => ApplicationCommand::ApplyPreset(preset),
             Self::UndoPreset => ApplicationCommand::UndoPreset,
-            Self::StartKeepAwake(duration) => ApplicationCommand::StartKeepAwake(duration),
-            Self::StopKeepAwake => ApplicationCommand::StopKeepAwake,
+            Self::StartKeepAwake(duration) => {
+                ApplicationCommand::KeepAwake(KeepAwakeCommand::Start(duration))
+            }
+            Self::StopKeepAwake => ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop),
             Self::QuickToggle(toggle) => ApplicationCommand::FlipQuickToggle(toggle),
         }
     }
@@ -610,7 +612,7 @@ mod tests {
         parse_arguments, take_after_exit,
     };
     use crate::FocusTarget;
-    use crate::{ApplicationCommand, FeaturePreset, ShelfCommand};
+    use crate::{ApplicationCommand, FeaturePreset, KeepAwakeCommand, ShelfCommand};
 
     fn arguments(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -654,8 +656,8 @@ mod tests {
         );
         assert_eq!(
             CommandLineAction::parse("keep-awake.start-30m").map(CommandLineAction::to_command),
-            Ok(ApplicationCommand::StartKeepAwake(KeepAwakeDuration::For(
-                Duration::from_secs(30 * 60)
+            Ok(ApplicationCommand::KeepAwake(KeepAwakeCommand::Start(
+                KeepAwakeDuration::For(Duration::from_secs(30 * 60))
             )))
         );
         assert_eq!(
@@ -671,7 +673,7 @@ mod tests {
         );
         assert_eq!(
             CommandLineAction::parse("keep-awake.stop").map(CommandLineAction::to_command),
-            Ok(ApplicationCommand::StopKeepAwake)
+            Ok(ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop))
         );
         assert_eq!(
             CommandLineAction::parse("shelf.open").map(CommandLineAction::to_command),

@@ -7,8 +7,8 @@ use gtk::{Align, Orientation, accessible::Property, gdk};
 use kestrel::view_model::{FeatureHubSection, FeatureIndicator, ShortcutChoiceViewModel};
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, ConfirmationViewModel, FeatureViewModel,
-    QuickToggleCommand, QuickToggleControlViewModel, QuickToggleMutation, QuickToggleViewModel,
-    ShortcutsViewModel, shortcut_label,
+    KeepAwakeCommand, QuickToggleCommand, QuickToggleControlViewModel, QuickToggleMutation,
+    QuickToggleViewModel, ShortcutsViewModel, shortcut_label,
 };
 use kestrel_core::{KeepAwakeDuration, ShortcutModifiers, ShortcutTrigger};
 use std::{cell::RefCell, rc::Rc};
@@ -174,9 +174,9 @@ pub(super) fn build_quick_toggle_group(
                     let sender = commands.clone();
                     control.connect_state_set(move |_, state| {
                         let command = if state {
-                            ApplicationCommand::StartKeepAwake(selection.get())
+                            ApplicationCommand::KeepAwake(KeepAwakeCommand::Start(selection.get()))
                         } else {
-                            ApplicationCommand::StopKeepAwake
+                            ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop)
                         };
                         let _ = sender.try_send(command);
                         gtk::glib::Propagation::Stop
@@ -341,7 +341,9 @@ fn keep_awake_picker(
             // A reset or a re-cancel can notify with the unchanged value.
             if *duration != selection.get() {
                 selection.set(*duration);
-                let _ = sender.try_send(ApplicationCommand::SetKeepAwakeChoice(*duration));
+                let _ = sender.try_send(ApplicationCommand::KeepAwake(
+                    KeepAwakeCommand::SetChoice(*duration),
+                ));
             }
         }
     });
@@ -422,7 +424,9 @@ fn keep_awake_custom_dialog(
         if let Some(duration) = validate() {
             if duration != selection.get() {
                 selection.set(duration);
-                let _ = sender.try_send(ApplicationCommand::SetKeepAwakeChoice(duration));
+                let _ = sender.try_send(ApplicationCommand::KeepAwake(
+                    KeepAwakeCommand::SetChoice(duration),
+                ));
             }
             dialog.close();
         }
