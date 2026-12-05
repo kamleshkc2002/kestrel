@@ -50,7 +50,7 @@ use kestrel_services::alerts::notification_text;
 use kestrel_services::update_install::InstallPhase;
 
 use controller::shelf::{ShelfOperation, shelf_capture_add};
-use window::{FloatingSurface, QuickPanelEntry, ShelfSurface, StatusOverlay, WindowView};
+use window::{FloatingSurface, ShelfSurface, StatusOverlay, WindowView};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
 /// Poll interval when nothing is running or due; the tick still returns to
@@ -1186,14 +1186,7 @@ enum ControllerOperation {
     SetCaptureAfterScreenshot(kestrel::CaptureAfterScreenshot),
     SetProcessLimit(kestrel::ProcessLimit),
     SetLoggingSetting(kestrel::LoggingSetting),
-    SetOverlayModule {
-        module: kestrel::OverlayModule,
-        shown: bool,
-    },
-    SetAccessoryLevels {
-        warning: u8,
-        critical: u8,
-    },
+    Overlay(kestrel::OverlayCommand),
     ClearLogs,
     SetShortcut {
         command: String,
@@ -1223,7 +1216,7 @@ enum ControllerOperation {
     CommandBar(CommandBarCommand),
     ResetCommandRanking,
     SetCommandResultLimit(u32),
-    SetQuickPanelFavorites(Vec<String>),
+    QuickPanel(kestrel::QuickPanelCommand),
     SetCommandProvider(CommandProviderSwitch),
     ImportConfiguration(PathBuf),
     ExportConfiguration(PathBuf),
@@ -1851,30 +1844,6 @@ impl ApplicationController {
             glib::Propagation::Proceed
         });
         self.floating.replace(Some(surface));
-    }
-
-    /// Favorites in saved order, each with its current gate.
-    fn quick_panel_entries(&self) -> Vec<QuickPanelEntry> {
-        let favorites = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .configuration
-            .quick_panel
-            .favorites
-            .clone();
-        favorites
-            .into_iter()
-            .filter_map(|id| {
-                let action = CommandLineAction::parse(&id).ok()?;
-                Some(QuickPanelEntry {
-                    gate: self.command_gate(action).map(|gate| gate.to_string()),
-                    description: action.description(),
-                    command: action.to_command(),
-                    id,
-                })
-            })
-            .collect()
     }
 
     fn show_message(&self, message: &str) {
@@ -4319,62 +4288,8 @@ impl ControllerState {
                 };
                 self.commit_configuration(candidate, config_path, message)?
             }
-            ControllerOperation::SetOverlayModule { module, shown } => {
-                let mut candidate = self.configuration.clone();
-                let name = match module {
-                    kestrel::OverlayModule::Microphone => {
-                        candidate.overlay.microphone = shown;
-                        "The muted microphone"
-                    }
-                    kestrel::OverlayModule::Recording => {
-                        candidate.overlay.recording = shown;
-                        "A running recording"
-                    }
-                    kestrel::OverlayModule::Alerts => {
-                        candidate.overlay.alerts = shown;
-                        "The alerts module"
-                    }
-                    kestrel::OverlayModule::Volume => {
-                        candidate.overlay.volume = shown;
-                        "The volume control"
-                    }
-                    kestrel::OverlayModule::MicrophoneLevel => {
-                        candidate.overlay.microphone_level = shown;
-                        "The microphone level control"
-                    }
-                    kestrel::OverlayModule::KeyboardLight => {
-                        candidate.overlay.keyboard_light = shown;
-                        "The keyboard light control"
-                    }
-                    kestrel::OverlayModule::Accessories => {
-                        candidate.overlay.accessories = shown;
-                        "The accessory batteries module"
-                    }
-                    kestrel::OverlayModule::KeepAwake => {
-                        candidate.overlay.keep_awake = shown;
-                        "The keep awake time left"
-                    }
-                };
-                let message = format!(
-                    "{name} {} in the status overlay",
-                    if shown { "shows" } else { "no longer shows" }
-                );
-                self.commit_configuration(candidate, config_path, message)?
-            }
-            ControllerOperation::SetAccessoryLevels { warning, critical } => {
-                if !kestrel_core::accessory_levels_valid(critical, warning) {
-                    return Err(
-                        "The critical level must be lower than the warning level".to_owned()
-                    );
-                }
-                let mut candidate = self.configuration.clone();
-                candidate.overlay.accessory_warning = warning;
-                candidate.overlay.accessory_critical = critical;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    "Accessory battery levels updated".to_owned(),
-                )?
+            ControllerOperation::Overlay(command) => {
+                self.run_overlay_operation(command, config_path)?
             }
             ControllerOperation::ClearLogs => match kestrel::logging::logger() {
                 Some(logger) => match logger.clear() {
@@ -4697,14 +4612,8 @@ impl ControllerState {
                     format!("The command bar shows at most {results} results"),
                 )?
             }
-            ControllerOperation::SetQuickPanelFavorites(favorites) => {
-                let mut candidate = self.configuration.clone();
-                candidate.quick_panel.favorites = favorites;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    "Quick panel favorites updated".to_owned(),
-                )?
+            ControllerOperation::QuickPanel(command) => {
+                self.run_quick_panel_operation(command, config_path)?
             }
             ControllerOperation::SetCommandProvider(switch) => {
                 let mut candidate = self.configuration.clone();
@@ -5703,16 +5612,9 @@ fn dispatch_commands(
                 ),
                 ApplicationCommand::ClearLogs => controller
                     .request_operation(ControllerOperation::ClearLogs, "kestrel-clear-logs"),
-                ApplicationCommand::SetOverlayModule { module, shown } => controller
-                    .request_operation(
-                        ControllerOperation::SetOverlayModule { module, shown },
-                        "kestrel-overlay-module",
-                    ),
-                ApplicationCommand::SetAccessoryLevels { warning, critical } => controller
-                    .request_operation(
-                        ControllerOperation::SetAccessoryLevels { warning, critical },
-                        "kestrel-accessory-levels",
-                    ),
+                ApplicationCommand::Overlay(command) => {
+                    controller::overlay::dispatch(&controller, command);
+                }
                 ApplicationCommand::SetShortcut { command, trigger } => controller
                     .request_operation(
                         ControllerOperation::SetShortcut { command, trigger },
@@ -5890,11 +5792,9 @@ fn dispatch_commands(
                     ControllerOperation::SetCommandResultLimit(results),
                     "kestrel-command-limit",
                 ),
-                ApplicationCommand::SetQuickPanelFavorites(favorites) => controller
-                    .request_operation(
-                        ControllerOperation::SetQuickPanelFavorites(favorites),
-                        "kestrel-quick-panel-settings",
-                    ),
+                ApplicationCommand::QuickPanel(command) => {
+                    controller::quick_panel::dispatch(&controller, command);
+                }
                 ApplicationCommand::SetCommandProvider(switch) => controller.request_operation(
                     ControllerOperation::SetCommandProvider(switch),
                     "kestrel-command-provider",

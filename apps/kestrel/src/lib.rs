@@ -551,6 +551,22 @@ pub enum KeepAwakeCommand {
     SetChoice(KeepAwakeDuration),
 }
 
+/// Status overlay settings from the Settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayCommand {
+    /// Shows or hides one status overlay module.
+    SetModule { module: OverlayModule, shown: bool },
+    /// Sets both accessory battery levels together.
+    SetAccessoryLevels { warning: u8, critical: u8 },
+}
+
+/// Quick panel settings from the Settings page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickPanelCommand {
+    /// Replaces the favorites, in display order.
+    SetFavorites(Vec<String>),
+}
+
 /// Scratchpad tab and editor actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScratchpadCommand {
@@ -720,16 +736,7 @@ pub enum ApplicationCommand {
     SetCaptureAfterScreenshot(CaptureAfterScreenshot),
     SetProcessLimit(ProcessLimit),
     SetLoggingSetting(LoggingSetting),
-    /// Shows or hides one status overlay module.
-    SetOverlayModule {
-        module: OverlayModule,
-        shown: bool,
-    },
-    /// Sets both accessory battery levels together.
-    SetAccessoryLevels {
-        warning: u8,
-        critical: u8,
-    },
+    Overlay(OverlayCommand),
     /// Opens the log folder in the file manager.
     OpenLogFolder,
     /// Opens the prefilled bug report form.
@@ -786,7 +793,7 @@ pub enum ApplicationCommand {
     CommandBar(CommandBarCommand),
     ResetCommandRanking,
     SetCommandResultLimit(u32),
-    SetQuickPanelFavorites(Vec<String>),
+    QuickPanel(QuickPanelCommand),
     SetCommandProvider(CommandProviderSwitch),
     ImportConfiguration(std::path::PathBuf),
     ExportConfiguration(std::path::PathBuf),
