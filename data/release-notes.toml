@@ -11,3 +11,7 @@ text = "Pasting an entry as plain text drops the spaces, left margin, and leadin
 [[change]]
 feature = "commands.bar"
 text = "The command bar converts units written by full name or plural, joined by in or as as well as to, and typed right after the number, such as 12 inches in cm or 5kg in lb."
+
+[[change]]
+feature = "audio.mixer"
+text = "Turning on Follow the ranking for outputs or inputs on the Audio page now saves, so the default device switches to the highest-ranked one that is connected."
