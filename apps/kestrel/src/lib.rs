@@ -542,6 +542,19 @@ pub enum ShelfCommand {
     OpenFloat,
 }
 
+/// Audio settings from Settings and the device rankings on the Audio page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSettingsCommand {
+    /// Mixer amplification ceiling.
+    BoostPercent(u8),
+    OutputSwitch(AudioOutputSwitch),
+    DisconnectPolicy(AudioDisconnectPolicy),
+    DisconnectVolumePercent(u8),
+    IncludeInactiveStreams(bool),
+    /// Device rankings and pinned mixer applications.
+    Preference(AudioPreferenceEdit),
+}
+
 /// Keep-awake sessions from the window, tray, overlay, or command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepAwakeCommand {
@@ -699,14 +712,7 @@ pub enum ApplicationCommand {
     StartSpeedTest,
     /// Cancels the speed test.
     CancelSpeedTest,
-    /// Mixer amplification ceiling.
-    SetAudioBoostPercent(u8),
-    SetAudioOutputSwitch(AudioOutputSwitch),
-    SetAudioDisconnectPolicy(AudioDisconnectPolicy),
-    SetAudioDisconnectVolumePercent(u8),
-    SetAudioIncludeInactiveStreams(bool),
-    /// Device rankings and pinned mixer applications.
-    AudioPreference(AudioPreferenceEdit),
+    AudioSettings(AudioSettingsCommand),
     /// Clipboard history mutation.
     Clipboard(ClipboardCommand),
     /// Puts an entry on the clipboard, hides the window, and pastes it into

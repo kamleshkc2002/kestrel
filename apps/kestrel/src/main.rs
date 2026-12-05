@@ -270,16 +270,6 @@ impl ControllerState {
         Ok(format!("{label} is {}", if enabled { "on" } else { "off" }))
     }
 
-    /// Runs one mixer command and reports its outcome.
-    fn execute_audio(&mut self, command: kestrel::AudioCommand) -> String {
-        let summary = audio_command_summary(&command);
-        match self.runtime.execute_audio_command(command) {
-            Some(Ok(_)) => format!("{summary} updated"),
-            Some(Err(failure)) => format!("{summary} failed: {}", failure.error),
-            None => "The audio mixer is not running; enable audio.mixer first".to_owned(),
-        }
-    }
-
     fn run_command_result(&mut self, id: &str, config_path: Option<&Path>) -> String {
         use kestrel_services::command_bar::CommandAction;
         // Reject stale results before acting.
@@ -1160,12 +1150,7 @@ enum ControllerOperation {
     StartSpeedTest,
     CancelSpeedTest,
     Capture(CaptureOperation),
-    SetAudioBoostPercent(u8),
-    SetAudioOutputSwitch(kestrel::AudioOutputSwitch),
-    SetAudioDisconnectPolicy(kestrel::AudioDisconnectPolicy),
-    SetAudioDisconnectVolumePercent(u8),
-    SetAudioIncludeInactiveStreams(bool),
-    AudioPreference(kestrel::AudioPreferenceEdit),
+    AudioSettings(kestrel::AudioSettingsCommand),
     Clipboard(kestrel::ClipboardCommand),
     ClipboardPaste {
         item_id: u64,
@@ -3765,14 +3750,7 @@ impl ControllerState {
                 )?
             }
             ControllerOperation::Audio(command) => self.execute_audio(command),
-            ControllerOperation::Microphone(command) => {
-                match self.runtime.execute_microphone_command(command) {
-                    Some(Ok(_)) => "Microphone state updated".to_owned(),
-                    Some(Err(failure)) => format!("Microphone update failed: {}", failure.error),
-                    None => "The microphone control is not running; enable audio.microphone first"
-                        .to_owned(),
-                }
-            }
+            ControllerOperation::Microphone(command) => self.execute_microphone(command),
             ControllerOperation::StartSpeedTest => self
                 .runtime
                 .start_speed_test()
@@ -3839,64 +3817,8 @@ impl ControllerState {
                     .map(|()| "Recent captures cleared".to_owned())
                     .unwrap_or_else(|error| error),
             },
-            ControllerOperation::SetAudioBoostPercent(percent) => {
-                let mut candidate = self.configuration.clone();
-                candidate.audio.boost_percent = percent;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("Audio boost ceiling set to {percent}%"),
-                )?
-            }
-            ControllerOperation::SetAudioOutputSwitch(mode) => {
-                let mut candidate = self.configuration.clone();
-                candidate.audio.output_switch = mode;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("Output switching set to {}", mode.label()),
-                )?
-            }
-            ControllerOperation::SetAudioDisconnectPolicy(policy) => {
-                let mut candidate = self.configuration.clone();
-                candidate.audio.disconnect_policy = policy;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("Disconnect policy set to {}", policy.label()),
-                )?
-            }
-            ControllerOperation::SetAudioDisconnectVolumePercent(percent) => {
-                let mut candidate = self.configuration.clone();
-                candidate.audio.disconnect_volume_percent = percent;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("Disconnect volume set to {percent}%"),
-                )?
-            }
-            ControllerOperation::SetAudioIncludeInactiveStreams(include) => {
-                let mut candidate = self.configuration.clone();
-                candidate.audio.include_inactive_streams = include;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!(
-                        "Inactive streams {}",
-                        if include { "shown" } else { "hidden" }
-                    ),
-                )?
-            }
-            ControllerOperation::AudioPreference(edit) => {
-                let mut candidate = self.configuration.clone();
-                if !edit.apply(&mut candidate.audio) {
-                    return Ok("Audio preferences unchanged".to_owned());
-                }
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    "Audio preferences updated".to_owned(),
-                )?
+            ControllerOperation::AudioSettings(command) => {
+                self.run_audio_settings_operation(command, config_path)?
             }
             ControllerOperation::Clipboard(command) => {
                 let summary = clipboard_command_summary(&command);
@@ -4672,20 +4594,6 @@ fn set_autostart_side_effect(enabled: bool) -> Result<(), String> {
     }
 }
 
-fn audio_command_summary(command: &kestrel::AudioCommand) -> &'static str {
-    match command {
-        kestrel::AudioCommand::SetStreamVolume { .. } => "Stream volume",
-        kestrel::AudioCommand::SetStreamMute { .. } => "Stream mute",
-        kestrel::AudioCommand::MoveStream { .. } => "Stream routing",
-        kestrel::AudioCommand::SetOutputVolume { .. } => "Output volume",
-        kestrel::AudioCommand::SetOutputMute { .. } => "Output mute",
-        kestrel::AudioCommand::SetDefaultOutput { .. } => "Default output",
-        kestrel::AudioCommand::SetOutputPort { .. } => "Port switch",
-        kestrel::AudioCommand::CycleOutput { .. } => "Output cycle",
-        kestrel::AudioCommand::CycleOutputPort => "Port cycle",
-    }
-}
-
 fn optional_field(value: String) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -5351,41 +5259,15 @@ fn dispatch_commands(
                         ControllerOperation::SetAlertSustain { kind, duration },
                         "kestrel-alert-sustain",
                     ),
-                ApplicationCommand::Audio(command) => controller
-                    .request_operation(ControllerOperation::Audio(command), "kestrel-audio"),
-                ApplicationCommand::SetAudioBoostPercent(percent) => controller.request_operation(
-                    ControllerOperation::SetAudioBoostPercent(percent),
-                    "kestrel-audio-boost",
-                ),
-                ApplicationCommand::SetAudioOutputSwitch(mode) => controller.request_operation(
-                    ControllerOperation::SetAudioOutputSwitch(mode),
-                    "kestrel-audio-output-switch",
-                ),
-                ApplicationCommand::SetAudioDisconnectPolicy(policy) => controller
-                    .request_operation(
-                        ControllerOperation::SetAudioDisconnectPolicy(policy),
-                        "kestrel-audio-disconnect",
-                    ),
-                ApplicationCommand::SetAudioDisconnectVolumePercent(percent) => controller
-                    .request_operation(
-                        ControllerOperation::SetAudioDisconnectVolumePercent(percent),
-                        "kestrel-audio-disconnect-volume",
-                    ),
-                ApplicationCommand::SetAudioIncludeInactiveStreams(include) => controller
-                    .request_operation(
-                        ControllerOperation::SetAudioIncludeInactiveStreams(include),
-                        "kestrel-audio-inactive",
-                    ),
-                ApplicationCommand::AudioPreference(edit) => controller.request_targeted_operation(
-                    ControllerOperation::AudioPreference(edit),
-                    "kestrel-audio-preference",
-                    TargetedPanel::Audio,
-                ),
-                ApplicationCommand::Microphone(command) => controller.request_targeted_operation(
-                    ControllerOperation::Microphone(command),
-                    "kestrel-microphone",
-                    TargetedPanel::Microphone,
-                ),
+                ApplicationCommand::Audio(command) => {
+                    controller::audio::dispatch_mixer(&controller, command);
+                }
+                ApplicationCommand::AudioSettings(command) => {
+                    controller::audio::dispatch_settings(&controller, command);
+                }
+                ApplicationCommand::Microphone(command) => {
+                    controller::audio::dispatch_microphone(&controller, command);
+                }
                 ApplicationCommand::StartSpeedTest => controller.request_targeted_operation(
                     ControllerOperation::StartSpeedTest,
                     "kestrel-speed-test-start",

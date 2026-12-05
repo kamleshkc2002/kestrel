@@ -4,7 +4,7 @@ use crate::window::widgets::{on_spin_row_settled, plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, accessible::Property};
-use kestrel::{ApplicationCommand, ApplicationViewModel};
+use kestrel::{ApplicationCommand, ApplicationViewModel, AudioSettingsCommand};
 
 pub(super) fn add_audio_policy_group(
     group: &adw::PreferencesGroup,
@@ -43,7 +43,9 @@ pub(super) fn add_audio_policy_group(
     ]);
     let sender = commands.clone();
     on_spin_row_settled(&boost, move |value| {
-        let _ = sender.try_send(ApplicationCommand::SetAudioBoostPercent(value as u8));
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::BoostPercent(value as u8),
+        ));
     });
     audio_group.add(&boost);
     filter_rows.push((
@@ -75,7 +77,9 @@ pub(super) fn add_audio_policy_group(
         } else {
             kestrel::AudioOutputSwitch::DefaultOutput
         };
-        let _ = sender.try_send(ApplicationCommand::SetAudioOutputSwitch(mode));
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::OutputSwitch(mode),
+        ));
         gtk::glib::Propagation::Proceed
     });
     move_streams.add_suffix(&move_streams_switch);
@@ -110,7 +114,9 @@ pub(super) fn add_audio_policy_group(
         } else {
             kestrel::AudioDisconnectPolicy::PreserveVolume
         };
-        let _ = sender.try_send(ApplicationCommand::SetAudioDisconnectPolicy(policy));
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::DisconnectPolicy(policy),
+        ));
         gtk::glib::Propagation::Proceed
     });
     disconnect.add_suffix(&disconnect_switch);
@@ -136,8 +142,8 @@ pub(super) fn add_audio_policy_group(
     ]);
     let sender = commands.clone();
     on_spin_row_settled(&disconnect_volume, move |value| {
-        let _ = sender.try_send(ApplicationCommand::SetAudioDisconnectVolumePercent(
-            value as u8,
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::DisconnectVolumePercent(value as u8),
         ));
     });
     audio_group.add(&disconnect_volume);
@@ -162,7 +168,9 @@ pub(super) fn add_audio_policy_group(
     inactive_switch.set_tooltip_text(Some(inactive_label));
     let sender = commands.clone();
     inactive_switch.connect_state_set(move |_, include| {
-        let _ = sender.try_send(ApplicationCommand::SetAudioIncludeInactiveStreams(include));
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::IncludeInactiveStreams(include),
+        ));
         gtk::glib::Propagation::Proceed
     });
     inactive.add_suffix(&inactive_switch);
