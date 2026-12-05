@@ -4,8 +4,8 @@ use super::widgets::{icon_button, plain_row, turn_on_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, gdk, gio, glib};
-use kestrel::ApplicationCommand;
 use kestrel::view_model::{ShelfItemViewModel, ShelfViewModel};
+use kestrel::{ApplicationCommand, ShelfCommand};
 use kestrel_core::{ShelfContent, ShelfItemKind};
 use kestrel_platform::file_actions::{self, FileIdentity};
 use kestrel_services::shelf::ShelfInput;
@@ -35,7 +35,7 @@ pub(super) fn build_shelf_page(
     open_float.set_tooltip_text(Some("Open the shelf beside your other windows"));
     let sender = commands.clone();
     open_float.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::OpenShelfFloat);
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::OpenFloat));
     });
     header.append(&open_float);
     let clear = gtk::Button::with_label("Clear…");
@@ -171,14 +171,14 @@ fn build_shelf_row(
     let sender = commands.clone();
     let id = item.id;
     copy.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::CopyShelfItem(id));
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::Copy(id)));
     });
     if editable_image(item) {
         let edit = icon_button("document-edit-symbolic", "Open in the capture editor", true);
         let sender = commands.clone();
         let id = item.id;
         edit.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::EditShelfImage(id));
+            let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::EditImage(id)));
         });
         row.add_suffix(&edit);
     }
@@ -198,13 +198,13 @@ fn build_shelf_row(
     let id = item.id;
     let pinned = item.pinned;
     pin.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::PinShelfItem(id, !pinned));
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::Pin(id, !pinned)));
     });
     let remove = icon_button("user-trash-symbolic", "Remove this entry", true);
     let sender = commands.clone();
     let id = item.id;
     remove.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::RemoveShelfItem(id));
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::Remove(id)));
     });
     for button in [copy, pin, remove] {
         row.add_suffix(&button);
@@ -332,7 +332,7 @@ fn build_file_actions(
         let commands = commands.clone();
         show.connect_clicked(move |_| {
             popover.popdown();
-            let _ = commands.try_send(ApplicationCommand::ShelfRevealItem(id));
+            let _ = commands.try_send(ApplicationCommand::Shelf(ShelfCommand::Reveal(id)));
         });
     }
     content.append(&show);
@@ -411,11 +411,11 @@ fn confirm_move(
     let commands = commands.clone();
     dialog.connect_response(None, move |dialog, response| {
         if response == "move" {
-            let _ = commands.try_send(ApplicationCommand::ShelfMoveItem {
+            let _ = commands.try_send(ApplicationCommand::Shelf(ShelfCommand::Move {
                 id,
                 dest_dir: destination.clone(),
                 expected,
-            });
+            }));
         }
         dialog.close();
     });
@@ -487,11 +487,11 @@ fn open_rename_dialog(
     let commands = commands.clone();
     dialog.connect_response(None, move |dialog, response| {
         if response == "rename" {
-            let _ = commands.try_send(ApplicationCommand::ShelfRenameItem {
+            let _ = commands.try_send(ApplicationCommand::Shelf(ShelfCommand::Rename {
                 id,
                 new_name: entry.text().to_string(),
                 expected,
-            });
+            }));
         }
         dialog.close();
     });
@@ -532,7 +532,9 @@ fn build_shelf_settings(
         .build();
     let sender = commands.clone();
     keep.connect_active_notify(move |row| {
-        let _ = sender.try_send(ApplicationCommand::SetShelfKeep(row.is_active()));
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::SetKeep(
+            row.is_active(),
+        )));
     });
     group.add(&keep);
     let screenshots = adw::SwitchRow::builder()
@@ -542,7 +544,9 @@ fn build_shelf_settings(
         .build();
     let sender = commands.clone();
     screenshots.connect_active_notify(move |row| {
-        let _ = sender.try_send(ApplicationCommand::SetShelfAddScreenshots(row.is_active()));
+        let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::SetAddScreenshots(
+            row.is_active(),
+        )));
     });
     group.add(&screenshots);
     group
@@ -601,7 +605,9 @@ fn connect_clear(
                 _ => None,
             };
             if let Some(include_pinned) = include_pinned {
-                let _ = commands.try_send(ApplicationCommand::ClearShelf { include_pinned });
+                let _ = commands.try_send(ApplicationCommand::Shelf(ShelfCommand::Clear {
+                    include_pinned,
+                }));
             }
             dialog.close();
         });
@@ -641,7 +647,7 @@ pub(crate) fn attach_shelf_drop_target(
                 None
             };
             if let Some(input) = input {
-                let _ = sender.try_send(ApplicationCommand::AddToShelf(input));
+                let _ = sender.try_send(ApplicationCommand::Shelf(ShelfCommand::Add(input)));
             }
             drop.finish(gdk::DragAction::COPY);
         });

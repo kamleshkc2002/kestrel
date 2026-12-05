@@ -711,7 +711,9 @@ pub(super) fn add_scratchpad_limits_group(
         let sender = commands.clone();
         on_spin_row_settled(&row, move |value| {
             let value = (value as u32).clamp(min, max);
-            let _ = sender.try_send(ApplicationCommand::SetScratchpadLimit(limit(value)));
+            let _ = sender.try_send(ApplicationCommand::Scratchpad(
+                kestrel::ScratchpadCommand::SetLimit(limit(value)),
+            ));
         });
         filter_rows.push((
             row.clone().upcast(),

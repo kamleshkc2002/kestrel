@@ -15,6 +15,7 @@ UI_PATHS = (
     "apps/kestrel/src/window/",
     "apps/kestrel/src/view_model/",
     "apps/kestrel/src/main.rs",
+    "apps/kestrel/src/controller/",
     "apps/kestrel/src/status_notifier.rs",
     "apps/kestrel/src/layer_shell.rs",
     "data/icons/",
