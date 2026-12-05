@@ -2,6 +2,7 @@
 //! feature module adds its commands, operations, and handlers to
 //! `ApplicationController` and `ControllerState` in its own `impl` blocks.
 
+pub(crate) mod audio;
 pub(crate) mod keep_awake;
 pub(crate) mod overlay;
 pub(crate) mod processes;

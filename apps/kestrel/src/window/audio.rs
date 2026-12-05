@@ -6,8 +6,8 @@ use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property};
 use kestrel::{
     ApplicationCommand, AudioCycleDirection, AudioDirection, AudioOutputViewModel,
-    AudioPreferenceEdit, AudioStreamViewModel, AudioViewModel, DevicePriorityViewModel,
-    MicrophoneCommand, MicrophoneViewModel, PanelMoveDirection,
+    AudioPreferenceEdit, AudioSettingsCommand, AudioStreamViewModel, AudioViewModel,
+    DevicePriorityViewModel, MicrophoneCommand, MicrophoneViewModel, PanelMoveDirection,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -460,7 +460,9 @@ fn send_on_click(
 ) {
     let sender = commands.clone();
     button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::AudioPreference(edit.clone()));
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::Preference(edit.clone()),
+        ));
     });
 }
 
@@ -547,8 +549,8 @@ fn build_priority_group(
     follow.update_property(&[Property::Label(&format!("Follow the {kind} ranking"))]);
     let sender = commands.clone();
     follow.connect_state_set(move |_, follow| {
-        let _ = sender.try_send(ApplicationCommand::AudioPreference(
-            AudioPreferenceEdit::Follow { direction, follow },
+        let _ = sender.try_send(ApplicationCommand::AudioSettings(
+            AudioSettingsCommand::Preference(AudioPreferenceEdit::Follow { direction, follow }),
         ));
         gtk::glib::Propagation::Proceed
     });
