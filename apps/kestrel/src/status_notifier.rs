@@ -1,6 +1,7 @@
 use crate::{
-    ApplicationCommand, ApplicationViewModel, FocusTarget, KeepAwakeStamp, QuickToggleId,
-    QuickToggleViewModel, RecordingCommand, RecordingRequest, RecordingViewModel, ShelfCommand,
+    ApplicationCommand, ApplicationViewModel, FocusTarget, KeepAwakeCommand, KeepAwakeStamp,
+    QuickToggleId, QuickToggleViewModel, RecordingCommand, RecordingRequest, RecordingViewModel,
+    ShelfCommand,
     tray_icon::{application_icons as application_icon_pixmaps, readout_icon},
 };
 use async_channel::Sender;
@@ -736,7 +737,10 @@ fn keep_awake_item<T: Tray>(
             MenuItem::from(StandardItem {
                 label: duration.label(),
                 activate: Box::new(move |_: &mut T| {
-                    send(&sender, ApplicationCommand::StartKeepAwake(duration))
+                    send(
+                        &sender,
+                        ApplicationCommand::KeepAwake(KeepAwakeCommand::Start(duration)),
+                    )
                 }),
                 ..StandardItem::default()
             })
@@ -750,7 +754,10 @@ fn keep_awake_item<T: Tray>(
             enabled: state.active,
             icon_name: "media-playback-stop-symbolic".to_owned(),
             activate: Box::new(move |_: &mut T| {
-                send(&stop_sender, ApplicationCommand::StopKeepAwake)
+                send(
+                    &stop_sender,
+                    ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop),
+                )
             }),
             ..StandardItem::default()
         }

@@ -12,8 +12,8 @@ use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property, glib};
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, AudioCommand, AudioViewModel, FocusTarget,
-    MicrophoneCommand, MicrophoneViewModel, PeripheralKind, QuickToggleCommand, QuickToggleId,
-    QuickToggleMutation, QuickToggleViewModel, RecordingCommand, RecordingRequest,
+    KeepAwakeCommand, MicrophoneCommand, MicrophoneViewModel, PeripheralKind, QuickToggleCommand,
+    QuickToggleId, QuickToggleMutation, QuickToggleViewModel, RecordingCommand, RecordingRequest,
     RecordingViewModel, output_icon,
     view_model::{
         AccessoryLevel, AccessoryReading, ActiveAlertViewModel, ControlFeedback, ControlReadings,
@@ -955,7 +955,7 @@ fn keep_awake_item(remaining: &str, commands: &Sender<ApplicationCommand>) -> gt
     stop.update_property(&[Property::Label(&label)]);
     let commands = commands.clone();
     stop.connect_clicked(move |_| {
-        let _ = commands.try_send(ApplicationCommand::StopKeepAwake);
+        let _ = commands.try_send(ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop));
     });
     item.append(&stop);
     item

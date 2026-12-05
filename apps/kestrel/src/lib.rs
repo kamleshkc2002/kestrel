@@ -540,6 +540,17 @@ pub enum ShelfCommand {
     OpenFloat,
 }
 
+/// Keep-awake sessions from the window, tray, overlay, or command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAwakeCommand {
+    /// Starts or restarts a session and makes its length the choice.
+    Start(KeepAwakeDuration),
+    /// Releases the inhibitor and clears the session.
+    Stop,
+    /// Stores the length, restarting a running session from now.
+    SetChoice(KeepAwakeDuration),
+}
+
 /// Scratchpad tab and editor actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScratchpadCommand {
@@ -593,12 +604,8 @@ pub enum ApplicationCommand {
     QuickToggle(QuickToggleCommand),
     /// Flips a quick toggle from its current observed state.
     FlipQuickToggle(QuickToggleId),
-    /// Starts or restarts a keep-awake session and makes its length the choice.
-    StartKeepAwake(KeepAwakeDuration),
-    /// Releases the keep-awake inhibitor and clears the session.
-    StopKeepAwake,
-    /// Stores the keep-awake length, restarting a running session from now.
-    SetKeepAwakeChoice(KeepAwakeDuration),
+    /// Keep-awake sessions and their chosen length.
+    KeepAwake(KeepAwakeCommand),
     SetFeatureEnabled {
         feature_id: String,
         enabled: bool,

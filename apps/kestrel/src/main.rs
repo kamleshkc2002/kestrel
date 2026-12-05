@@ -609,9 +609,11 @@ fn inline_command_operation(action: CommandLineAction) -> Option<ControllerOpera
         CommandLineAction::UndoPreset => ControllerOperation::UndoPreset,
         CommandLineAction::QuickToggle(id) => ControllerOperation::FlipQuickToggle(id),
         CommandLineAction::StartKeepAwake(duration) => {
-            ControllerOperation::StartKeepAwake(duration)
+            ControllerOperation::KeepAwake(kestrel::KeepAwakeCommand::Start(duration))
         }
-        CommandLineAction::StopKeepAwake => ControllerOperation::StopKeepAwake,
+        CommandLineAction::StopKeepAwake => {
+            ControllerOperation::KeepAwake(kestrel::KeepAwakeCommand::Stop)
+        }
         CommandLineAction::ShelfClear => ControllerOperation::Shelf(ShelfOperation::Clear {
             include_pinned: false,
         }),
@@ -1107,9 +1109,7 @@ enum ControllerOperation {
     Refresh,
     QuickToggle(kestrel::QuickToggleCommand),
     FlipQuickToggle(kestrel::QuickToggleId),
-    StartKeepAwake(kestrel::KeepAwakeDuration),
-    StopKeepAwake,
-    SetKeepAwakeChoice(kestrel::KeepAwakeDuration),
+    KeepAwake(kestrel::KeepAwakeCommand),
     SetFeatureEnabled {
         feature_id: String,
         enabled: bool,
@@ -2410,55 +2410,12 @@ impl ApplicationController {
         }
     }
 
-    /// Pushes the keep-awake submenu to the tray, if it is open.
-    fn publish_tray_keep_awake(&self, view_model: &ApplicationViewModel) {
-        let Some(sink) = self.tray_keep_awake.borrow().clone() else {
-            return;
-        };
-        sink.publish(kestrel::TrayKeepAwake::from_view_model(view_model));
-    }
-
     /// Pushes the update item to the tray, if it is open.
     fn publish_tray_update(&self, view_model: &ApplicationViewModel) {
         let Some(sink) = self.tray_update.borrow().clone() else {
             return;
         };
         sink.publish(kestrel::TrayUpdate::from_view_model(view_model));
-    }
-
-    /// Whether `stamp` is not older than the keep-awake state already shown.
-    fn keep_awake_stamp_is_current(&self, stamp: Option<kestrel::KeepAwakeStamp>) -> bool {
-        match (stamp, self.last_keep_awake_stamp.get()) {
-            (Some(incoming), Some(applied)) => incoming >= applied,
-            _ => true,
-        }
-    }
-
-    /// Avoids regressing the keep-awake row when a full refresh predates a tick.
-    fn settle_keep_awake(&self, view_model: &mut ApplicationViewModel) {
-        let toggle = view_model
-            .quick_toggles
-            .iter()
-            .find(|toggle| toggle.id == kestrel::QuickToggleId::KeepAwake);
-        let Some(toggle) = toggle else {
-            return;
-        };
-        if self.keep_awake_stamp_is_current(toggle.keep_awake_stamp) {
-            self.last_keep_awake_stamp.set(toggle.keep_awake_stamp);
-            *self.last_keep_awake.borrow_mut() = Some(toggle.clone());
-            return;
-        }
-        let newer = self.last_keep_awake.borrow().clone();
-        let Some(newer) = newer else {
-            return;
-        };
-        if let Some(toggle) = view_model
-            .quick_toggles
-            .iter_mut()
-            .find(|toggle| toggle.id == kestrel::QuickToggleId::KeepAwake)
-        {
-            *toggle = newer;
-        }
     }
 
     /// Cancels a running update check and waits for its worker, so curl's
@@ -3225,20 +3182,6 @@ impl ApplicationController {
         }
     }
 
-    /// Republishes the whole view model after a session ended on its own.
-    fn finish_keep_awake_expiry(&self) {
-        let view_model = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.refresh_command_results();
-            guard.view_model()
-        };
-        // A snapshot, not an operation result: a running operation keeps its state.
-        self.apply_refresh_result(Ok((view_model, String::new())), TargetedPanel::Full);
-    }
-
     fn finish_tick(&self, update: TickUpdate) {
         self.monitoring.set(false);
         let TickUpdate {
@@ -3732,27 +3675,7 @@ impl ControllerState {
                 }
             }
             ControllerOperation::FlipQuickToggle(id) => self.flip_quick_toggle(id),
-            ControllerOperation::StartKeepAwake(duration) => {
-                match self.runtime.start_keep_awake(duration) {
-                    Some(Ok(_)) => "Keep awake started".to_owned(),
-                    Some(Err(error)) => format!("Keep awake failed: {error}"),
-                    None => "Keep awake is not available".to_owned(),
-                }
-            }
-            ControllerOperation::StopKeepAwake => {
-                if self.runtime.stop_keep_awake() {
-                    "Keep awake stopped".to_owned()
-                } else {
-                    "Keep awake is not available".to_owned()
-                }
-            }
-            ControllerOperation::SetKeepAwakeChoice(duration) => {
-                match self.runtime.set_keep_awake_choice(duration) {
-                    Some(Ok(_)) => "Keep awake restarted".to_owned(),
-                    Some(Err(error)) => format!("Keep awake failed: {error}"),
-                    None => format!("Keep awake set to {}", duration.label()),
-                }
-            }
+            ControllerOperation::KeepAwake(command) => self.run_keep_awake_operation(command),
             ControllerOperation::SetFeatureEnabled {
                 feature_id,
                 enabled,
@@ -5539,16 +5462,9 @@ fn dispatch_commands(
                     ControllerOperation::FlipQuickToggle(id),
                     "kestrel-quick-toggle",
                 ),
-                ApplicationCommand::StartKeepAwake(duration) => controller.request_operation(
-                    ControllerOperation::StartKeepAwake(duration),
-                    "kestrel-keep-awake",
-                ),
-                ApplicationCommand::StopKeepAwake => controller
-                    .request_operation(ControllerOperation::StopKeepAwake, "kestrel-keep-awake"),
-                ApplicationCommand::SetKeepAwakeChoice(duration) => controller.request_operation(
-                    ControllerOperation::SetKeepAwakeChoice(duration),
-                    "kestrel-keep-awake",
-                ),
+                ApplicationCommand::KeepAwake(command) => {
+                    controller::keep_awake::dispatch(&controller, command);
+                }
                 ApplicationCommand::SetFeatureEnabled {
                     feature_id,
                     enabled,
