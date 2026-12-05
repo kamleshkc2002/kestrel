@@ -12,7 +12,10 @@ use crate::window::widgets::{
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation};
-use kestrel::{ApplicationCommand, ApplicationViewModel, view_model::accessory_module_status};
+use kestrel::{
+    ApplicationCommand, ApplicationViewModel, OverlayCommand, QuickPanelCommand,
+    view_model::accessory_module_status,
+};
 use kestrel_core::{AppearancePreference, CloseAction};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -404,7 +407,9 @@ fn add_overlay_group(
         on_spin_row_settled(&row, move |value| {
             let level = (value as u8).clamp(minimum, maximum);
             let (warning, critical) = pair(level, levels);
-            let _ = sender.try_send(ApplicationCommand::SetAccessoryLevels { warning, critical });
+            let _ = sender.try_send(ApplicationCommand::Overlay(
+                OverlayCommand::SetAccessoryLevels { warning, critical },
+            ));
         });
         filter_rows.push((
             row.clone().upcast(),
@@ -489,7 +494,10 @@ fn overlay_module_row(
         .build();
     let sender = commands.clone();
     toggle.connect_state_set(move |_, shown| {
-        let _ = sender.try_send(ApplicationCommand::SetOverlayModule { module, shown });
+        let _ = sender.try_send(ApplicationCommand::Overlay(OverlayCommand::SetModule {
+            module,
+            shown,
+        }));
         gtk::glib::Propagation::Proceed
     });
     row.add_suffix(&toggle);
@@ -544,7 +552,9 @@ fn add_quick_panel_group(
         };
         let mut changed = current.clone();
         changed.push(id.clone());
-        let _ = sender.try_send(ApplicationCommand::SetQuickPanelFavorites(changed));
+        let _ = sender.try_send(ApplicationCommand::QuickPanel(
+            QuickPanelCommand::SetFavorites(changed),
+        ));
     });
     let add_row = plain_row().title("Add a tool").build();
     add_row.add_suffix(&choices);
@@ -577,7 +587,9 @@ fn add_quick_panel_group(
                 };
                 let mut changed = current.clone();
                 changed.swap(index, target);
-                let _ = sender.try_send(ApplicationCommand::SetQuickPanelFavorites(changed));
+                let _ = sender.try_send(ApplicationCommand::QuickPanel(
+                    QuickPanelCommand::SetFavorites(changed),
+                ));
             });
             row.add_suffix(&button);
         }
@@ -591,7 +603,9 @@ fn add_quick_panel_group(
         remove.connect_clicked(move |_| {
             let mut changed = current.clone();
             changed.remove(index);
-            let _ = sender.try_send(ApplicationCommand::SetQuickPanelFavorites(changed));
+            let _ = sender.try_send(ApplicationCommand::QuickPanel(
+                QuickPanelCommand::SetFavorites(changed),
+            ));
         });
         row.add_suffix(&remove);
         filter_rows.push((
