@@ -107,9 +107,10 @@ pub enum CommandProviderSwitch {
     Clipboard(bool),
 }
 
-/// Snippet-library action from the window.
+/// Snippet library, search, and editor actions from the Notes page, and the
+/// snippet settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnippetCommand {
+pub enum SnippetsCommand {
     /// Renders and types a stored snippet.
     Insert(String),
     /// Validates and stores a snippet.
@@ -120,6 +121,14 @@ pub enum SnippetCommand {
         content: String,
     },
     Delete(String),
+    /// Runs the snippet search whose results the window shows.
+    Search(String),
+    /// Loads one stored snippet into the editor.
+    Edit(String),
+    /// Opens an empty editor for a new snippet.
+    New,
+    SetLimit(SnippetLimit),
+    SetProvider(SnippetProviderPreference),
 }
 
 /// Snippet bound edited from settings.
@@ -775,16 +784,8 @@ pub enum ApplicationCommand {
     },
     /// Runs a manual clean of the single link on the clipboard.
     CleanClipboardLink,
-    /// Snippet-library action.
-    Snippet(SnippetCommand),
-    /// Runs the snippet search whose results the window shows.
-    SnippetSearch(String),
-    /// Loads one stored snippet into the editor.
-    SnippetEdit(String),
-    /// Opens an empty editor for a new snippet.
-    SnippetNew,
-    SetSnippetLimit(SnippetLimit),
-    SetSnippetProvider(SnippetProviderPreference),
+    /// Snippet library, editor, and settings actions.
+    Snippets(SnippetsCommand),
     /// Scratchpad tab and editor actions.
     Scratchpad(ScratchpadCommand),
     /// Shelf entries, the floating shelf, and the install handoff.
