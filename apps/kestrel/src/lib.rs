@@ -387,7 +387,7 @@ impl AudioPreferenceEdit {
                     AudioDirection::Output => &mut audio.follow_output_priority,
                     AudioDirection::Input => &mut audio.follow_input_priority,
                 };
-                *current != std::mem::replace(current, *follow)
+                *follow != std::mem::replace(current, *follow)
             }
             Self::Pin(application_id) => append_bounded(
                 &mut audio.mixer_favorites,
@@ -867,6 +867,16 @@ mod tests {
         assert!(!up.apply(&mut audio), "already first");
         assert_eq!(audio.output_priority, ["headset", "speakers"]);
         assert!(audio.input_priority.is_empty(), "directions are separate");
+        let follow = |follow| AudioPreferenceEdit::Follow {
+            direction: AudioDirection::Output,
+            follow,
+        };
+        assert!(follow(true).apply(&mut audio));
+        assert!(!follow(true).apply(&mut audio), "already following");
+        assert!(audio.follow_output_priority);
+        assert!(!audio.follow_input_priority, "directions are separate");
+        assert!(follow(false).apply(&mut audio));
+        assert!(!audio.follow_output_priority);
         assert!(
             AudioPreferenceEdit::Unrank {
                 direction: AudioDirection::Output,
