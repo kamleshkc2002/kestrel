@@ -4,8 +4,8 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property};
 use kestrel::{
-    ApplicationCommand, ListenersViewModel, ProcessActionKind, ProcessRequest, ProcessRowViewModel,
-    ProcessesViewModel,
+    ApplicationCommand, ListenersViewModel, ProcessActionKind, ProcessRowViewModel,
+    ProcessesCommand, ProcessesViewModel,
 };
 
 use super::widgets::{SearchGuard, icon_button, plain_row, stacked_row};
@@ -96,7 +96,7 @@ impl ProcessesPanel {
                         let sender = commands.clone();
                         stop.connect_clicked(move |_| {
                             let _ = sender.try_send(ApplicationCommand::Processes(
-                                ProcessRequest::Confirm {
+                                ProcessesCommand::Confirm {
                                     identity,
                                     action: ProcessActionKind::Terminate,
                                 },
@@ -143,14 +143,14 @@ pub(super) fn build_processes_panel(
         if handler_guard.get() {
             return;
         }
-        let _ = sender.try_send(ApplicationCommand::Processes(ProcessRequest::Search(
+        let _ = sender.try_send(ApplicationCommand::Processes(ProcessesCommand::Search(
             entry.text().to_string(),
         )));
     });
     let refresh = icon_button("view-refresh-symbolic", "Refresh processes", true);
     let sender = commands.clone();
     refresh.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::Processes(ProcessRequest::Refresh));
+        let _ = sender.try_send(ApplicationCommand::Processes(ProcessesCommand::Refresh));
     });
     let search_row = adw::ActionRow::new();
     search_row.set_title("Search");
@@ -215,7 +215,7 @@ fn process_row(row: &ProcessRowViewModel, commands: &Sender<ApplicationCommand>)
         let identity = row.identity;
         let kind = action.action;
         button.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Processes(ProcessRequest::Confirm {
+            let _ = sender.try_send(ApplicationCommand::Processes(ProcessesCommand::Confirm {
                 identity,
                 action: kind,
             }));

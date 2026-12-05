@@ -478,9 +478,9 @@ pub enum ProcessActionKind {
     Restart { escalate: bool },
 }
 
-/// Process inspector request from the window or a command.
+/// Process inspector requests from the window, Settings, or a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProcessRequest {
+pub enum ProcessesCommand {
     Search(String),
     Refresh,
     Confirm {
@@ -491,6 +491,8 @@ pub enum ProcessRequest {
         identity: kestrel_platform::processes::ProcessIdentity,
         action: ProcessActionKind,
     },
+    /// Changes one inspector bound from Settings.
+    SetLimit(ProcessLimit),
 }
 
 /// Shelf entries, the floating shelf, and the install handoff for dropped files.
@@ -734,7 +736,6 @@ pub enum ApplicationCommand {
     ResetSavedPins,
     SetCaptureLimit(CaptureLimit),
     SetCaptureAfterScreenshot(CaptureAfterScreenshot),
-    SetProcessLimit(ProcessLimit),
     SetLoggingSetting(LoggingSetting),
     Overlay(OverlayCommand),
     /// Opens the log folder in the file manager.
@@ -747,7 +748,7 @@ pub enum ApplicationCommand {
         command: String,
         trigger: Option<kestrel_core::ShortcutTrigger>,
     },
-    Processes(ProcessRequest),
+    Processes(ProcessesCommand),
     Camera(CameraRequest),
     Recording(RecordingCommand),
     CopyText(String),
