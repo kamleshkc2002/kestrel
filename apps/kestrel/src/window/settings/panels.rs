@@ -4,7 +4,9 @@ use crate::window::widgets::{on_spin_row_settled, plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property};
-use kestrel::{AlertKind, ApplicationCommand, ApplicationViewModel, PanelMoveDirection};
+use kestrel::{
+    AlertKind, ApplicationCommand, ApplicationViewModel, PanelMoveDirection, ProcessesCommand,
+};
 use std::{cell::RefCell, time::Duration};
 
 thread_local! {
@@ -351,7 +353,9 @@ pub(super) fn add_process_limits_group(
         let sender = commands.clone();
         on_spin_row_settled(&row, move |value| {
             let value = (value as u32).clamp(min, max);
-            let _ = sender.try_send(ApplicationCommand::SetProcessLimit(limit(value)));
+            let _ = sender.try_send(ApplicationCommand::Processes(ProcessesCommand::SetLimit(
+                limit(value),
+            )));
         });
         filter_rows.push((
             row.clone().upcast(),

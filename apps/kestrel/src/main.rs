@@ -49,6 +49,7 @@ use kestrel_platform::update_install::{DownloadedUpdate, UpdateInstallErrorKind}
 use kestrel_services::alerts::notification_text;
 use kestrel_services::update_install::InstallPhase;
 
+use controller::processes::ProcessesOperation;
 use controller::shelf::{ShelfOperation, shelf_capture_add};
 use window::{FloatingSurface, ShelfSurface, StatusOverlay, WindowView};
 
@@ -1184,7 +1185,6 @@ enum ControllerOperation {
     ResetSavedPins,
     SetCaptureLimit(kestrel::CaptureLimit),
     SetCaptureAfterScreenshot(kestrel::CaptureAfterScreenshot),
-    SetProcessLimit(kestrel::ProcessLimit),
     SetLoggingSetting(kestrel::LoggingSetting),
     Overlay(kestrel::OverlayCommand),
     ClearLogs,
@@ -1194,7 +1194,7 @@ enum ControllerOperation {
     },
     SetScreenToolsSetting(kestrel::ScreenToolsSetting),
     SetRecordingSetting(kestrel::RecordingSetting),
-    RefreshProcesses,
+    Processes(ProcessesOperation),
     SetClipboardFilterSensitive(bool),
     SetClipboardPastePlainText(bool),
     SetUrlCleanupAutomatic(bool),
@@ -3428,81 +3428,6 @@ impl ApplicationController {
         );
     }
 
-    fn confirm_process(
-        &self,
-        identity: kestrel_platform::processes::ProcessIdentity,
-        action: kestrel::ProcessActionKind,
-    ) {
-        let result = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .runtime
-            .process_confirmation(identity, action);
-        let window = self.window.borrow();
-        let Some(view) = window.as_ref() else {
-            return;
-        };
-        let confirmation = match result {
-            Ok(confirmation) => confirmation,
-            Err(error) => {
-                view.show_message(&error);
-                return;
-            }
-        };
-        let (heading, confirm) = match action {
-            kestrel::ProcessActionKind::Terminate => ("End process?", "End"),
-            kestrel::ProcessActionKind::Kill => ("Kill process?", "Kill"),
-            kestrel::ProcessActionKind::Restart { .. } => ("Restart?", "Restart"),
-        };
-        let dialog = adw::MessageDialog::builder()
-            .transient_for(&view.window)
-            .heading(heading)
-            .body(confirmation.scope)
-            .build();
-        dialog.add_responses(&[("cancel", "Cancel"), ("confirm", confirm)]);
-        if confirmation.can_escalate {
-            // Escalation sends SIGKILL to members still running after the deadline.
-            dialog.add_response("force", "Force restart");
-            dialog.set_response_appearance("force", adw::ResponseAppearance::Destructive);
-        }
-        dialog.set_close_response("cancel");
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
-        let commands = self.commands.clone();
-        dialog.connect_response(None, move |dialog, response| {
-            let action = match (response, action) {
-                ("confirm", action) => Some(action),
-                ("force", kestrel::ProcessActionKind::Restart { .. }) => {
-                    Some(kestrel::ProcessActionKind::Restart { escalate: true })
-                }
-                _ => None,
-            };
-            if let Some(action) = action {
-                let _ = commands.try_send(ApplicationCommand::Processes(
-                    kestrel::ProcessRequest::Run { identity, action },
-                ));
-            }
-            dialog.close();
-        });
-        dialog.present();
-    }
-
-    /// Filters the process list on the GTK thread; rows are already bounded.
-    fn search_processes(&self, query: String) {
-        let processes = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.process_query = query;
-            guard.runtime.processes_view_model(&guard.process_query)
-        };
-        if let Some(view) = self.window.borrow().as_ref() {
-            view.set_processes(&processes);
-        }
-    }
-
     /// Stops services and session resources, deletes the chosen paths on a
     /// worker, then reports each result before quitting.
     fn begin_uninstall(
@@ -3561,52 +3486,6 @@ impl ApplicationController {
         });
     }
 
-    /// Runs a confirmed action on a worker without holding the controller
-    /// lock, since a termination waits for its grace period.
-    fn request_process_action(
-        &self,
-        identity: kestrel_platform::processes::ProcessIdentity,
-        action: kestrel::ProcessActionKind,
-    ) {
-        if self.refreshing.replace(true) {
-            if let Some(view) = self.window.borrow().as_ref() {
-                view.show_message("Another operation is still running");
-            }
-            return;
-        }
-        if let Some(view) = self.window.borrow().as_ref() {
-            view.set_refreshing(true);
-        }
-        self.targeted.set(TargetedPanel::Processes);
-        let state = Arc::clone(&self.state);
-        let results = self.refresh_results.clone();
-        let worker = thread::Builder::new()
-            .name("kestrel-process-action".to_owned())
-            .spawn(move || {
-                let running = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .runtime
-                    .processes_is_running();
-                let message = if running {
-                    kestrel::run_process_action(identity, action)
-                } else {
-                    "Processes are not running; enable system.processes in the Feature Hub."
-                        .to_owned()
-                };
-                let guard = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = guard.runtime.refresh_processes();
-                let _ = results.send_blocking(Ok((guard.view_model(), message)));
-            });
-        if let Err(error) = worker {
-            log::warn!("kestrel-process-action could not start");
-            self.finish_refresh(Err(format!(
-                "Could not start the process action worker: {error}"
-            )));
-        }
-    }
     fn current_view_model(&self) -> ApplicationViewModel {
         self.state
             .lock()
@@ -3904,11 +3783,9 @@ impl ControllerState {
                 .cancel_speed_test()
                 .map(|()| "Speed test cancellation requested".to_owned())
                 .unwrap_or_else(|error| error),
-            ControllerOperation::RefreshProcesses => self
-                .runtime
-                .refresh_processes()
-                .map(|()| "Process list refresh requested".to_owned())
-                .unwrap_or_else(|error| error),
+            ControllerOperation::Processes(operation) => {
+                self.run_processes_operation(operation, config_path)?
+            }
             ControllerOperation::Capture(operation) => match operation {
                 CaptureOperation::Begin(mode) => self
                     .runtime
@@ -4251,20 +4128,6 @@ impl ControllerState {
                     config_path,
                     format!("After a screenshot: {}", after.label()),
                 )?
-            }
-            ControllerOperation::SetProcessLimit(limit) => {
-                let mut candidate = self.configuration.clone();
-                let message = match limit {
-                    kestrel::ProcessLimit::RefreshMillis(millis) => {
-                        candidate.processes.refresh_millis = millis;
-                        format!("Processes refresh every {millis} ms")
-                    }
-                    kestrel::ProcessLimit::MaxRows(rows) => {
-                        candidate.processes.max_rows = rows;
-                        format!("Processes show at most {rows} rows")
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
             }
             ControllerOperation::SetLoggingSetting(setting) => {
                 let mut candidate = self.configuration.clone();
@@ -5588,24 +5451,9 @@ fn dispatch_commands(
                         TargetedPanel::Capture,
                     );
                 }
-                ApplicationCommand::Processes(request) => match request {
-                    kestrel::ProcessRequest::Search(query) => controller.search_processes(query),
-                    kestrel::ProcessRequest::Refresh => controller.request_targeted_operation(
-                        ControllerOperation::RefreshProcesses,
-                        "kestrel-processes",
-                        TargetedPanel::Processes,
-                    ),
-                    kestrel::ProcessRequest::Confirm { identity, action } => {
-                        controller.confirm_process(identity, action);
-                    }
-                    kestrel::ProcessRequest::Run { identity, action } => {
-                        controller.request_process_action(identity, action);
-                    }
-                },
-                ApplicationCommand::SetProcessLimit(limit) => controller.request_operation(
-                    ControllerOperation::SetProcessLimit(limit),
-                    "kestrel-process-limit",
-                ),
+                ApplicationCommand::Processes(command) => {
+                    controller::processes::dispatch(&controller, command);
+                }
                 ApplicationCommand::SetLoggingSetting(setting) => controller.request_operation(
                     ControllerOperation::SetLoggingSetting(setting),
                     "kestrel-logging-setting",
