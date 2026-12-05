@@ -6,7 +6,7 @@ use super::widgets::{
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Orientation, PolicyType, accessible::Property};
-use kestrel::ApplicationCommand;
+use kestrel::{ApplicationCommand, SnippetsCommand};
 
 pub(super) struct SnippetPanel {
     pub(super) container: gtk::Box,
@@ -110,7 +110,9 @@ pub(super) fn build_snippet_panel(
         if handler_guard.get() {
             return;
         }
-        let _ = sender.try_send(ApplicationCommand::SnippetSearch(entry.text().to_string()));
+        let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Search(
+            entry.text().to_string(),
+        )));
     });
     if !snippets.search_query.is_empty() {
         guard.set(true);
@@ -126,7 +128,9 @@ pub(super) fn build_snippet_panel(
         && snippets.items.is_empty()
         && snippets.total > 0
     {
-        let _ = commands.try_send(ApplicationCommand::SnippetSearch(String::new()));
+        let _ = commands.try_send(ApplicationCommand::Snippets(SnippetsCommand::Search(
+            String::new(),
+        )));
     }
     let panel = SnippetPanel {
         container: container.clone(),
@@ -209,7 +213,7 @@ pub(super) fn fill_snippet_panel(
     new_button.update_property(&[Property::Label("New snippet")]);
     let sender = commands.clone();
     new_button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::SnippetNew);
+        let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::New));
     });
     let save = gtk::Button::with_label("Save");
     save.set_sensitive(editable);
@@ -227,7 +231,7 @@ pub(super) fn fill_snippet_panel(
         let text = buffer
             .text(&buffer.start_iter(), &buffer.end_iter(), false)
             .to_string();
-        let _ = sender.try_send(ApplicationCommand::Snippet(kestrel::SnippetCommand::Save {
+        let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Save {
             name: name_entry.text().to_string(),
             folder: folder_entry.text().to_string(),
             trigger: trigger_entry.text().to_string(),
@@ -287,9 +291,9 @@ pub(super) fn fill_snippet_panel(
         let sender = commands.clone();
         let name = item.name.clone();
         insert.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Snippet(
-                kestrel::SnippetCommand::Insert(name.clone()),
-            ));
+            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Insert(
+                name.clone(),
+            )));
         });
         controls.append(&insert);
 
@@ -298,7 +302,9 @@ pub(super) fn fill_snippet_panel(
         let sender = commands.clone();
         let name = item.name.clone();
         edit.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::SnippetEdit(name.clone()));
+            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Edit(
+                name.clone(),
+            )));
         });
         controls.append(&edit);
 
@@ -308,9 +314,9 @@ pub(super) fn fill_snippet_panel(
         let sender = commands.clone();
         let name = item.name.clone();
         delete.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Snippet(
-                kestrel::SnippetCommand::Delete(name.clone()),
-            ));
+            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Delete(
+                name.clone(),
+            )));
         });
         controls.append(&delete);
         row.add_suffix(&controls);
