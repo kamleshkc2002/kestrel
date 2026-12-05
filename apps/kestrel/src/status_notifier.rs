@@ -1,6 +1,6 @@
 use crate::{
     ApplicationCommand, ApplicationViewModel, FocusTarget, KeepAwakeStamp, QuickToggleId,
-    QuickToggleViewModel, RecordingRequest, RecordingViewModel, ShelfCommand,
+    QuickToggleViewModel, RecordingCommand, RecordingRequest, RecordingViewModel, ShelfCommand,
     tray_icon::{application_icons as application_icon_pixmaps, readout_icon},
 };
 use async_channel::Sender;
@@ -783,7 +783,9 @@ fn stop_recording_item<T: Tray>(
             activate: Box::new(move |_: &mut T| {
                 send(
                     &sender,
-                    ApplicationCommand::Recording(RecordingRequest::Stop),
+                    ApplicationCommand::Recording(RecordingCommand::Request(
+                        RecordingRequest::Stop,
+                    )),
                 )
             }),
             ..StandardItem::default()

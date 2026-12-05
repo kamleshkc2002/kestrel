@@ -8,19 +8,23 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property, glib};
 use kestrel::{
-    ApplicationCommand, AudioTrack, RecordingControls, RecordingExportViewModel, RecordingRequest,
-    RecordingSetting, RecordingSource, RecordingViewModel,
+    ApplicationCommand, AudioTrack, RecordingCommand, RecordingControls, RecordingExportViewModel,
+    RecordingRequest, RecordingSetting, RecordingSource, RecordingViewModel,
 };
 
 const FRAMERATES: [u32; 4] = [15, 24, 30, 60];
 const CLOCK_TICK: Duration = Duration::from_millis(500);
 
 fn send(commands: &Sender<ApplicationCommand>, request: RecordingRequest) {
-    let _ = commands.try_send(ApplicationCommand::Recording(request));
+    let _ = commands.try_send(ApplicationCommand::Recording(RecordingCommand::Request(
+        request,
+    )));
 }
 
 fn set(commands: &Sender<ApplicationCommand>, setting: RecordingSetting) {
-    let _ = commands.try_send(ApplicationCommand::SetRecordingSetting(setting));
+    let _ = commands.try_send(ApplicationCommand::Recording(RecordingCommand::SetSetting(
+        setting,
+    )));
 }
 
 fn button(label: &str, suggested: bool) -> gtk::Button {
@@ -353,7 +357,9 @@ fn takes_group(
         let sender = commands.clone();
         let path = take.path.clone();
         trim.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::TrimRecording(path.clone()));
+            let _ = sender.try_send(ApplicationCommand::Recording(RecordingCommand::Trim(
+                path.clone(),
+            )));
         });
         actions.append(&trim);
         let delete = gtk::Button::from_icon_name("user-trash-symbolic");

@@ -252,6 +252,17 @@ pub enum RecordingSetting {
     /// Records one application's playback; the whole output for `None`.
     SystemAudioApplication(Option<String>),
 }
+
+/// Screen recording: start, stop, and area requests, the trim editor, and the
+/// recording defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordingCommand {
+    Request(RecordingRequest),
+    /// Opens the trim editor for a listed take.
+    Trim(std::path::PathBuf),
+    SetSetting(RecordingSetting),
+}
+
 /// Bounded clipboard retention value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardLimit {
@@ -724,10 +735,7 @@ pub enum ApplicationCommand {
     },
     Processes(ProcessRequest),
     Camera(CameraRequest),
-    Recording(RecordingRequest),
-    /// Opens the trim editor for a listed take.
-    TrimRecording(std::path::PathBuf),
-    SetRecordingSetting(RecordingSetting),
+    Recording(RecordingCommand),
     CopyText(String),
     OpenUri(String),
     ScreenTools(ScreenToolRequest),

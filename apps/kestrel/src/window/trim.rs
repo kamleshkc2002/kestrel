@@ -12,7 +12,7 @@ use super::widgets::{choose_path, plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Orientation, accessible::Property, gdk, glib};
-use kestrel::{ApplicationCommand, RecordingRequest, RgbaImage, TrimPreview};
+use kestrel::{ApplicationCommand, RecordingCommand, RecordingRequest, RgbaImage, TrimPreview};
 
 /// Shortest range worth exporting.
 const MIN_LENGTH: f64 = 0.5;
@@ -254,12 +254,12 @@ pub(super) fn open_trim_dialog(
                 true,
                 move |destination| {
                     let _ = commands.try_send(ApplicationCommand::Recording(
-                        RecordingRequest::Export {
+                        RecordingCommand::Request(RecordingRequest::Export {
                             take,
                             start: range.0,
                             end: range.1,
                             destination,
-                        },
+                        }),
                     ));
                     dialog.close();
                 },

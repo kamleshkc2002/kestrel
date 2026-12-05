@@ -21,8 +21,8 @@ use kestrel_services::{
 };
 
 use crate::{
-    ApplicationCommand, CaptureRequest, FeaturePreset, FocusTarget, RecordingRequest,
-    ScreenToolRequest, ShelfCommand,
+    ApplicationCommand, CaptureRequest, FeaturePreset, FocusTarget, RecordingCommand,
+    RecordingRequest, ScreenToolRequest, ShelfCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -351,8 +351,12 @@ impl CommandLineAction {
             Self::ScreenTool(tool) => {
                 ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(tool))
             }
-            Self::RecordingStart => ApplicationCommand::Recording(RecordingRequest::StartDefault),
-            Self::RecordingStop => ApplicationCommand::Recording(RecordingRequest::Stop),
+            Self::RecordingStart => ApplicationCommand::Recording(RecordingCommand::Request(
+                RecordingRequest::StartDefault,
+            )),
+            Self::RecordingStop => {
+                ApplicationCommand::Recording(RecordingCommand::Request(RecordingRequest::Stop))
+            }
             Self::WipeClipboard => ApplicationCommand::Clipboard(ClipboardCommand::Wipe),
             Self::ClearClipboardSelection => {
                 ApplicationCommand::Clipboard(ClipboardCommand::ClearSelection)
