@@ -21,7 +21,7 @@ use kestrel_services::{
 };
 
 use crate::{
-    ApplicationCommand, CaptureRequest, FeaturePreset, FocusTarget, KeepAwakeCommand,
+    ApplicationCommand, CaptureCommand, FeaturePreset, FocusTarget, KeepAwakeCommand,
     RecordingCommand, RecordingRequest, ScreenToolRequest, ShelfCommand,
 };
 
@@ -343,11 +343,11 @@ impl CommandLineAction {
             }
             Self::StartSpeedTest => ApplicationCommand::StartSpeedTest,
             Self::CancelSpeedTest => ApplicationCommand::CancelSpeedTest,
-            Self::CaptureScreenshot => ApplicationCommand::Capture(CaptureRequest::Begin(None)),
+            Self::CaptureScreenshot => ApplicationCommand::Capture(CaptureCommand::Begin(None)),
             Self::CaptureScreen => {
-                ApplicationCommand::Capture(CaptureRequest::Begin(Some(CaptureMode::Screen)))
+                ApplicationCommand::Capture(CaptureCommand::Begin(Some(CaptureMode::Screen)))
             }
-            Self::CaptureEditLast => ApplicationCommand::Capture(CaptureRequest::EditLatest),
+            Self::CaptureEditLast => ApplicationCommand::Capture(CaptureCommand::EditLatest),
             Self::ScreenTool(tool) => {
                 ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(tool))
             }

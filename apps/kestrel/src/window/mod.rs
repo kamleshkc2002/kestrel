@@ -39,7 +39,7 @@ use features::{
 };
 use gtk::{Align, Orientation, PolicyType, accessible::Property};
 use kestrel::{
-    ApplicationCommand, ApplicationViewModel, AudioViewModel, CameraFrameSlot, CaptureRequest,
+    ApplicationCommand, ApplicationViewModel, AudioViewModel, CameraFrameSlot, CaptureCommand,
     CaptureViewModel, FocusTarget, MicrophoneViewModel, MonitorViewModel, OverviewTool,
     OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel, RecordingCommand,
     RecordingRequest, RecordingSource, ScreenToolRequest, ShortcutsViewModel, SpeedTestViewModel,
@@ -1147,7 +1147,7 @@ fn build_overview_tools_group(
         let sender = commands.clone();
         match tool.tool {
             OverviewTool::Screenshot => button.connect_clicked(move |_| {
-                let _ = sender.try_send(ApplicationCommand::Capture(CaptureRequest::Begin(None)));
+                let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::Begin(None)));
             }),
             OverviewTool::ReadText => button.connect_clicked(move |_| {
                 let _ = sender.try_send(ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(

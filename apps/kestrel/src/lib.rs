@@ -749,8 +749,6 @@ pub enum ApplicationCommand {
     WipeSavedPins,
     /// Discards an unreadable store and starts a fresh one.
     ResetSavedPins,
-    SetCaptureLimit(CaptureLimit),
-    SetCaptureAfterScreenshot(CaptureAfterScreenshot),
     SetLoggingSetting(LoggingSetting),
     Overlay(OverlayCommand),
     /// Opens the log folder in the file manager.
@@ -805,20 +803,17 @@ pub enum ApplicationCommand {
     SetCommandProvider(CommandProviderSwitch),
     ImportConfiguration(std::path::PathBuf),
     ExportConfiguration(std::path::PathBuf),
-    Capture(CaptureRequest),
-    CaptureFollowUp {
-        id: CaptureId,
-        action: CaptureFollowUpAction,
-    },
+    Capture(CaptureCommand),
     /// Removes the chosen Kestrel-owned paths after stopping services, then
     /// quits.
     Uninstall(Vec<UninstallItem>),
     Quit,
 }
 
-/// Screenshot action from the window or the command line.
+/// Screenshot actions from the window, the editor, a notification, or the
+/// command line, and the capture settings.
 #[derive(Debug, Clone, PartialEq)]
-pub enum CaptureRequest {
+pub enum CaptureCommand {
     /// `None` uses the provider's preferred mode.
     Begin(Option<CaptureMode>),
     Cancel,
@@ -841,6 +836,14 @@ pub enum CaptureRequest {
     },
     Delete(CaptureId),
     Clear,
+    /// Acts on a screenshot after it is taken, from its notification or the
+    /// After a screenshot setting.
+    FollowUp {
+        id: CaptureId,
+        action: CaptureFollowUpAction,
+    },
+    SetLimit(CaptureLimit),
+    SetAfterScreenshot(CaptureAfterScreenshot),
 }
 
 #[cfg(test)]

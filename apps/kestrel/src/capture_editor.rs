@@ -17,7 +17,7 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Orientation, accessible::Property, cairo, gdk, glib};
 use kestrel::{
-    ApplicationCommand, CanvasExpansion, CaptureId, CaptureRequest, Color,
+    ApplicationCommand, CanvasExpansion, CaptureCommand, CaptureId, Color,
     DEFAULT_SPOTLIGHT_DIM_PERCENT, EditOperation, EditPlan, MAX_CANVAS_PADDING, MAX_CANVAS_PIXELS,
     MAX_PASTED_IMAGES, MAX_SPOTLIGHT_DIM_PERCENT, MIN_SPOTLIGHT_DIM_PERCENT, Rect, RgbaImage,
     ShelfCommand,
@@ -783,7 +783,7 @@ pub fn open(
                 state.place();
                 state.plan.clone()
             };
-            let _ = commands.try_send(ApplicationCommand::Capture(CaptureRequest::SaveEdit {
+            let _ = commands.try_send(ApplicationCommand::Capture(CaptureCommand::SaveEdit {
                 id,
                 plan,
             }));

@@ -36,7 +36,7 @@ use kestrel::{
     enable as enable_autostart, export_file, import_file, load, save, setup,
 };
 use kestrel::{
-    ApplicationWindowDecision, CaptureId, CaptureRequest, CommandBarCommand, CommandProviderSwitch,
+    ApplicationWindowDecision, CaptureCommand, CaptureId, CommandBarCommand, CommandProviderSwitch,
     FocusTarget,
 };
 use kestrel_core::{ApplicationConfiguration, FeatureConfigurationSnapshot};
@@ -48,6 +48,7 @@ use kestrel_platform::update_install::{DownloadedUpdate, UpdateInstallErrorKind}
 use kestrel_services::alerts::notification_text;
 use kestrel_services::update_install::InstallPhase;
 
+use controller::capture::CaptureOperation;
 use controller::processes::ProcessesOperation;
 use controller::shelf::{ShelfOperation, shelf_capture_add};
 use controller::snippets::SnippetsOperation;
@@ -646,16 +647,6 @@ fn feature_focus_target(feature_id: &str) -> FocusTarget {
     }
 }
 
-fn capture_follow_up_decision<T: Copy + PartialEq>(
-    captured: Option<T>,
-    last_handled: Option<T>,
-    after: kestrel::CaptureAfterScreenshot,
-) -> Option<(T, kestrel::CaptureAfterScreenshot)> {
-    captured
-        .filter(|id| last_handled != Some(*id))
-        .map(|id| (id, after))
-}
-
 /// Samples state and notifies while the controller lock is released.
 fn run_tick(
     state: &SharedState,
@@ -731,7 +722,7 @@ fn run_tick(
             kestrel_services::capture::CapturePhase::Captured { id } => Some(*id),
             _ => None,
         };
-        let decision = capture_follow_up_decision(
+        let decision = controller::capture::capture_follow_up_decision(
             captured,
             guard.last_capture_follow_up,
             guard.configuration.capture.after_screenshot,
@@ -1072,22 +1063,6 @@ impl ClipboardFingerprint {
     }
 }
 
-enum CaptureOperation {
-    Begin(Option<kestrel::CaptureMode>),
-    Cancel,
-    CopyText(CaptureId),
-    Save {
-        id: CaptureId,
-        destination: PathBuf,
-    },
-    SaveEdit {
-        id: CaptureId,
-        plan: kestrel::EditPlan,
-    },
-    Delete(CaptureId),
-    Clear,
-}
-
 enum ControllerOperation {
     Refresh,
     QuickToggle(kestrel::QuickToggleCommand),
@@ -1160,8 +1135,6 @@ enum ControllerOperation {
     },
     WipeSavedPins,
     ResetSavedPins,
-    SetCaptureLimit(kestrel::CaptureLimit),
-    SetCaptureAfterScreenshot(kestrel::CaptureAfterScreenshot),
     SetLoggingSetting(kestrel::LoggingSetting),
     Overlay(kestrel::OverlayCommand),
     ClearLogs,
@@ -1847,82 +1820,6 @@ impl ApplicationController {
             .runtime
             .diagnostics_state();
         print_command_line(command_line, &state);
-    }
-
-    fn capture_png(&self, id: CaptureId) -> Result<Vec<u8>, String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .runtime
-            .capture_png(id)
-    }
-
-    fn copy_capture(&self, id: CaptureId) {
-        let window = self.window.borrow();
-        let Some(view) = window.as_ref() else {
-            return;
-        };
-        let message = self
-            .capture_png(id)
-            .and_then(|png| {
-                adw::gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))
-                    .map_err(|_| "The capture could not be decoded".to_owned())
-            })
-            .map(|texture| {
-                view.window.clipboard().set_texture(&texture);
-                "Capture copied to the clipboard".to_owned()
-            })
-            .unwrap_or_else(|error| error);
-        view.show_message(&message);
-    }
-
-    fn open_capture_editor(&self, id: CaptureId) {
-        let window = self.window.borrow();
-        let Some(view) = window.as_ref() else {
-            return;
-        };
-        match self
-            .capture_png(id)
-            .and_then(|png| kestrel::decode_png(&png).map_err(|error| error.to_string()))
-        {
-            Ok(image) => {
-                let (text, shelf) = {
-                    let guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let shelf = guard
-                        .runtime
-                        .shelf_is_running()
-                        .then(|| guard.configuration.shelf.limits());
-                    (guard.runtime.editor_text_recognizer(), shelf)
-                };
-                capture_editor::open(
-                    view.window.upcast_ref(),
-                    Some(id),
-                    image,
-                    text,
-                    self.commands.clone(),
-                    None,
-                    shelf,
-                );
-            }
-            Err(error) => view.show_message(&error),
-        }
-    }
-
-    fn handle_capture_follow_up(
-        self: &Rc<Self>,
-        application: &adw::Application,
-        id: CaptureId,
-        action: CaptureNotificationAction,
-    ) {
-        self.focus(application, FocusTarget::Capture);
-        match action {
-            CaptureNotificationAction::Open => {}
-            CaptureNotificationAction::Edit => self.open_capture_editor(id),
-            CaptureNotificationAction::Copy => self.copy_capture(id),
-        }
     }
 
     fn request_refresh(&self) {
@@ -3138,9 +3035,9 @@ impl ApplicationController {
                             CaptureNotificationAction::Edit => kestrel::CaptureFollowUpAction::Edit,
                             CaptureNotificationAction::Copy => kestrel::CaptureFollowUpAction::Copy,
                         };
-                        let _ = self
-                            .commands
-                            .try_send(ApplicationCommand::CaptureFollowUp { id: *id, action });
+                        let _ = self.commands.try_send(ApplicationCommand::Capture(
+                            CaptureCommand::FollowUp { id: *id, action },
+                        ));
                     }
                 }
                 NotificationEvent::NotificationClosed { notification_id } => {
@@ -3152,10 +3049,12 @@ impl ApplicationController {
         }
         if let Some((id, after)) = capture_follow_up {
             if after == kestrel::CaptureAfterScreenshot::Edit {
-                let _ = self.commands.try_send(ApplicationCommand::CaptureFollowUp {
-                    id,
-                    action: kestrel::CaptureFollowUpAction::Edit,
-                });
+                let _ =
+                    self.commands
+                        .try_send(ApplicationCommand::Capture(CaptureCommand::FollowUp {
+                            id,
+                            action: kestrel::CaptureFollowUpAction::Edit,
+                        }));
             }
         }
         if let Some(screen_tools) = &screen_tools {
@@ -3725,59 +3624,9 @@ impl ControllerState {
             ControllerOperation::Processes(operation) => {
                 self.run_processes_operation(operation, config_path)?
             }
-            ControllerOperation::Capture(operation) => match operation {
-                CaptureOperation::Begin(mode) => self
-                    .runtime
-                    .begin_capture(mode)
-                    .map(|()| "Screenshot started".to_owned())
-                    .unwrap_or_else(|error| error),
-                CaptureOperation::Cancel => {
-                    self.runtime.cancel_capture();
-                    "Screenshot cancellation requested".to_owned()
-                }
-                CaptureOperation::CopyText(id) => match self.runtime.capture_text(id) {
-                    Ok(Some(text)) => {
-                        let characters = text.chars().count();
-                        // The text reaches the clipboard only; it is not kept.
-                        match self.commands.try_send(ApplicationCommand::CopyText(text)) {
-                            Ok(()) => {
-                                format!("Copied {characters} characters of text from the capture")
-                            }
-                            Err(_) => "The text could not be copied".to_owned(),
-                        }
-                    }
-                    Ok(None) => "No text found in this capture".to_owned(),
-                    Err(error) => error,
-                },
-                CaptureOperation::Save { id, destination } => self
-                    .runtime
-                    .export_capture(id, &destination)
-                    .map(|()| {
-                        format!(
-                            "Saved {}",
-                            destination
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        )
-                    })
-                    .unwrap_or_else(|error| error),
-                CaptureOperation::SaveEdit { id, plan } => self
-                    .runtime
-                    .save_capture_edit(id, &plan)
-                    .map(|()| "Edited copy added to recent captures".to_owned())
-                    .unwrap_or_else(|error| error),
-                CaptureOperation::Delete(id) => self
-                    .runtime
-                    .delete_capture(id)
-                    .map(|()| "Capture deleted".to_owned())
-                    .unwrap_or_else(|error| error),
-                CaptureOperation::Clear => self
-                    .runtime
-                    .clear_captures()
-                    .map(|()| "Recent captures cleared".to_owned())
-                    .unwrap_or_else(|error| error),
-            },
+            ControllerOperation::Capture(operation) => {
+                self.run_capture_operation(operation, config_path)?
+            }
             ControllerOperation::AudioSettings(command) => {
                 self.run_audio_settings_operation(command, config_path)?
             }
@@ -3984,33 +3833,6 @@ impl ControllerState {
                 } else {
                     "Saved pins were reset; pinning starts fresh".to_owned()
                 }
-            }
-            ControllerOperation::SetCaptureLimit(limit) => {
-                let mut candidate = self.configuration.clone();
-                let message = match limit {
-                    kestrel::CaptureLimit::MaxEntries(entries) => {
-                        candidate.capture.max_entries = entries;
-                        format!("Recent captures keep at most {entries} images")
-                    }
-                    kestrel::CaptureLimit::MaxTotalMegabytes(megabytes) => {
-                        candidate.capture.max_total_megabytes = megabytes;
-                        format!("Recent captures use at most {megabytes} MiB")
-                    }
-                    kestrel::CaptureLimit::MaxAgeHours(hours) => {
-                        candidate.capture.max_age_hours = hours;
-                        format!("Captures are removed after {hours} hours")
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
-            }
-            ControllerOperation::SetCaptureAfterScreenshot(after) => {
-                let mut candidate = self.configuration.clone();
-                candidate.capture.after_screenshot = after;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("After a screenshot: {}", after.label()),
-                )?
             }
             ControllerOperation::SetLoggingSetting(setting) => {
                 let mut candidate = self.configuration.clone();
@@ -5097,60 +4919,8 @@ fn dispatch_commands(
                     "kestrel-speed-test-cancel",
                     TargetedPanel::SpeedTest,
                 ),
-                ApplicationCommand::CaptureFollowUp { id, action } => {
-                    let action = match action {
-                        kestrel::CaptureFollowUpAction::Open => CaptureNotificationAction::Open,
-                        kestrel::CaptureFollowUpAction::Edit => CaptureNotificationAction::Edit,
-                        kestrel::CaptureFollowUpAction::Copy => CaptureNotificationAction::Copy,
-                    };
-                    controller.handle_capture_follow_up(&application, id, action);
-                }
-                ApplicationCommand::Capture(request) => {
-                    let operation = match request {
-                        CaptureRequest::Copy(id) => {
-                            controller.copy_capture(id);
-                            continue;
-                        }
-                        CaptureRequest::EditLatest => {
-                            controller.focus(&application, FocusTarget::Capture);
-                            let id = controller
-                                .state
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .runtime
-                                .capture_snapshot()
-                                .entries
-                                .first()
-                                .map(|entry| entry.id);
-                            if let Some(id) = id {
-                                controller.open_capture_editor(id);
-                            } else {
-                                controller.show_message("No captured screenshots are available");
-                            }
-                            continue;
-                        }
-                        CaptureRequest::Edit(id) => {
-                            controller.focus(&application, FocusTarget::Capture);
-                            controller.open_capture_editor(id);
-                            continue;
-                        }
-                        CaptureRequest::Begin(mode) => CaptureOperation::Begin(mode),
-                        CaptureRequest::Cancel => CaptureOperation::Cancel,
-                        CaptureRequest::CopyText(id) => CaptureOperation::CopyText(id),
-                        CaptureRequest::Save { id, destination } => {
-                            CaptureOperation::Save { id, destination }
-                        }
-                        CaptureRequest::SaveEdit { id, plan } => {
-                            CaptureOperation::SaveEdit { id, plan }
-                        }
-                        CaptureRequest::Delete(id) => CaptureOperation::Delete(id),
-                        CaptureRequest::Clear => CaptureOperation::Clear,
-                    };
-                    controller.request_targeted_operation(
-                        ControllerOperation::Capture(operation),
-                        "kestrel-capture",
-                        TargetedPanel::Capture,
-                    );
+                ApplicationCommand::Capture(command) => {
+                    controller::capture::dispatch(&controller, &application, command);
                 }
                 ApplicationCommand::Processes(command) => {
                     controller::processes::dispatch(&controller, command);
@@ -5256,15 +5026,6 @@ fn dispatch_commands(
                     ControllerOperation::ResetSavedPins,
                     "kestrel-clipboard-saved-pins",
                 ),
-                ApplicationCommand::SetCaptureLimit(limit) => controller.request_operation(
-                    ControllerOperation::SetCaptureLimit(limit),
-                    "kestrel-capture-limit",
-                ),
-                ApplicationCommand::SetCaptureAfterScreenshot(after) => controller
-                    .request_operation(
-                        ControllerOperation::SetCaptureAfterScreenshot(after),
-                        "kestrel-capture-after-screenshot",
-                    ),
                 ApplicationCommand::SetClipboardFilterSensitive(filter) => controller
                     .request_operation(
                         ControllerOperation::SetClipboardFilterSensitive(filter),
@@ -5705,31 +5466,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn capture_follow_up_runs_once_for_new_screenshot() {
-        use super::capture_follow_up_decision;
-        use kestrel::CaptureAfterScreenshot;
-
-        assert_eq!(
-            capture_follow_up_decision(Some(41u64), None, CaptureAfterScreenshot::Notify),
-            Some((41, CaptureAfterScreenshot::Notify))
-        );
-        assert_eq!(
-            capture_follow_up_decision(Some(41u64), Some(41), CaptureAfterScreenshot::Notify),
-            None
-        );
-    }
-
-    #[test]
-    fn edited_copy_does_not_retrigger_original_capture_follow_up() {
-        use super::capture_follow_up_decision;
-        use kestrel::CaptureAfterScreenshot;
-
-        assert_eq!(
-            capture_follow_up_decision(Some(42u64), Some(42), CaptureAfterScreenshot::Edit),
-            None
-        );
-    }
     #[test]
     fn monitor_readout_movement_is_bounded_and_deterministic() {
         let mut readouts = vec![MonitorReadout::Cpu, MonitorReadout::Memory];

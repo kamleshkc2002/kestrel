@@ -230,7 +230,9 @@ pub(super) fn add_screenshot_limits_group(
         let sender = commands.clone();
         on_spin_row_settled(&row, move |value| {
             let value = value.max(1.0) as u32;
-            let _ = sender.try_send(ApplicationCommand::SetCaptureLimit(limit(value)));
+            let _ = sender.try_send(ApplicationCommand::Capture(
+                kestrel::CaptureCommand::SetLimit(limit(value)),
+            ));
         });
         filter_rows.push((
             row.clone().upcast(),
@@ -263,7 +265,9 @@ pub(super) fn add_screenshot_limits_group(
     let sender = commands.clone();
     after_row.connect_selected_notify(move |row| {
         if let Some(option) = after_options.get(row.selected() as usize) {
-            let _ = sender.try_send(ApplicationCommand::SetCaptureAfterScreenshot(*option));
+            let _ = sender.try_send(ApplicationCommand::Capture(
+                kestrel::CaptureCommand::SetAfterScreenshot(*option),
+            ));
         }
     });
     capture_group.add(&after_row);
