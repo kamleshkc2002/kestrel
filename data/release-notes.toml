@@ -15,3 +15,7 @@ text = "The command bar converts units written by full name or plural, joined by
 [[change]]
 feature = "audio.mixer"
 text = "Turning on Follow the ranking for outputs or inputs on the Audio page now saves, so the default device switches to the highest-ranked one that is connected."
+
+[[change]]
+feature = "capture.screenshot"
+text = "The Recent captures, Storage limit, and Capture age settings are back under Screenshot settings on the Capture page."
