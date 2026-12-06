@@ -1142,7 +1142,7 @@ enum ControllerOperation {
         command: String,
         trigger: Option<kestrel_core::ShortcutTrigger>,
     },
-    SetScreenToolsSetting(kestrel::ScreenToolsSetting),
+    ScreenToolsSetting(kestrel::ScreenToolsSetting),
     SetRecordingSetting(kestrel::RecordingSetting),
     Processes(ProcessesOperation),
     SetClipboardFilterSensitive(bool),
@@ -3170,46 +3170,6 @@ impl ApplicationController {
         }
     }
 
-    /// Runs a screen tool request on the GTK thread; every call only signals the worker.
-    fn screen_tool_request(&self, request: kestrel::ScreenToolRequest) {
-        if matches!(
-            request,
-            kestrel::ScreenToolRequest::Select(_) | kestrel::ScreenToolRequest::Cancel
-        ) {
-            // Only the selection view sends these, once, as it closes.
-            self.selection_open.set(false);
-        }
-        let (result, screen_tools) = {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let result = match request {
-                kestrel::ScreenToolRequest::Begin(tool) => guard.runtime.begin_screen_tool(tool),
-                kestrel::ScreenToolRequest::Select(selection) => {
-                    guard.runtime.select_screen_region(selection)
-                }
-                kestrel::ScreenToolRequest::Cancel => {
-                    guard.runtime.cancel_screen_tool();
-                    Ok(())
-                }
-                kestrel::ScreenToolRequest::Dismiss => {
-                    guard.runtime.dismiss_screen_tool();
-                    Ok(())
-                }
-            };
-            (result, guard.runtime.screen_tools_view_model())
-        };
-        self.screen_tools_running.set(screen_tools.available);
-        self.selection_pending.set(screen_tools.selecting);
-        if let Some(view) = self.window.borrow().as_ref() {
-            view.set_screen_tools(&screen_tools);
-            if let Err(error) = result {
-                view.show_message(&error);
-            }
-        }
-    }
-
     /// Starts or stops the preview on the GTK thread; stopping joins the
     /// camera worker, which waits at most one frame interval.
     fn camera_request(&self, request: kestrel::CameraRequest) {
@@ -3234,43 +3194,6 @@ impl ApplicationController {
                 view.show_message(&error);
             }
         }
-    }
-
-    /// Opens the selection view for a waiting frame once a window exists.
-    fn open_pending_selection(&self) {
-        let Some(tool) = self.selection_pending.get() else {
-            return;
-        };
-        if self.selection_open.get() {
-            return;
-        }
-        let window = self.window.borrow();
-        let Some(view) = window.as_ref() else {
-            return;
-        };
-        let frame = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .runtime
-            .screen_tool_frame();
-        let Some(frame) = frame else {
-            return;
-        };
-        self.selection_open.set(true);
-        let commands = self.commands.clone();
-        screen_selection::open(
-            &view.window,
-            screen_selection::SelectionPurpose::for_tool(tool),
-            frame,
-            move |choice| {
-                let request = choice.map_or(
-                    kestrel::ScreenToolRequest::Cancel,
-                    kestrel::ScreenToolRequest::Select,
-                );
-                let _ = commands.try_send(ApplicationCommand::ScreenTools(request));
-            },
-        );
     }
 
     /// Stops services and session resources, deletes the chosen paths on a
@@ -3898,20 +3821,8 @@ impl ControllerState {
                 };
                 self.commit_configuration(candidate, config_path, message)?
             }
-            ControllerOperation::SetScreenToolsSetting(setting) => {
-                let mut candidate = self.configuration.clone();
-                let message = match setting {
-                    kestrel::ScreenToolsSetting::OcrLanguage(language) => {
-                        let message = format!("Text is read with the {language} language data");
-                        candidate.screen_tools.ocr_language = language;
-                        message
-                    }
-                    kestrel::ScreenToolsSetting::OcrTimeoutSeconds(seconds) => {
-                        candidate.screen_tools.ocr_timeout_seconds = seconds;
-                        format!("Reading text stops after {seconds} s")
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
+            ControllerOperation::ScreenToolsSetting(setting) => {
+                self.set_screen_tools_setting(setting, config_path)?
             }
             ControllerOperation::SetRecordingSetting(setting) => {
                 self.set_recording_setting(setting, config_path)?
@@ -4957,15 +4868,13 @@ fn dispatch_commands(
                     let uri = kestrel::bug_report::bug_report_url(&environment);
                     launch_uri(&controller, &uri);
                 }
-                ApplicationCommand::ScreenTools(request) => controller.screen_tool_request(request),
+                ApplicationCommand::ScreenTools(command) => {
+                    controller::screen_tools::dispatch(&controller, command);
+                }
                 ApplicationCommand::Camera(request) => controller.camera_request(request),
                 ApplicationCommand::Recording(command) => {
                     controller::recording::dispatch(&controller, command);
                 }
-                ApplicationCommand::SetScreenToolsSetting(setting) => controller.request_operation(
-                    ControllerOperation::SetScreenToolsSetting(setting),
-                    "kestrel-screen-tools-setting",
-                ),
                 ApplicationCommand::CopyText(text) => {
                     if let Some(view) = controller.window.borrow().as_ref() {
                         view.window.clipboard().set_text(&text);

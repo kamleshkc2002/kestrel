@@ -42,8 +42,9 @@ use kestrel::{
     ApplicationCommand, ApplicationViewModel, AudioViewModel, CameraFrameSlot, CaptureCommand,
     CaptureViewModel, FocusTarget, MicrophoneViewModel, MonitorViewModel, OverviewTool,
     OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel, RecordingCommand,
-    RecordingRequest, RecordingSource, ScreenToolRequest, ShortcutsViewModel, SpeedTestViewModel,
-    UpdateAction, UpdatePhaseViewModel, UpdatesViewModel, view_model::accessory_module_status,
+    RecordingRequest, RecordingSource, ScreenToolRequest, ScreenToolsCommand, ShortcutsViewModel,
+    SpeedTestViewModel, UpdateAction, UpdatePhaseViewModel, UpdatesViewModel,
+    view_model::accessory_module_status,
 };
 use kestrel_services::recording::RecordingClock;
 use monitor::{build_monitor_group, build_speed_test_group};
@@ -1150,19 +1151,23 @@ fn build_overview_tools_group(
                 let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::Begin(None)));
             }),
             OverviewTool::ReadText => button.connect_clicked(move |_| {
-                let _ = sender.try_send(ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(
-                    kestrel::ScreenTool::Text,
-                )));
+                let _ = sender.try_send(ApplicationCommand::ScreenTools(
+                    ScreenToolsCommand::Request(ScreenToolRequest::Begin(
+                        kestrel::ScreenTool::Text,
+                    )),
+                ));
             }),
             OverviewTool::ReadQrCode => button.connect_clicked(move |_| {
-                let _ = sender.try_send(ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(
-                    kestrel::ScreenTool::Qr,
-                )));
+                let _ = sender.try_send(ApplicationCommand::ScreenTools(
+                    ScreenToolsCommand::Request(ScreenToolRequest::Begin(kestrel::ScreenTool::Qr)),
+                ));
             }),
             OverviewTool::PickColour => button.connect_clicked(move |_| {
-                let _ = sender.try_send(ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(
-                    kestrel::ScreenTool::Color,
-                )));
+                let _ = sender.try_send(ApplicationCommand::ScreenTools(
+                    ScreenToolsCommand::Request(ScreenToolRequest::Begin(
+                        kestrel::ScreenTool::Color,
+                    )),
+                ));
             }),
             OverviewTool::Record => {
                 let stopping = Rc::new(Cell::new(tool.action == OverviewToolAction::StopRecording));

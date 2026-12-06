@@ -208,6 +208,14 @@ pub enum ScreenToolRequest {
     Dismiss,
 }
 
+/// Screen tool actions from the window or the command line, and the
+/// text-reading settings from Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenToolsCommand {
+    Request(ScreenToolRequest),
+    SetSetting(ScreenToolsSetting),
+}
+
 /// Camera preview action from the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CameraRequest {
@@ -766,8 +774,7 @@ pub enum ApplicationCommand {
     Recording(RecordingCommand),
     CopyText(String),
     OpenUri(String),
-    ScreenTools(ScreenToolRequest),
-    SetScreenToolsSetting(ScreenToolsSetting),
+    ScreenTools(ScreenToolsCommand),
     SetClipboardFilterSensitive(bool),
     SetClipboardPastePlainText(bool),
     /// Cleans a single copied link as soon as it is copied.

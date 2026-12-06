@@ -22,7 +22,7 @@ use kestrel_services::{
 
 use crate::{
     ApplicationCommand, CaptureCommand, FeaturePreset, FocusTarget, KeepAwakeCommand,
-    RecordingCommand, RecordingRequest, ScreenToolRequest, ShelfCommand,
+    RecordingCommand, RecordingRequest, ScreenToolRequest, ScreenToolsCommand, ShelfCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -348,9 +348,9 @@ impl CommandLineAction {
                 ApplicationCommand::Capture(CaptureCommand::Begin(Some(CaptureMode::Screen)))
             }
             Self::CaptureEditLast => ApplicationCommand::Capture(CaptureCommand::EditLatest),
-            Self::ScreenTool(tool) => {
-                ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(tool))
-            }
+            Self::ScreenTool(tool) => ApplicationCommand::ScreenTools(ScreenToolsCommand::Request(
+                ScreenToolRequest::Begin(tool),
+            )),
             Self::RecordingStart => ApplicationCommand::Recording(RecordingCommand::Request(
                 RecordingRequest::StartDefault,
             )),
