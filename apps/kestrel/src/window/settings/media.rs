@@ -236,6 +236,7 @@ pub(super) fn add_screenshot_limits_group(
             row.clone().upcast(),
             format!("screenshots capture {title} {subtitle}").to_lowercase(),
         ));
+        capture_group.add(&row);
     }
     let after_options = [
         kestrel::CaptureAfterScreenshot::Notify,
