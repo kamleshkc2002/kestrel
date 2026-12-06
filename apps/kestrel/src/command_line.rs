@@ -16,13 +16,14 @@ use kestrel_platform::{
 };
 use kestrel_services::{
     audio::{AudioCommand, AudioCycleDirection},
-    clipboard::ClipboardCommand,
+    clipboard::ClipboardCommand as ClipboardServiceCommand,
     microphone::MicrophoneCommand,
 };
 
 use crate::{
-    ApplicationCommand, CaptureCommand, FeaturePreset, FocusTarget, KeepAwakeCommand,
-    RecordingCommand, RecordingRequest, ScreenToolRequest, ScreenToolsCommand, ShelfCommand,
+    ApplicationCommand, CaptureCommand, ClipboardCommand, FeaturePreset, FocusTarget,
+    KeepAwakeCommand, RecordingCommand, RecordingRequest, ScreenToolRequest, ScreenToolsCommand,
+    ShelfCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -357,10 +358,12 @@ impl CommandLineAction {
             Self::RecordingStop => {
                 ApplicationCommand::Recording(RecordingCommand::Request(RecordingRequest::Stop))
             }
-            Self::WipeClipboard => ApplicationCommand::Clipboard(ClipboardCommand::Wipe),
-            Self::ClearClipboardSelection => {
-                ApplicationCommand::Clipboard(ClipboardCommand::ClearSelection)
-            }
+            Self::WipeClipboard => ApplicationCommand::Clipboard(ClipboardCommand::History(
+                ClipboardServiceCommand::Wipe,
+            )),
+            Self::ClearClipboardSelection => ApplicationCommand::Clipboard(
+                ClipboardCommand::History(ClipboardServiceCommand::ClearSelection),
+            ),
             Self::AddDesktopEntry => ApplicationCommand::AddDesktopEntry,
             Self::RemoveDesktopEntry => ApplicationCommand::RemoveDesktopEntry,
             Self::ApplyPreset(preset) => ApplicationCommand::ApplyPreset(preset),

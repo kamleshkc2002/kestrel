@@ -4,7 +4,10 @@ use super::widgets::{SearchGuard, plain_row, stacked_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property, gdk, glib};
-use kestrel::{ApplicationCommand, ClipboardCommand, ClipboardItemViewModel, ClipboardLayout};
+use kestrel::{
+    ApplicationCommand, ClipboardCommand, ClipboardItemViewModel, ClipboardLayout,
+    ClipboardServiceCommand,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
@@ -51,22 +54,26 @@ pub(super) fn request_initial_clipboard_listing(
         && clipboard.items.is_empty()
         && clipboard.total_items > 0
     {
-        let _ = commands.try_send(ApplicationCommand::ClipboardSearch(String::new()));
+        let _ = commands.try_send(ApplicationCommand::Clipboard(ClipboardCommand::Search(
+            String::new(),
+        )));
     }
 }
 
 fn copy_entry(commands: &Sender<ApplicationCommand>, item_id: u64, plain_text: bool) {
-    let _ = commands.try_send(ApplicationCommand::Clipboard(ClipboardCommand::CopyItem {
-        item_id,
-        plain_text,
-    }));
+    let _ = commands.try_send(ApplicationCommand::Clipboard(ClipboardCommand::History(
+        ClipboardServiceCommand::CopyItem {
+            item_id,
+            plain_text,
+        },
+    )));
 }
 
 fn paste_entry(commands: &Sender<ApplicationCommand>, item_id: u64, plain_text: bool) {
-    let _ = commands.try_send(ApplicationCommand::ClipboardPaste {
+    let _ = commands.try_send(ApplicationCommand::Clipboard(ClipboardCommand::Paste {
         item_id,
         plain_text,
-    });
+    }));
 }
 
 pub(super) fn build_clipboard_panel(
@@ -112,9 +119,9 @@ pub(super) fn build_clipboard_panel(
         if handler_guard.get() {
             return;
         }
-        let _ = sender.try_send(ApplicationCommand::ClipboardSearch(
+        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::Search(
             entry.text().to_string(),
-        ));
+        )));
     });
     if !clipboard.search_query.is_empty() {
         guard.set(true);
@@ -149,9 +156,9 @@ pub(super) fn build_clipboard_panel(
     clear.set_tooltip_text(Some("Clear the live clipboard; retained entries stay"));
     let sender = commands.clone();
     clear.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::Clipboard(
-            ClipboardCommand::ClearSelection,
-        ));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::History(
+            ClipboardServiceCommand::ClearSelection,
+        )));
     });
     let clear_unpinned = gtk::Button::with_label("Clear unpinned…");
     clear_unpinned.set_halign(Align::Start);
@@ -225,9 +232,9 @@ pub(super) fn build_clipboard_panel(
         if ids.is_empty() {
             return;
         }
-        let _ = sender.try_send(ApplicationCommand::Clipboard(
-            ClipboardCommand::DeleteItems { item_ids: ids },
-        ));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::History(
+            ClipboardServiceCommand::DeleteItems { item_ids: ids },
+        )));
     });
     delete_row.add_suffix(&delete);
     group.add(&delete_row);
@@ -293,10 +300,10 @@ fn connect_clear(
         dialog.connect_response(None, move |dialog, response| {
             if response == "confirm" {
                 let _ = commands.try_send(ApplicationCommand::Clipboard(
-                    ClipboardCommand::ClearEntries {
+                    ClipboardCommand::History(ClipboardServiceCommand::ClearEntries {
                         through_id,
                         keep_pinned,
-                    },
+                    }),
                 ));
             }
             dialog.close();
@@ -758,10 +765,12 @@ fn entry_controls(
     let sender = commands.clone();
     let pinned = item.pinned;
     pin.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::SetPinned {
-            item_id: id,
-            pinned: !pinned,
-        }));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::History(
+            ClipboardServiceCommand::SetPinned {
+                item_id: id,
+                pinned: !pinned,
+            },
+        )));
     });
     controls.append(&pin);
 
@@ -801,7 +810,7 @@ fn entry_controls(
     );
     let sender = commands.clone();
     preview.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::ClipboardPreview(id));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::Preview(id)));
     });
     controls.append(&preview);
 
@@ -823,9 +832,9 @@ fn entry_controls(
     );
     let sender = commands.clone();
     delete.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::Clipboard(
-            ClipboardCommand::DeleteItems { item_ids: vec![id] },
-        ));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::History(
+            ClipboardServiceCommand::DeleteItems { item_ids: vec![id] },
+        )));
     });
     controls.append(&delete);
     controls
@@ -857,11 +866,13 @@ fn save_clipboard_image(
         let Some(dest) = result.ok().and_then(|file| file.path()) else {
             return;
         };
-        let _ = commands.try_send(ApplicationCommand::ExportClipboardImage {
-            entry_id,
-            dest,
-            replace: true,
-        });
+        let _ = commands.try_send(ApplicationCommand::Clipboard(
+            ClipboardCommand::ExportImage {
+                entry_id,
+                dest,
+                replace: true,
+            },
+        ));
     });
 }
 
@@ -936,7 +947,9 @@ fn build_clipboard_preview_row(
         let sender = commands.clone();
         let id = preview.id;
         copy_text.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::ClipboardCopyImageText(id));
+            let _ = sender.try_send(ApplicationCommand::Clipboard(
+                ClipboardCommand::CopyImageText(id),
+            ));
         });
         row.add_suffix(&copy_text);
     }
@@ -951,12 +964,12 @@ fn build_clipboard_preview_row(
         let id = preview.id;
         let edit_for_save = edit.clone();
         save.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Clipboard(
-                ClipboardCommand::ReplaceText {
+            let _ = sender.try_send(ApplicationCommand::Clipboard(ClipboardCommand::History(
+                ClipboardServiceCommand::ReplaceText {
                     item_id: id,
                     text: edit_for_save.text().to_string(),
                 },
-            ));
+            )));
         });
         let controls = gtk::Box::new(Orientation::Horizontal, 6);
         controls.append(&edit);
