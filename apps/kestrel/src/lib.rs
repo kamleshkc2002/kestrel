@@ -616,6 +616,24 @@ pub enum ClipboardCommand {
     },
 }
 
+/// Link cleanup settings from Settings, and cleaning the clipboard's link
+/// from the command bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlCleanupCommand {
+    /// Cleans a single copied link as soon as it is copied.
+    SetAutomatic(bool),
+    /// Replaces the extra parameter names that apply to every site.
+    SetExtraGlobal(Vec<String>),
+    /// Upserts one site rule, keeping its parameters when it is switched off.
+    SetSite {
+        host: String,
+        enabled: bool,
+        params: Vec<String>,
+    },
+    /// Runs a manual clean of the single link on the clipboard.
+    CleanLink,
+}
+
 /// Keep-awake sessions from the window, tray, overlay, or command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepAwakeCommand {
@@ -795,18 +813,8 @@ pub enum ApplicationCommand {
     CopyText(String),
     OpenUri(String),
     ScreenTools(ScreenToolsCommand),
-    /// Cleans a single copied link as soon as it is copied.
-    SetUrlCleanupAutomatic(bool),
-    /// Replaces the extra parameter names that apply to every site.
-    SetUrlCleanupExtraGlobal(Vec<String>),
-    /// Upserts one site rule, keeping its parameters when it is switched off.
-    SetUrlCleanupSite {
-        host: String,
-        enabled: bool,
-        params: Vec<String>,
-    },
-    /// Runs a manual clean of the single link on the clipboard.
-    CleanClipboardLink,
+    /// Link cleanup settings and cleaning the clipboard's link.
+    UrlCleanup(UrlCleanupCommand),
     /// Snippet library, editor, and settings actions.
     Snippets(SnippetsCommand),
     /// Scratchpad tab and editor actions.

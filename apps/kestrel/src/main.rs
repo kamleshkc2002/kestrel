@@ -506,7 +506,7 @@ impl ControllerState {
             "reset_ranking" => ControllerOperation::ResetCommandRanking,
             "microphone_toggle" => ControllerOperation::Microphone(MicrophoneCommand::ToggleMute),
             "speed_test" => ControllerOperation::StartSpeedTest,
-            "clean_link" => ControllerOperation::CleanClipboardLink,
+            "clean_link" => ControllerOperation::UrlCleanup(kestrel::UrlCleanupCommand::CleanLink),
             "update.get" | "update.cancel" | "update.install" => {
                 let command = match action {
                     "update.get" => ApplicationCommand::DownloadUpdate,
@@ -1120,14 +1120,7 @@ enum ControllerOperation {
     ScreenToolsSetting(kestrel::ScreenToolsSetting),
     SetRecordingSetting(kestrel::RecordingSetting),
     Processes(ProcessesOperation),
-    SetUrlCleanupAutomatic(bool),
-    SetUrlCleanupExtraGlobal(Vec<String>),
-    SetUrlCleanupSite {
-        host: String,
-        enabled: bool,
-        params: Vec<String>,
-    },
-    CleanClipboardLink,
+    UrlCleanup(kestrel::UrlCleanupCommand),
     Snippets(SnippetsOperation),
     CommandQuery(String),
     CommandBar(CommandBarCommand),
@@ -3552,76 +3545,8 @@ impl ControllerState {
             ControllerOperation::SetRecordingSetting(setting) => {
                 self.set_recording_setting(setting, config_path)?
             }
-            ControllerOperation::SetUrlCleanupAutomatic(automatic) => {
-                let mut candidate = self.configuration.clone();
-                candidate.url_cleanup.automatic = automatic;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!(
-                        "Automatic link cleanup {}",
-                        if automatic { "enabled" } else { "disabled" }
-                    ),
-                )?
-            }
-            ControllerOperation::SetUrlCleanupExtraGlobal(params) => {
-                let mut candidate = self.configuration.clone();
-                candidate.url_cleanup.extra_global = cleanup_params(params);
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    "Link cleanup parameters updated".to_owned(),
-                )?
-            }
-            ControllerOperation::SetUrlCleanupSite {
-                host,
-                enabled,
-                params,
-            } => {
-                let mut candidate = self.configuration.clone();
-                let params = cleanup_params(params);
-                match candidate
-                    .url_cleanup
-                    .sites
-                    .iter_mut()
-                    .find(|site| site.host.eq_ignore_ascii_case(&host))
-                {
-                    Some(site) => {
-                        site.enabled = enabled;
-                        site.params = params;
-                    }
-                    None => candidate
-                        .url_cleanup
-                        .sites
-                        .push(kestrel_core::UrlSiteConfiguration {
-                            host: host.clone(),
-                            enabled,
-                            params,
-                        }),
-                }
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!(
-                        "Link cleanup for {host} {}",
-                        if enabled { "enabled" } else { "disabled" }
-                    ),
-                )?
-            }
-            ControllerOperation::CleanClipboardLink => {
-                let rules =
-                    kestrel_core::UrlRules::from_configuration(&self.configuration.url_cleanup);
-                match self.runtime.clean_clipboard_link(&rules) {
-                    Ok(kestrel::CleanLinkOutcome::Removed(count)) => match count {
-                        1 => "Removed 1 tracking parameter".to_owned(),
-                        count => format!("Removed {count} tracking parameters"),
-                    },
-                    Ok(kestrel::CleanLinkOutcome::Nothing) => "Nothing to remove".to_owned(),
-                    Ok(kestrel::CleanLinkOutcome::NotSingleLink) => {
-                        "The clipboard does not hold a single link".to_owned()
-                    }
-                    Err(error) => format!("The clipboard could not be read: {error}"),
-                }
+            ControllerOperation::UrlCleanup(command) => {
+                self.run_url_cleanup_operation(command, config_path)?
             }
             ControllerOperation::Snippets(operation) => {
                 self.run_snippets_operation(operation, config_path)?
@@ -3837,17 +3762,6 @@ fn set_autostart_side_effect(enabled: bool) -> Result<(), String> {
     } else {
         disable_autostart().map_err(|error| error.to_string())
     }
-}
-
-/// Trims parameter names and drops blank entries before they reach the config.
-fn cleanup_params(params: Vec<String>) -> Vec<String> {
-    params
-        .into_iter()
-        .filter_map(|param| {
-            let param = param.trim();
-            (!param.is_empty()).then(|| param.to_owned())
-        })
-        .collect()
 }
 
 fn apply_targeted_panel(
@@ -4546,32 +4460,9 @@ fn dispatch_commands(
                 ApplicationCommand::Clipboard(command) => {
                     controller::clipboard::dispatch(&controller, command);
                 }
-                ApplicationCommand::SetUrlCleanupAutomatic(automatic) => controller
-                    .request_clipboard_operation(
-                        ControllerOperation::SetUrlCleanupAutomatic(automatic),
-                        "kestrel-url-cleanup",
-                    ),
-                ApplicationCommand::SetUrlCleanupExtraGlobal(params) => controller
-                    .request_clipboard_operation(
-                        ControllerOperation::SetUrlCleanupExtraGlobal(params),
-                        "kestrel-url-cleanup",
-                    ),
-                ApplicationCommand::SetUrlCleanupSite {
-                    host,
-                    enabled,
-                    params,
-                } => controller.request_clipboard_operation(
-                    ControllerOperation::SetUrlCleanupSite {
-                        host,
-                        enabled,
-                        params,
-                    },
-                    "kestrel-url-cleanup",
-                ),
-                ApplicationCommand::CleanClipboardLink => controller.request_operation(
-                    ControllerOperation::CleanClipboardLink,
-                    "kestrel-clean-link",
-                ),
+                ApplicationCommand::UrlCleanup(command) => {
+                    controller::url_cleanup::dispatch(&controller, command);
+                }
                 ApplicationCommand::Snippets(command) => {
                     controller::snippets::dispatch(&controller, command);
                 }
