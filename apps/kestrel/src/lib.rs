@@ -683,13 +683,24 @@ pub enum ScratchpadCommand {
     /// Changes one scratchpad bound from Settings.
     SetLimit(ScratchpadLimit),
 }
-/// Why an update check started. Only a user-started check reports its outcome.
+/// Update checks, the update banner, and the self-update download, install,
+/// and rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateCheckTrigger {
-    /// The startup or hourly timer; its result shows in the surfaces.
-    Scheduled,
-    /// Check now, or enabling the switch; its result also toasts.
-    User,
+pub enum UpdatesCommand {
+    /// Saves the answer to the one-time update-check question.
+    SetCheck(kestrel_core::UpdateCheck),
+    /// Runs an update check now, without waiting for the daily interval.
+    CheckNow,
+    /// Hides the update banner for the offered version.
+    Dismiss,
+    /// Downloads the offered AppImage and checks its signature.
+    Download,
+    /// Stops a running update download and removes its temporary files.
+    CancelDownload,
+    /// Installs the verified AppImage and restarts into it.
+    InstallAndRestart,
+    /// Restores the previous AppImage and restarts into it.
+    RollBack,
 }
 
 /// How a finished update check ended, for the caller's message.
@@ -738,26 +749,14 @@ pub enum ApplicationCommand {
     SetWhatsNew(bool),
     /// The user opened this release's notes; record the version as seen.
     MarkWhatsNewRead,
-    /// Saves the answer to the one-time update-check question.
-    SetUpdateCheck(kestrel_core::UpdateCheck),
-    /// Runs an update check now, without waiting for the daily interval.
-    CheckForUpdates,
-    /// Hides the update banner for the offered version.
-    DismissUpdate,
+    /// Update checks, the banner, and the self-update.
+    Updates(UpdatesCommand),
     /// Writes the applications-menu entry for this AppImage.
     AddDesktopEntry,
     /// Hides the applications-menu offer for good.
     DismissDesktopEntry,
     /// Removes the applications-menu entry Kestrel wrote.
     RemoveDesktopEntry,
-    /// Downloads the offered AppImage and checks its signature.
-    DownloadUpdate,
-    /// Stops a running update download and removes its temporary files.
-    CancelUpdateDownload,
-    /// Installs the verified AppImage and restarts into it.
-    InstallUpdateAndRestart,
-    /// Restores the previous AppImage and restarts into it.
-    RollBackUpdate,
     SetMonitorReadoutVisible {
         readout: MonitorReadout,
         visible: bool,

@@ -13,7 +13,7 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation};
 use kestrel::{
-    ApplicationCommand, ApplicationViewModel, OverlayCommand, QuickPanelCommand,
+    ApplicationCommand, ApplicationViewModel, OverlayCommand, QuickPanelCommand, UpdatesCommand,
     view_model::accessory_module_status,
 };
 use kestrel_core::{AppearancePreference, CloseAction};
@@ -963,7 +963,9 @@ fn add_updates_group(
         } else {
             kestrel::UpdateCheck::Disabled
         };
-        let _ = sender.try_send(ApplicationCommand::SetUpdateCheck(choice));
+        let _ = sender.try_send(ApplicationCommand::Updates(UpdatesCommand::SetCheck(
+            choice,
+        )));
         gtk::glib::Propagation::Proceed
     });
     check.add_suffix(&check_switch);
@@ -986,7 +988,7 @@ fn add_updates_group(
         .build();
     let sender = commands.clone();
     check_now.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::CheckForUpdates);
+        let _ = sender.try_send(ApplicationCommand::Updates(UpdatesCommand::CheckNow));
     });
     actions.append(&check_now);
     if let Some(offer) = &updates.available {
@@ -1061,7 +1063,7 @@ fn show_rollback_dialog(window: &adw::ApplicationWindow, commands: &Sender<Appli
     dialog.connect_response(None, move |dialog, response| {
         dialog.close();
         if response == "go-back" {
-            let _ = commands.try_send(ApplicationCommand::RollBackUpdate);
+            let _ = commands.try_send(ApplicationCommand::Updates(UpdatesCommand::RollBack));
         }
     });
     dialog.present(Some(window));
