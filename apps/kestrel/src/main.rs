@@ -31,10 +31,9 @@ use kestrel::{
     AlertKind, AppearancePreference, ApplicationCommand, ApplicationRuntime, ApplicationViewModel,
     ClipboardLifecycle, ClipboardViewModel, CloseAction, ConfigurationWarning, FeaturePreset,
     LoadedConfiguration, MicrophoneCommand, MonitorReadout, MonitorViewModel, PanelMoveDirection,
-    SnippetCommand, SnippetDraft, SnippetLimit, SnippetMatch, SnippetProviderPreference,
-    StatusNotifierIntegration, UpdateCheckOutcome, UpdateCheckTrigger, configuration_path,
-    disable as disable_autostart, enable as enable_autostart, export_file, import_file, load, save,
-    setup,
+    SnippetDraft, SnippetMatch, SnippetsCommand, StatusNotifierIntegration, UpdateCheckOutcome,
+    UpdateCheckTrigger, configuration_path, disable as disable_autostart,
+    enable as enable_autostart, export_file, import_file, load, save, setup,
 };
 use kestrel::{
     ApplicationWindowDecision, CaptureId, CaptureRequest, CommandBarCommand, CommandProviderSwitch,
@@ -51,6 +50,7 @@ use kestrel_services::update_install::InstallPhase;
 
 use controller::processes::ProcessesOperation;
 use controller::shelf::{ShelfOperation, shelf_capture_add};
+use controller::snippets::SnippetsOperation;
 use window::{FloatingSurface, ShelfSurface, StatusOverlay, WindowView};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
@@ -167,8 +167,6 @@ type SharedState = Arc<Mutex<ControllerState>>;
 const CLIPBOARD_SEARCH_LIMIT: usize = 50;
 /// Maximum bytes in one clipboard preview.
 const CLIPBOARD_PREVIEW_BYTES: usize = 2048;
-/// Maximum snippets returned per search.
-const SNIPPET_SEARCH_LIMIT: usize = 100;
 
 struct ControllerState {
     runtime: ApplicationRuntime,
@@ -534,12 +532,6 @@ impl ControllerState {
         match self.execute(operation, config_path) {
             Ok(message) | Err(message) => message,
         }
-    }
-
-    fn refresh_snippet_matches(&mut self) {
-        self.snippet_matches = self
-            .runtime
-            .snippet_matches(&self.snippet_query, SNIPPET_SEARCH_LIMIT);
     }
 
     fn refresh_clipboard_matches(&mut self) {
@@ -1190,13 +1182,7 @@ enum ControllerOperation {
         params: Vec<String>,
     },
     CleanClipboardLink,
-    Snippet(SnippetCommand),
-    SnippetInsertSend,
-    SnippetSearch(String),
-    SnippetEdit(String),
-    SnippetNew,
-    SetSnippetLimit(SnippetLimit),
-    SetSnippetProvider(SnippetProviderPreference),
+    Snippets(SnippetsOperation),
     CommandQuery(String),
     CommandBar(CommandBarCommand),
     ResetCommandRanking,
@@ -2041,23 +2027,6 @@ impl ApplicationController {
         );
     }
 
-    /// Starts the observer when a snippet insertion has begun.
-    fn begin_pending_snippet_observation(&self) {
-        if self.snippet_insert_observing.get() {
-            return;
-        }
-        let active = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .runtime
-            .snippet_insertion_active();
-        if active {
-            self.snippet_insert_observing.set(true);
-            self.begin_handoff_observation(HandoffKind::SnippetInsert);
-        }
-    }
-
     /// Waits for held modifiers to clear while the window keeps the focus, hides
     /// every Kestrel window, then reports the focus until the operation ends.
     fn begin_handoff_observation(&self, kind: HandoffKind) {
@@ -2151,7 +2120,7 @@ impl ApplicationController {
             if ready && !sent && !controller.refreshing.get() {
                 sent = true;
                 controller.request_operation(
-                    ControllerOperation::SnippetInsertSend,
+                    ControllerOperation::Snippets(SnippetsOperation::InsertSend),
                     "kestrel-snippet-insert",
                 );
             }
@@ -2226,7 +2195,9 @@ impl ApplicationController {
         let snippet = self.pending_snippet_query.borrow_mut().take();
         if let Some(query) = snippet {
             self.request_snippet_operation(
-                ControllerOperation::SnippetSearch(query),
+                ControllerOperation::Snippets(SnippetsOperation::Command(SnippetsCommand::Search(
+                    query,
+                ))),
                 "kestrel-snippet-search",
             );
         }
@@ -2237,16 +2208,6 @@ impl ApplicationController {
                 "kestrel-command-query",
             );
         }
-    }
-
-    fn request_snippet_operation(&self, operation: ControllerOperation, worker_name: &'static str) {
-        if let ControllerOperation::SnippetSearch(query) = &operation {
-            if self.refreshing.get() {
-                *self.pending_snippet_query.borrow_mut() = Some(query.clone());
-                return;
-            }
-        }
-        self.request_targeted_operation(operation, worker_name, TargetedPanel::Snippets);
     }
 
     /// Targeted updates preserve panel queries and focus.
@@ -4232,135 +4193,8 @@ impl ControllerState {
                     Err(error) => format!("The clipboard could not be read: {error}"),
                 }
             }
-            ControllerOperation::Snippet(command) => match command {
-                SnippetCommand::Insert(name) => self.start_snippet_insert(&name),
-                SnippetCommand::Save {
-                    name,
-                    folder,
-                    trigger,
-                    content,
-                } => {
-                    let submitted = SnippetDraft {
-                        name: name.clone(),
-                        folder: folder.clone(),
-                        trigger: trigger.clone(),
-                        content: content.clone(),
-                    };
-                    let snippet = kestrel_core::Snippet::new(
-                        name.trim().to_string(),
-                        optional_field(folder),
-                        optional_field(trigger),
-                        content,
-                    );
-                    let label = snippet.name.clone();
-                    match self.runtime.save_snippet(snippet) {
-                        Ok(()) => {
-                            self.snippet_draft_error = None;
-                            self.refresh_snippet_matches();
-                            format!("Snippet \"{label}\" saved")
-                        }
-                        Err(kestrel::SnippetSaveError::Invalid(error)) => {
-                            self.snippet_draft = Some(submitted);
-                            self.snippet_draft_error =
-                                Some(kestrel::SnippetDraftError::from_error(&error));
-                            format!("Snippet was not saved: {error}")
-                        }
-                        Err(error @ kestrel::SnippetSaveError::Storage(_)) => {
-                            self.snippet_draft = Some(submitted);
-                            self.snippet_draft_error = None;
-                            format!("Snippet was not saved: {}", error.message())
-                        }
-                    }
-                }
-                SnippetCommand::Delete(name) => match self.runtime.delete_snippet(&name) {
-                    Ok(()) => {
-                        self.refresh_snippet_matches();
-                        if self
-                            .snippet_draft
-                            .as_ref()
-                            .is_some_and(|draft| draft.name == name)
-                        {
-                            self.snippet_draft = None;
-                            self.snippet_draft_error = None;
-                        }
-                        format!("Snippet \"{name}\" deleted")
-                    }
-                    Err(error) => format!("Snippet was not deleted: {error}"),
-                },
-            },
-            ControllerOperation::SnippetInsertSend => match self.runtime.send_snippet_insert() {
-                Some(Ok((name, report))) => {
-                    let mut message = format!(
-                        "Inserted \"{name}\" ({} bytes via {})",
-                        report.bytes,
-                        report.provider.label()
-                    );
-                    if report.clipboard_truncated {
-                        message.push_str(" · clipboard variable clipped to the bound");
-                    }
-                    if report.clipboard_empty {
-                        message.push_str(" · the live selection was empty");
-                    }
-                    message
-                }
-                Some(Err(error)) => format!("Insert failed: {error}"),
-                None => String::new(),
-            },
-            ControllerOperation::SnippetSearch(query) => {
-                self.snippet_query = query.clone();
-                self.refresh_snippet_matches();
-                if query.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("{} snippets match \"{query}\"", self.snippet_matches.len())
-                }
-            }
-            ControllerOperation::SnippetEdit(name) => {
-                match self.runtime.snippet_library().get(&name) {
-                    Some(snippet) => {
-                        self.snippet_draft = Some(SnippetDraft {
-                            name: snippet.name.clone(),
-                            folder: snippet.folder.clone().unwrap_or_default(),
-                            trigger: snippet.trigger.clone().unwrap_or_default(),
-                            content: snippet.content.clone(),
-                        });
-                        self.snippet_draft_error = None;
-                        format!("Editing \"{name}\"")
-                    }
-                    None => format!("No snippet named \"{name}\" is stored"),
-                }
-            }
-            ControllerOperation::SnippetNew => {
-                self.snippet_draft = Some(SnippetDraft::default());
-                self.snippet_draft_error = None;
-                "New snippet editor opened".to_owned()
-            }
-            ControllerOperation::SetSnippetLimit(limit) => {
-                let mut candidate = self.configuration.clone();
-                let message = match limit {
-                    SnippetLimit::ContentBytes(bytes) => {
-                        candidate.snippets.max_content_bytes = bytes;
-                        format!("Snippet content is bounded to {bytes} bytes")
-                    }
-                    SnippetLimit::ClipboardBytes(bytes) => {
-                        candidate.snippets.clipboard_variable_bytes = bytes;
-                        format!("The clipboard variable is bounded to {bytes} bytes")
-                    }
-                    SnippetLimit::InsertTimeoutMillis(millis) => {
-                        candidate.snippets.insert_timeout_millis = millis;
-                        format!("Insertion times out after {millis} ms")
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
-            }
-            ControllerOperation::SetSnippetProvider(preference) => {
-                let mut candidate = self.configuration.clone();
-                candidate.snippets.preferred_provider = preference;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("Insertion provider preference: {}", preference.label()),
-                )?
+            ControllerOperation::Snippets(operation) => {
+                self.run_snippets_operation(operation, config_path)?
             }
             ControllerOperation::CommandQuery(query) => {
                 self.command_query = query.clone();
@@ -4498,16 +4332,6 @@ impl ControllerState {
         }
         Ok(message)
     }
-    /// Starts one snippet insertion; the window hides once modifiers clear.
-    fn start_snippet_insert(&mut self, name: &str) -> String {
-        if self.runtime.clipboard_paste_in_progress() || self.runtime.snippet_insertion_active() {
-            return "Another paste or insertion is still running".to_owned();
-        }
-        match self.runtime.begin_snippet_insert(name) {
-            Ok(()) => String::new(),
-            Err(error) => format!("Insert failed: {error}"),
-        }
-    }
 
     fn commit_close_action(
         &mut self,
@@ -4592,11 +4416,6 @@ fn set_autostart_side_effect(enabled: bool) -> Result<(), String> {
     } else {
         disable_autostart().map_err(|error| error.to_string())
     }
-}
-
-fn optional_field(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Trims parameter names and drops blank entries before they reach the config.
@@ -5482,30 +5301,9 @@ fn dispatch_commands(
                     ControllerOperation::CleanClipboardLink,
                     "kestrel-clean-link",
                 ),
-                ApplicationCommand::Snippet(command) => controller.request_snippet_operation(
-                    ControllerOperation::Snippet(command),
-                    "kestrel-snippet",
-                ),
-                ApplicationCommand::SnippetSearch(query) => controller.request_snippet_operation(
-                    ControllerOperation::SnippetSearch(query),
-                    "kestrel-snippet-search",
-                ),
-                ApplicationCommand::SnippetEdit(name) => controller.request_snippet_operation(
-                    ControllerOperation::SnippetEdit(name),
-                    "kestrel-snippet-edit",
-                ),
-                ApplicationCommand::SnippetNew => controller.request_snippet_operation(
-                    ControllerOperation::SnippetNew,
-                    "kestrel-snippet-new",
-                ),
-                ApplicationCommand::SetSnippetLimit(limit) => controller.request_operation(
-                    ControllerOperation::SetSnippetLimit(limit),
-                    "kestrel-snippet-limit",
-                ),
-                ApplicationCommand::SetSnippetProvider(preference) => controller.request_operation(
-                    ControllerOperation::SetSnippetProvider(preference),
-                    "kestrel-snippet-provider",
-                ),
+                ApplicationCommand::Snippets(command) => {
+                    controller::snippets::dispatch(&controller, command);
+                }
                 ApplicationCommand::CommandQuery(query) => controller.request_command_operation(
                     ControllerOperation::CommandQuery(query),
                     "kestrel-command-query",
@@ -6085,7 +5883,9 @@ mod tests {
             );
         }
         controller.request_snippet_operation(
-            super::ControllerOperation::SnippetSearch(String::new()),
+            super::ControllerOperation::Snippets(super::SnippetsOperation::Command(
+                kestrel::SnippetsCommand::Search(String::new()),
+            )),
             "kestrel-snippet-search",
         );
         assert!(

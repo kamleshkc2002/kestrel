@@ -543,8 +543,8 @@ pub(super) fn add_snippet_limits_group(
     let sender = commands.clone();
     on_spin_row_settled(&content, move |value| {
         let bytes = (value.max(0.0) as u32).saturating_mul(1024);
-        let _ = sender.try_send(ApplicationCommand::SetSnippetLimit(
-            kestrel::SnippetLimit::ContentBytes(bytes),
+        let _ = sender.try_send(ApplicationCommand::Snippets(
+            kestrel::SnippetsCommand::SetLimit(kestrel::SnippetLimit::ContentBytes(bytes)),
         ));
     });
     snippet_group.add(&content);
@@ -562,8 +562,8 @@ pub(super) fn add_snippet_limits_group(
     let sender = commands.clone();
     on_spin_row_settled(&clipboard_variable, move |value| {
         let bytes = value.max(0.0) as u32;
-        let _ = sender.try_send(ApplicationCommand::SetSnippetLimit(
-            kestrel::SnippetLimit::ClipboardBytes(bytes),
+        let _ = sender.try_send(ApplicationCommand::Snippets(
+            kestrel::SnippetsCommand::SetLimit(kestrel::SnippetLimit::ClipboardBytes(bytes)),
         ));
     });
     snippet_group.add(&clipboard_variable);
@@ -580,8 +580,8 @@ pub(super) fn add_snippet_limits_group(
     let sender = commands.clone();
     on_spin_row_settled(&timeout, move |value| {
         let millis = value.max(0.0) as u64;
-        let _ = sender.try_send(ApplicationCommand::SetSnippetLimit(
-            kestrel::SnippetLimit::InsertTimeoutMillis(millis),
+        let _ = sender.try_send(ApplicationCommand::Snippets(
+            kestrel::SnippetsCommand::SetLimit(kestrel::SnippetLimit::InsertTimeoutMillis(millis)),
         ));
     });
     snippet_group.add(&timeout);
@@ -607,7 +607,9 @@ pub(super) fn add_snippet_limits_group(
             .get(row.selected() as usize)
             .copied()
             .unwrap_or(kestrel::SnippetProviderPreference::Auto);
-        let _ = sender.try_send(ApplicationCommand::SetSnippetProvider(preference));
+        let _ = sender.try_send(ApplicationCommand::Snippets(
+            kestrel::SnippetsCommand::SetProvider(preference),
+        ));
     });
     snippet_group.add(&provider);
 
