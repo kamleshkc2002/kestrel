@@ -6,7 +6,7 @@ use super::widgets::{
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, accessible::Property};
-use kestrel::{ApplicationCommand, CaptureEntryViewModel, CaptureRequest, CaptureViewModel};
+use kestrel::{ApplicationCommand, CaptureCommand, CaptureEntryViewModel, CaptureViewModel};
 
 pub(super) fn build_capture_group(
     capture: &CaptureViewModel,
@@ -29,7 +29,7 @@ pub(super) fn build_capture_group(
             let sender = commands.clone();
             let mode = mode.mode;
             button.connect_clicked(move |_| {
-                let _ = sender.try_send(ApplicationCommand::Capture(CaptureRequest::Begin(Some(
+                let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::Begin(Some(
                     mode,
                 ))));
             });
@@ -42,7 +42,7 @@ pub(super) fn build_capture_group(
             cancel.update_property(&[Property::Label("Cancel the screenshot")]);
             let sender = commands.clone();
             cancel.connect_clicked(move |_| {
-                let _ = sender.try_send(ApplicationCommand::Capture(CaptureRequest::Cancel));
+                let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::Cancel));
             });
             modes.append(&cancel);
         }
@@ -90,7 +90,7 @@ pub(super) fn build_capture_group(
         clear.update_property(&[Property::Label("Delete every recent capture")]);
         let sender = commands.clone();
         clear.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Capture(CaptureRequest::Clear));
+            let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::Clear));
         });
         recent.add_suffix(&clear);
     }
@@ -108,7 +108,7 @@ fn build_capture_row(
 ) -> adw::PreferencesRow {
     let actions = action_box(5);
     let id = entry.id;
-    let action = |icon: &str, label: &str, request: CaptureRequest| {
+    let action = |icon: &str, label: &str, request: CaptureCommand| {
         let button = gtk::Button::from_icon_name(icon);
         button.set_halign(Align::Start);
         button.set_valign(Align::Center);
@@ -124,7 +124,7 @@ fn build_capture_row(
     actions.append(&action(
         "edit-copy-symbolic",
         "Copy",
-        CaptureRequest::Copy(id),
+        CaptureCommand::Copy(id),
     ));
     let copy_text = gtk::Button::with_label("Copy text");
     copy_text.set_halign(Align::Start);
@@ -138,7 +138,7 @@ fn build_capture_row(
     copy_text.update_property(&[Property::Label("Copy text from this capture")]);
     let sender = commands.clone();
     copy_text.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::Capture(CaptureRequest::CopyText(id)));
+        let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::CopyText(id)));
     });
     actions.append(&copy_text);
     let save = gtk::Button::from_icon_name("document-save-as-symbolic");
@@ -159,7 +159,7 @@ fn build_capture_row(
             Some(&name),
             true,
             move |destination| {
-                let _ = sender.try_send(ApplicationCommand::Capture(CaptureRequest::Save {
+                let _ = sender.try_send(ApplicationCommand::Capture(CaptureCommand::Save {
                     id,
                     destination,
                 }));
@@ -170,12 +170,12 @@ fn build_capture_row(
     actions.append(&action(
         "document-edit-symbolic",
         "Edit",
-        CaptureRequest::Edit(id),
+        CaptureCommand::Edit(id),
     ));
     actions.append(&action(
         "user-trash-symbolic",
         "Delete",
-        CaptureRequest::Delete(id),
+        CaptureCommand::Delete(id),
     ));
     let thumbnail = entry.thumbnail.as_ref().and_then(|path| {
         gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(
