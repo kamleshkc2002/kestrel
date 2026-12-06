@@ -10,5 +10,6 @@ pub(crate) mod processes;
 pub(crate) mod quick_panel;
 pub(crate) mod recording;
 pub(crate) mod scratchpad;
+pub(crate) mod screen_tools;
 pub(crate) mod shelf;
 pub(crate) mod snippets;

@@ -5,7 +5,8 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, accessible::Property};
 use kestrel::{
-    ApplicationCommand, ScreenToolRequest, ScreenToolResultViewModel, ScreenToolsViewModel,
+    ApplicationCommand, ScreenToolRequest, ScreenToolResultViewModel, ScreenToolsCommand,
+    ScreenToolsViewModel,
 };
 
 pub(super) fn build_screen_tools_group(
@@ -37,9 +38,9 @@ pub(super) fn build_screen_tools_group(
         let sender = commands.clone();
         let tool = button.tool;
         widget.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::ScreenTools(ScreenToolRequest::Begin(
-                tool,
-            )));
+            let _ = sender.try_send(ApplicationCommand::ScreenTools(
+                ScreenToolsCommand::Request(ScreenToolRequest::Begin(tool)),
+            ));
         });
         buttons.append(&widget);
     }
@@ -74,7 +75,9 @@ pub(super) fn build_screen_tools_group(
         dismiss.set_margin_top(6);
         let sender = commands.clone();
         dismiss.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::ScreenTools(ScreenToolRequest::Dismiss));
+            let _ = sender.try_send(ApplicationCommand::ScreenTools(
+                ScreenToolsCommand::Request(ScreenToolRequest::Dismiss),
+            ));
         });
         group.add(&dismiss);
     }
@@ -184,7 +187,9 @@ fn request_button(
     button.set_valign(Align::Center);
     let sender = commands.clone();
     button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::ScreenTools(request));
+        let _ = sender.try_send(ApplicationCommand::ScreenTools(
+            ScreenToolsCommand::Request(request),
+        ));
     });
     button
 }

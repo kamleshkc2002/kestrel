@@ -303,8 +303,10 @@ pub(super) fn add_screen_tools_group(
         let text = row.text().trim().to_owned();
         if kestrel_core::valid_ocr_language(&text) {
             row.remove_css_class("error");
-            let _ = sender.try_send(ApplicationCommand::SetScreenToolsSetting(
-                kestrel::ScreenToolsSetting::OcrLanguage(text),
+            let _ = sender.try_send(ApplicationCommand::ScreenTools(
+                kestrel::ScreenToolsCommand::SetSetting(kestrel::ScreenToolsSetting::OcrLanguage(
+                    text,
+                )),
             ));
         } else {
             row.add_css_class("error");
@@ -328,8 +330,10 @@ pub(super) fn add_screen_tools_group(
     timeout.update_property(&[Property::Label("Screen tools: OCR time limit")]);
     let sender = commands.clone();
     on_spin_row_settled(&timeout, move |value| {
-        let _ = sender.try_send(ApplicationCommand::SetScreenToolsSetting(
-            kestrel::ScreenToolsSetting::OcrTimeoutSeconds(value as u32),
+        let _ = sender.try_send(ApplicationCommand::ScreenTools(
+            kestrel::ScreenToolsCommand::SetSetting(
+                kestrel::ScreenToolsSetting::OcrTimeoutSeconds(value as u32),
+            ),
         ));
     });
     filter_rows.push((
