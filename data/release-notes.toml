@@ -19,3 +19,7 @@ text = "Turning on Follow the ranking for outputs or inputs on the Audio page no
 [[change]]
 feature = "capture.screenshot"
 text = "The Recent captures, Storage limit, and Capture age settings are back under Screenshot settings on the Capture page."
+
+[[change]]
+feature = "kestrel"
+text = "Exporting the configuration suggests a file name with the date and time, such as kestrel_2026_12_05_14_30.toml, so you only choose the folder."
