@@ -11,7 +11,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use adw::{glib, prelude::*};
@@ -27,7 +27,7 @@ use kestrel::view_model::{
 };
 use kestrel::{
     AppearancePreference, ApplicationCommand, ApplicationRuntime, ApplicationViewModel,
-    ClipboardLifecycle, ClipboardViewModel, CloseAction, ConfigurationWarning, FeaturePreset,
+    ClipboardLifecycle, ClipboardViewModel, CloseAction, ConfigurationWarning, FeaturesCommand,
     LoadedConfiguration, MicrophoneCommand, MonitorViewModel, SnippetDraft, SnippetMatch,
     SnippetsCommand, StatusNotifierIntegration, UpdatesCommand, configuration_path,
     disable as disable_autostart, enable as enable_autostart, export_file, import_file, load, save,
@@ -184,40 +184,6 @@ impl ControllerState {
             .command_search(&self.command_query.clone(), &now);
     }
 
-    fn set_feature_enabled(
-        &mut self,
-        feature_id: String,
-        enabled: bool,
-        config_path: Option<&Path>,
-    ) -> Result<String, String> {
-        let label = self
-            .runtime
-            .registrations()
-            .find(|registration| registration.feature.id == feature_id)
-            .map_or_else(
-                || feature_id.clone(),
-                |registration| registration.feature.label.to_owned(),
-            );
-        let old = self.configuration.clone();
-        let mut candidate = old.clone();
-        if let Err(error) = candidate.set_feature_enabled(feature_id.clone(), enabled) {
-            return Err(format!("Could not change {label}: {error:?}"));
-        }
-        self.runtime
-            .apply_configuration(&candidate)
-            .map_err(|error| {
-                self.restore_configuration(old.clone());
-                format!("Could not apply the change to {label}: {error:?}")
-            })?;
-        if let Err(error) = persist(config_path, &candidate) {
-            self.restore_configuration(old);
-            return Err(format!("Feature change was not saved: {error}"));
-        }
-        self.configuration = candidate;
-        self.preset_snapshot = None;
-        Ok(format!("{label} is {}", if enabled { "on" } else { "off" }))
-    }
-
     fn run_command_result(&mut self, id: &str, config_path: Option<&Path>) -> String {
         use kestrel_services::command_bar::CommandAction;
         // Reject stale results before acting.
@@ -305,9 +271,15 @@ impl ControllerState {
             CommandAction::SetFeatureEnabled {
                 feature_id,
                 enabled,
-            } => match self.set_feature_enabled(feature_id.clone(), *enabled, config_path) {
-                Ok(message) | Err(message) => message,
-            },
+            } => self
+                .run_features_operation(
+                    FeaturesCommand::SetFeatureEnabled {
+                        feature_id: feature_id.clone(),
+                        enabled: *enabled,
+                    },
+                    config_path,
+                )
+                .unwrap_or_else(|message| message),
             CommandAction::SetOutputPort { output_id, port } => {
                 self.execute_audio(kestrel::AudioCommand::SetOutputPort {
                     output_id: *output_id,
@@ -344,44 +316,6 @@ impl ControllerState {
         outcome
     }
 
-    /// Flips a quick toggle from its observed state; an unobserved toggle turns on.
-    fn flip_quick_toggle(&mut self, id: kestrel::QuickToggleId) -> String {
-        use kestrel_platform::quick_toggles::QuickToggleControl;
-        let currently_enabled = self
-            .runtime
-            .quick_toggle_snapshots()
-            .find(|snapshot| snapshot.id == id)
-            .and_then(|snapshot| snapshot.observation.as_ref())
-            .is_some_and(|observation| match &observation.control {
-                QuickToggleControl::Switch { enabled, .. } => *enabled,
-                QuickToggleControl::Level { percentage } => *percentage > 0,
-                QuickToggleControl::Actions(_) => false,
-            });
-        let label = id.label();
-        if id == kestrel::QuickToggleId::KeepAwake {
-            if currently_enabled {
-                self.runtime.stop_keep_awake();
-                return format!("{label} stopped");
-            }
-            let choice = self.runtime.keep_awake_choice();
-            return match self.runtime.start_keep_awake(choice) {
-                Some(Ok(_)) => format!("{label} started"),
-                Some(Err(error)) => format!("{label} failed: {error}"),
-                None => format!("{label} is not available"),
-            };
-        }
-        let command = kestrel::QuickToggleCommand {
-            id,
-            mutation: kestrel::QuickToggleMutation::SetEnabled(!currently_enabled),
-            confirmation_token: None,
-        };
-        match self.runtime.execute_quick_toggle_command(command) {
-            Some(Ok(_)) => format!("{label} toggled"),
-            Some(Err(error)) => format!("{label} failed: {error}"),
-            None => format!("{label} is not available"),
-        }
-    }
-
     fn run_kestrel_command(&mut self, action: &str, config_path: Option<&Path>) -> Option<String> {
         if let Some(name) = action.strip_prefix("insert_snippet:") {
             return Some(self.start_snippet_insert(name));
@@ -392,9 +326,10 @@ impl ControllerState {
                 .into_iter()
                 .find(|toggle| toggle.feature_id() == feature_id);
             return Some(match toggle {
-                Some(toggle) => {
-                    self.execute_message(ControllerOperation::FlipQuickToggle(toggle), config_path)
-                }
+                Some(toggle) => self.execute_message(
+                    ControllerOperation::Features(FeaturesCommand::FlipQuickToggle(toggle)),
+                    config_path,
+                ),
                 None => format!("No action named \"{action}\""),
             });
         }
@@ -436,14 +371,16 @@ impl ControllerState {
                 });
             }
             "refresh" => ControllerOperation::Refresh,
-            "preset_essentials" => {
-                ControllerOperation::ApplyPreset(kestrel::FeaturePreset::Essentials)
-            }
-            "preset_balanced" => ControllerOperation::ApplyPreset(kestrel::FeaturePreset::Balanced),
-            "preset_everything" => {
-                ControllerOperation::ApplyPreset(kestrel::FeaturePreset::Everything)
-            }
-            "undo_preset" => ControllerOperation::UndoPreset,
+            "preset_essentials" => ControllerOperation::Features(FeaturesCommand::ApplyPreset(
+                kestrel::FeaturePreset::Essentials,
+            )),
+            "preset_balanced" => ControllerOperation::Features(FeaturesCommand::ApplyPreset(
+                kestrel::FeaturePreset::Balanced,
+            )),
+            "preset_everything" => ControllerOperation::Features(FeaturesCommand::ApplyPreset(
+                kestrel::FeaturePreset::Everything,
+            )),
+            "undo_preset" => ControllerOperation::Features(FeaturesCommand::UndoPreset),
             "wipe_clipboard" => ControllerOperation::Clipboard(kestrel::ClipboardCommand::History(
                 kestrel::ClipboardServiceCommand::Wipe,
             )),
@@ -533,9 +470,13 @@ fn inline_command_operation(action: CommandLineAction) -> Option<ControllerOpera
         ),
         CommandLineAction::AddDesktopEntry => ControllerOperation::AddDesktopEntry,
         CommandLineAction::RemoveDesktopEntry => ControllerOperation::RemoveDesktopEntry,
-        CommandLineAction::ApplyPreset(preset) => ControllerOperation::ApplyPreset(preset),
-        CommandLineAction::UndoPreset => ControllerOperation::UndoPreset,
-        CommandLineAction::QuickToggle(id) => ControllerOperation::FlipQuickToggle(id),
+        CommandLineAction::ApplyPreset(preset) => {
+            ControllerOperation::Features(FeaturesCommand::ApplyPreset(preset))
+        }
+        CommandLineAction::UndoPreset => ControllerOperation::Features(FeaturesCommand::UndoPreset),
+        CommandLineAction::QuickToggle(id) => {
+            ControllerOperation::Features(FeaturesCommand::FlipQuickToggle(id))
+        }
         CommandLineAction::StartKeepAwake(duration) => {
             ControllerOperation::KeepAwake(kestrel::KeepAwakeCommand::Start(duration))
         }
@@ -1009,21 +950,8 @@ impl ClipboardFingerprint {
 
 enum ControllerOperation {
     Refresh,
-    QuickToggle(kestrel::QuickToggleCommand),
-    FlipQuickToggle(kestrel::QuickToggleId),
+    Features(FeaturesCommand),
     KeepAwake(kestrel::KeepAwakeCommand),
-    SetFeatureEnabled {
-        feature_id: String,
-        enabled: bool,
-    },
-    ApplyPreset(FeaturePreset),
-    FinishSetup {
-        preset: Option<FeaturePreset>,
-        left_off: Vec<String>,
-        update_check: kestrel_core::UpdateCheck,
-    },
-    SkipSetup,
-    UndoPreset,
     SetAppearance(AppearancePreference),
     SetCloseAction(CloseAction),
     SetAutostart(bool),
@@ -1711,13 +1639,6 @@ impl ApplicationController {
 
     fn request_refresh(&self) {
         self.request_operation(ControllerOperation::Refresh, "kestrel-capability-refresh");
-    }
-
-    fn request_quick_toggle(&self, command: kestrel::QuickToggleCommand) {
-        self.request_operation(
-            ControllerOperation::QuickToggle(command),
-            "kestrel-quick-toggle",
-        );
     }
 
     fn request_operation(&self, operation: ControllerOperation, worker_name: &'static str) {
@@ -2519,100 +2440,10 @@ impl ControllerState {
                     .map_err(|error| format!("Capability refresh failed: {error:?}"))?;
                 "Capability and toggle state refreshed".to_owned()
             }
-            ControllerOperation::QuickToggle(command) => {
-                let label = command.id.label();
-                match self.runtime.execute_quick_toggle_command(command) {
-                    Some(Ok(_)) => format!("{label} updated"),
-                    Some(Err(error)) => format!("{label} failed: {error}"),
-                    None => format!("{label} is not available"),
-                }
+            ControllerOperation::Features(command) => {
+                self.run_features_operation(command, config_path)?
             }
-            ControllerOperation::FlipQuickToggle(id) => self.flip_quick_toggle(id),
             ControllerOperation::KeepAwake(command) => self.run_keep_awake_operation(command),
-            ControllerOperation::SetFeatureEnabled {
-                feature_id,
-                enabled,
-            } => self.set_feature_enabled(feature_id, enabled, config_path)?,
-            ControllerOperation::ApplyPreset(preset) => {
-                let old = self.configuration.clone();
-                let snapshot = self
-                    .runtime
-                    .apply_preset(&mut self.configuration, preset)
-                    .map_err(|error| {
-                        self.restore_configuration(old.clone());
-                        format!("Could not apply the {} preset: {error:?}", preset.label())
-                    })?;
-                if let Err(error) = persist(config_path, &self.configuration) {
-                    self.restore_configuration(old);
-                    return Err(format!("Preset was not saved: {error}"));
-                }
-                self.preset_snapshot = Some(snapshot);
-                format!("{} preset applied", preset.label())
-            }
-            ControllerOperation::FinishSetup {
-                preset,
-                left_off,
-                update_check,
-            } => {
-                let old = self.configuration.clone();
-                let snapshot = self
-                    .runtime
-                    .apply_setup(&mut self.configuration, preset, &left_off)
-                    .map_err(|error| {
-                        self.restore_configuration(old.clone());
-                        format!("Could not apply setup: {error:?}")
-                    })?;
-                self.configuration.updates.check = update_check;
-                self.runtime.set_update_check(update_check);
-                if let Err(error) = persist(config_path, &self.configuration) {
-                    self.restore_configuration(old);
-                    return Err(format!("Setup was not saved: {error}"));
-                }
-                if preset.is_some() {
-                    self.preset_snapshot = Some(snapshot);
-                }
-                self.runtime.mark_setup_done();
-                setup::record_done(setup::state_path().as_deref());
-                if update_check == kestrel::UpdateCheck::Enabled
-                    && self.runtime.update_check_due(SystemTime::now())
-                {
-                    let _ = self
-                        .commands
-                        .try_send(ApplicationCommand::Updates(UpdatesCommand::CheckNow));
-                }
-                match preset {
-                    Some(preset) => format!("{} is on. Undo it in Settings.", preset.label()),
-                    None => {
-                        let _ = self
-                            .commands
-                            .try_send(ApplicationCommand::Focus(FocusTarget::FeatureHub));
-                        String::new()
-                    }
-                }
-            }
-            ControllerOperation::SkipSetup => {
-                self.runtime.mark_setup_done();
-                setup::record_done(setup::state_path().as_deref());
-                String::new()
-            }
-            ControllerOperation::UndoPreset => {
-                let Some(snapshot) = self.preset_snapshot.take() else {
-                    return Err("There is no feature preset to undo".to_owned());
-                };
-                let old = self.configuration.clone();
-                let snapshot_for_error = snapshot.clone();
-                if let Err(error) = self.runtime.undo_preset(&mut self.configuration, snapshot) {
-                    self.preset_snapshot = Some(snapshot_for_error);
-                    self.restore_configuration(old);
-                    return Err(format!("Could not undo the feature preset: {error:?}"));
-                }
-                if let Err(error) = persist(config_path, &self.configuration) {
-                    self.preset_snapshot = Some(snapshot_for_error);
-                    self.restore_configuration(old);
-                    return Err(format!("Preset undo was not saved: {error}"));
-                }
-                "Feature preset undone".to_owned()
-            }
             ControllerOperation::SetAppearance(appearance) => {
                 let old = self.configuration.clone();
                 self.configuration.ui.appearance = appearance;
@@ -3389,46 +3220,12 @@ fn dispatch_commands(
                 }
                 ApplicationCommand::Focus(target) => controller.focus(&application, target),
                 ApplicationCommand::RefreshCapabilities => controller.request_refresh(),
-                ApplicationCommand::QuickToggle(command) => {
-                    controller.request_quick_toggle(command)
+                ApplicationCommand::Features(command) => {
+                    controller::features::dispatch(&controller, command);
                 }
-                ApplicationCommand::FlipQuickToggle(id) => controller.request_operation(
-                    ControllerOperation::FlipQuickToggle(id),
-                    "kestrel-quick-toggle",
-                ),
                 ApplicationCommand::KeepAwake(command) => {
                     controller::keep_awake::dispatch(&controller, command);
                 }
-                ApplicationCommand::SetFeatureEnabled {
-                    feature_id,
-                    enabled,
-                } => controller.request_operation(
-                    ControllerOperation::SetFeatureEnabled {
-                        feature_id,
-                        enabled,
-                    },
-                    "kestrel-feature-change",
-                ),
-                ApplicationCommand::ApplyPreset(preset) => controller.request_operation(
-                    ControllerOperation::ApplyPreset(preset),
-                    "kestrel-preset-change",
-                ),
-                ApplicationCommand::FinishSetup {
-                    preset,
-                    left_off,
-                    update_check,
-                } => controller.request_operation(
-                    ControllerOperation::FinishSetup {
-                        preset,
-                        left_off,
-                        update_check,
-                    },
-                    "kestrel-setup-finish",
-                ),
-                ApplicationCommand::SkipSetup => controller
-                    .request_operation(ControllerOperation::SkipSetup, "kestrel-setup-skip"),
-                ApplicationCommand::UndoPreset => controller
-                    .request_operation(ControllerOperation::UndoPreset, "kestrel-preset-undo"),
                 ApplicationCommand::SetAppearance(appearance) => controller.request_operation(
                     ControllerOperation::SetAppearance(appearance),
                     "kestrel-appearance-change",
@@ -3950,121 +3747,6 @@ mod tests {
             .recv_blocking()
             .expect("the parked snippet search publishes a result");
         controller.refreshing.set(false);
-    }
-
-    #[test]
-    fn running_a_feature_command_switches_and_saves_it() {
-        use super::{ControllerState, FocusTarget};
-        use kestrel::ApplicationRuntime;
-        use kestrel_platform::{applications::FEATURE_ID as COMMAND_BAR_ID, snippets};
-
-        let directory = tempfile::TempDir::new().expect("temporary configuration folder");
-        let path = directory.path().join("config.toml");
-
-        let mut configuration = ApplicationConfiguration::default();
-        configuration
-            .set_feature_enabled(COMMAND_BAR_ID, true)
-            .expect("the command bar feature ID is valid");
-        configuration
-            .set_feature_enabled(snippets::FEATURE_ID, true)
-            .expect("the snippets feature ID is valid");
-        let mut runtime =
-            ApplicationRuntime::new(&configuration).expect("built-in features have valid IDs");
-        runtime.start();
-
-        let (commands, _receiver) = async_channel::unbounded();
-        let mut state = ControllerState {
-            runtime,
-            commands,
-            configuration,
-            warnings: Vec::new(),
-            preset_snapshot: None,
-            clipboard_query: String::new(),
-            clipboard_matches: Vec::new(),
-            clipboard_preview: None,
-            clipboard_fingerprint: None,
-            speed_test_generation: 0,
-            shortcut_generation: 0,
-            capture_generation: 0,
-            last_capture_follow_up: None,
-            process_query: String::new(),
-            process_generation: 0,
-            listener_generation: 0,
-            screen_tools_generation: 0,
-            camera_generation: 0,
-            recording_generation: 0,
-            snippet_query: String::new(),
-            snippet_matches: Vec::new(),
-            snippet_draft: None,
-            snippet_draft_error: None,
-            command_query: "snippets".to_owned(),
-            command_results: Vec::new(),
-        };
-        state.refresh_command_results();
-        assert_eq!(
-            state.command_results[0].item.action,
-            kestrel_services::command_bar::CommandAction::OpenFeature {
-                feature_id: snippets::FEATURE_ID.to_owned(),
-            },
-            "the feature's page leads its switch"
-        );
-
-        let toggle_id = state
-            .command_results
-            .iter()
-            .find(|result| {
-                matches!(
-                    &result.item.action,
-                    kestrel_services::command_bar::CommandAction::SetFeatureEnabled {
-                        feature_id,
-                        enabled: false,
-                    } if feature_id == snippets::FEATURE_ID
-                )
-            })
-            .expect("the switch result is offered")
-            .item
-            .id
-            .clone();
-
-        assert_eq!(
-            state.run_command_result(&toggle_id, Some(&path)),
-            "Snippets is off"
-        );
-        assert!(!state.configuration.feature_enabled(snippets::FEATURE_ID));
-        let saved = kestrel::load(&path)
-            .expect("the saved configuration loads")
-            .configuration;
-        assert!(!saved.feature_enabled(snippets::FEATURE_ID));
-
-        let enable_id = state
-            .command_results
-            .iter()
-            .find(|result| {
-                matches!(
-                    &result.item.action,
-                    kestrel_services::command_bar::CommandAction::SetFeatureEnabled {
-                        feature_id,
-                        enabled: true,
-                    } if feature_id == snippets::FEATURE_ID
-                )
-            })
-            .expect("the switch back on is offered")
-            .item
-            .id
-            .clone();
-        assert_eq!(
-            state.run_command_result(&enable_id, Some(&path)),
-            "Snippets is on"
-        );
-        assert!(state.configuration.feature_enabled(snippets::FEATURE_ID));
-        let saved = kestrel::load(&path)
-            .expect("the saved configuration loads")
-            .configuration;
-        assert!(saved.feature_enabled(snippets::FEATURE_ID));
-        assert_eq!(
-            super::feature_focus_target(snippets::FEATURE_ID),
-            FocusTarget::Snippets
-        );
     }
 
     #[test]

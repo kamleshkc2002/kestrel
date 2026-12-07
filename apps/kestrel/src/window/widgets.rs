@@ -180,10 +180,12 @@ pub(super) fn turn_on_row(
     let feature_id = turn_on.feature_id.clone();
     let sender = commands.clone();
     button.connect_clicked(move |_| {
-        let _ = sender.try_send(kestrel::ApplicationCommand::SetFeatureEnabled {
-            feature_id: feature_id.clone(),
-            enabled: true,
-        });
+        let _ = sender.try_send(kestrel::ApplicationCommand::Features(
+            kestrel::FeaturesCommand::SetFeatureEnabled {
+                feature_id: feature_id.clone(),
+                enabled: true,
+            },
+        ));
     });
     row.add_suffix(&button);
     row

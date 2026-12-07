@@ -21,9 +21,9 @@ use kestrel_services::{
 };
 
 use crate::{
-    ApplicationCommand, CaptureCommand, ClipboardCommand, FeaturePreset, FocusTarget,
-    KeepAwakeCommand, RecordingCommand, RecordingRequest, ScreenToolRequest, ScreenToolsCommand,
-    ShelfCommand, SpeedTestCommand,
+    ApplicationCommand, CaptureCommand, ClipboardCommand, FeaturePreset, FeaturesCommand,
+    FocusTarget, KeepAwakeCommand, RecordingCommand, RecordingRequest, ScreenToolRequest,
+    ScreenToolsCommand, ShelfCommand, SpeedTestCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -366,13 +366,17 @@ impl CommandLineAction {
             ),
             Self::AddDesktopEntry => ApplicationCommand::AddDesktopEntry,
             Self::RemoveDesktopEntry => ApplicationCommand::RemoveDesktopEntry,
-            Self::ApplyPreset(preset) => ApplicationCommand::ApplyPreset(preset),
-            Self::UndoPreset => ApplicationCommand::UndoPreset,
+            Self::ApplyPreset(preset) => {
+                ApplicationCommand::Features(FeaturesCommand::ApplyPreset(preset))
+            }
+            Self::UndoPreset => ApplicationCommand::Features(FeaturesCommand::UndoPreset),
             Self::StartKeepAwake(duration) => {
                 ApplicationCommand::KeepAwake(KeepAwakeCommand::Start(duration))
             }
             Self::StopKeepAwake => ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop),
-            Self::QuickToggle(toggle) => ApplicationCommand::FlipQuickToggle(toggle),
+            Self::QuickToggle(toggle) => {
+                ApplicationCommand::Features(FeaturesCommand::FlipQuickToggle(toggle))
+            }
         }
     }
 }
@@ -615,7 +619,9 @@ mod tests {
         parse_arguments, take_after_exit,
     };
     use crate::FocusTarget;
-    use crate::{ApplicationCommand, FeaturePreset, KeepAwakeCommand, ShelfCommand};
+    use crate::{
+        ApplicationCommand, FeaturePreset, FeaturesCommand, KeepAwakeCommand, ShelfCommand,
+    };
 
     fn arguments(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -655,7 +661,9 @@ mod tests {
         );
         assert_eq!(
             CommandLineAction::parse("preset.balanced").map(CommandLineAction::to_command),
-            Ok(ApplicationCommand::ApplyPreset(FeaturePreset::Balanced))
+            Ok(ApplicationCommand::Features(FeaturesCommand::ApplyPreset(
+                FeaturePreset::Balanced
+            )))
         );
         assert_eq!(
             CommandLineAction::parse("keep-awake.start-30m").map(CommandLineAction::to_command),
@@ -707,8 +715,8 @@ mod tests {
                     other => panic!("unexpected {other:?}"),
                 }
             }),
-            Ok(ApplicationCommand::FlipQuickToggle(
-                QuickToggleId::KeepAwake
+            Ok(ApplicationCommand::Features(
+                FeaturesCommand::FlipQuickToggle(QuickToggleId::KeepAwake)
             ))
         );
     }

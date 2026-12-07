@@ -13,8 +13,8 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation};
 use kestrel::{
-    ApplicationCommand, ApplicationViewModel, OverlayCommand, QuickPanelCommand, UpdatesCommand,
-    view_model::accessory_module_status,
+    ApplicationCommand, ApplicationViewModel, FeaturesCommand, OverlayCommand, QuickPanelCommand,
+    UpdatesCommand, view_model::accessory_module_status,
 };
 use kestrel_core::{AppearancePreference, CloseAction};
 
@@ -825,7 +825,9 @@ fn add_general_rows(
         button.set_tooltip_text(Some(&format!("Apply the {label} feature preset")));
         let sender = commands.clone();
         button.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::ApplyPreset(preset));
+            let _ = sender.try_send(ApplicationCommand::Features(FeaturesCommand::ApplyPreset(
+                preset,
+            )));
         });
         presets.append(&button);
     }
@@ -834,7 +836,7 @@ fn add_general_rows(
     undo.set_sensitive(view_model.can_undo);
     let sender = commands.clone();
     undo.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::UndoPreset);
+        let _ = sender.try_send(ApplicationCommand::Features(FeaturesCommand::UndoPreset));
     });
     presets.append(&undo);
     let preset_row = stacked_row(
