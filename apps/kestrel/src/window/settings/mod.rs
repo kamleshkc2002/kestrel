@@ -13,8 +13,9 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation};
 use kestrel::{
-    ApplicationCommand, ApplicationViewModel, FeaturesCommand, OverlayCommand, QuickPanelCommand,
-    UpdatesCommand, view_model::accessory_module_status,
+    ApplicationCommand, ApplicationViewModel, DesktopEntryCommand, FeaturesCommand, LoggingCommand,
+    OverlayCommand, QuickPanelCommand, SettingsCommand, UpdatesCommand,
+    view_model::accessory_module_status,
 };
 use kestrel_core::{AppearancePreference, CloseAction};
 
@@ -166,9 +167,9 @@ fn add_logging_group(
         .build();
     let sender = commands.clone();
     debug_switch.connect_state_set(move |_, enabled| {
-        let _ = sender.try_send(ApplicationCommand::SetLoggingSetting(
+        let _ = sender.try_send(ApplicationCommand::Logging(LoggingCommand::Set(
             kestrel::LoggingSetting::Debug(enabled),
-        ));
+        )));
         gtk::glib::Propagation::Proceed
     });
     debug.add_suffix(&debug_switch);
@@ -209,7 +210,9 @@ fn add_logging_group(
         let sender = commands.clone();
         on_spin_row_settled(&row, move |value| {
             let value = (value as u32).clamp(min, max);
-            let _ = sender.try_send(ApplicationCommand::SetLoggingSetting(setting(value)));
+            let _ = sender.try_send(ApplicationCommand::Logging(LoggingCommand::Set(setting(
+                value,
+            ))));
         });
         filter_rows.push((
             row.clone().upcast(),
@@ -226,7 +229,7 @@ fn add_logging_group(
     clear.set_sensitive(logging.directory.is_some());
     let sender = commands.clone();
     open.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::OpenLogFolder);
+        let _ = sender.try_send(ApplicationCommand::Logging(LoggingCommand::OpenLogFolder));
     });
     let sender = commands.clone();
     let parent = window.clone();
@@ -243,7 +246,7 @@ fn add_logging_group(
         let sender = sender.clone();
         dialog.connect_response(None, move |dialog, response| {
             if response == "clear" {
-                let _ = sender.try_send(ApplicationCommand::ClearLogs);
+                let _ = sender.try_send(ApplicationCommand::Logging(LoggingCommand::ClearLogs));
             }
             dialog.close();
         });
@@ -274,7 +277,7 @@ fn add_logging_group(
     report_button.set_valign(Align::Center);
     let sender = commands.clone();
     report_button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::ReportProblem);
+        let _ = sender.try_send(ApplicationCommand::Logging(LoggingCommand::ReportProblem));
     });
     report.add_suffix(&report_button);
     report.set_activatable_widget(Some(&report_button));
@@ -629,14 +632,14 @@ fn add_desktop_entry_group(
             "Remove Kestrel from the applications menu",
             "Removes the entry and icon Kestrel added for this AppImage.",
             "Remove",
-            ApplicationCommand::RemoveDesktopEntry,
+            ApplicationCommand::DesktopEntry(DesktopEntryCommand::Remove),
         )
     } else if entry.can_add {
         (
             "Add Kestrel to the applications menu",
             "Writes an entry for this AppImage so the dock and screen-sharing dialogs show its icon and name.",
             "Add",
-            ApplicationCommand::AddDesktopEntry,
+            ApplicationCommand::DesktopEntry(DesktopEntryCommand::Add),
         )
     } else {
         return None;
@@ -722,7 +725,9 @@ fn add_general_rows(
             2 => AppearancePreference::Dark,
             _ => AppearancePreference::System,
         };
-        let _ = sender.try_send(ApplicationCommand::SetAppearance(preference));
+        let _ = sender.try_send(ApplicationCommand::Settings(
+            SettingsCommand::SetAppearance(preference),
+        ));
     });
     filter_rows.push((
         appearance.clone().upcast(),
@@ -752,7 +757,9 @@ fn add_general_rows(
             return;
         };
         row.set_subtitle(close_action_subtitle(*action));
-        let _ = sender.try_send(ApplicationCommand::SetCloseAction(*action));
+        let _ = sender.try_send(ApplicationCommand::Settings(
+            SettingsCommand::SetCloseAction(*action),
+        ));
     });
     filter_rows.push((
         close_button.clone().upcast(),
@@ -794,7 +801,9 @@ fn add_general_rows(
     }
     let sender = commands.clone();
     autostart_switch.connect_state_set(move |_, enabled| {
-        let _ = sender.try_send(ApplicationCommand::SetAutostart(enabled));
+        let _ = sender.try_send(ApplicationCommand::Settings(SettingsCommand::SetAutostart(
+            enabled,
+        )));
         gtk::glib::Propagation::Proceed
     });
     autostart.add_suffix(&autostart_switch);
@@ -924,7 +933,9 @@ fn add_whats_new_group(
         .build();
     let sender = commands.clone();
     offer_switch.connect_state_set(move |_, enabled| {
-        let _ = sender.try_send(ApplicationCommand::SetWhatsNew(enabled));
+        let _ = sender.try_send(ApplicationCommand::Settings(SettingsCommand::SetWhatsNew(
+            enabled,
+        )));
         gtk::glib::Propagation::Proceed
     });
     offer.add_suffix(&offer_switch);
@@ -1112,9 +1123,9 @@ fn connect_file_chooser(
         };
         choose_path(&window, title, accept, None, save, move |path| {
             let command = if save {
-                ApplicationCommand::ExportConfiguration(path)
+                ApplicationCommand::Settings(SettingsCommand::ExportConfiguration(path))
             } else {
-                ApplicationCommand::ImportConfiguration(path)
+                ApplicationCommand::Settings(SettingsCommand::ImportConfiguration(path))
             };
             let _ = sender.try_send(command);
         });

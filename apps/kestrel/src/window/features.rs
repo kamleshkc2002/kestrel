@@ -8,7 +8,7 @@ use kestrel::view_model::{FeatureHubSection, FeatureIndicator, ShortcutChoiceVie
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, ConfirmationViewModel, FeatureViewModel,
     FeaturesCommand, KeepAwakeCommand, QuickToggleCommand, QuickToggleControlViewModel,
-    QuickToggleMutation, QuickToggleViewModel, ShortcutsViewModel, shortcut_label,
+    QuickToggleMutation, QuickToggleViewModel, SettingsCommand, ShortcutsViewModel, shortcut_label,
 };
 use kestrel_core::{KeepAwakeDuration, ShortcutModifiers, ShortcutTrigger};
 use std::{cell::RefCell, rc::Rc};
@@ -556,10 +556,10 @@ pub(super) fn build_shortcuts_group(
         let remove = icon_button("user-trash-symbolic", "Remove shortcut", true);
         let (command, sender) = (row.command.clone(), commands.clone());
         remove.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::SetShortcut {
+            let _ = sender.try_send(ApplicationCommand::Settings(SettingsCommand::SetShortcut {
                 command: command.clone(),
                 trigger: None,
-            });
+            }));
         });
         item.add_suffix(&remove);
         group.add(&item);
@@ -662,10 +662,11 @@ fn shortcut_dialog(
                 _ => None,
             };
             if let (Some(command), Some(trigger)) = (command, captured.borrow().clone()) {
-                let _ = sender.try_send(ApplicationCommand::SetShortcut {
-                    command,
-                    trigger: Some(trigger),
-                });
+                let _ =
+                    sender.try_send(ApplicationCommand::Settings(SettingsCommand::SetShortcut {
+                        command,
+                        trigger: Some(trigger),
+                    }));
             }
         }
         dialog.close();

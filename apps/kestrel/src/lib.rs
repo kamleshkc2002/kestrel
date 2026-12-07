@@ -786,6 +786,50 @@ pub enum UpdateCheckOutcome {
     Failed(String),
 }
 
+/// Appearance, the close button, autostart, what's new, shortcuts, and the
+/// configuration import and export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsCommand {
+    SetAppearance(AppearancePreference),
+    SetCloseAction(CloseAction),
+    SetAutostart(bool),
+    /// Offer this release's notes on Overview after an update.
+    SetWhatsNew(bool),
+    /// The user opened this release's notes; record the version as seen.
+    MarkWhatsNewRead,
+    /// Sets a command ID's global shortcut, or removes it for `None`.
+    SetShortcut {
+        command: String,
+        trigger: Option<kestrel_core::ShortcutTrigger>,
+    },
+    ImportConfiguration(std::path::PathBuf),
+    ExportConfiguration(std::path::PathBuf),
+}
+
+/// Logging settings, the log folder and its files, and the problem report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoggingCommand {
+    /// Changes one logging setting on the Settings page.
+    Set(LoggingSetting),
+    /// Opens the log folder in the file manager.
+    OpenLogFolder,
+    /// Opens the prefilled bug report form.
+    ReportProblem,
+    /// Deletes every log file.
+    ClearLogs,
+}
+
+/// The applications-menu entry offer and its removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopEntryCommand {
+    /// Writes the applications-menu entry for this AppImage.
+    Add,
+    /// Hides the applications-menu offer for good.
+    Dismiss,
+    /// Removes the applications-menu entry Kestrel wrote.
+    Remove,
+}
+
 /// Command from an application entry surface.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplicationCommand {
@@ -799,21 +843,13 @@ pub enum ApplicationCommand {
     Features(FeaturesCommand),
     /// Keep-awake sessions and their chosen length.
     KeepAwake(KeepAwakeCommand),
-    SetAppearance(AppearancePreference),
-    SetCloseAction(CloseAction),
-    SetAutostart(bool),
-    /// Offer this release's notes on Overview after an update.
-    SetWhatsNew(bool),
-    /// The user opened this release's notes; record the version as seen.
-    MarkWhatsNewRead,
+    /// Appearance, the close button, autostart, what's new, shortcuts, and the
+    /// configuration import and export.
+    Settings(SettingsCommand),
     /// Update checks, the banner, and the self-update.
     Updates(UpdatesCommand),
-    /// Writes the applications-menu entry for this AppImage.
-    AddDesktopEntry,
-    /// Hides the applications-menu offer for good.
-    DismissDesktopEntry,
-    /// Removes the applications-menu entry Kestrel wrote.
-    RemoveDesktopEntry,
+    /// The applications-menu entry offer and its removal.
+    DesktopEntry(DesktopEntryCommand),
     /// Monitoring readouts, settings, local addresses, and alerts.
     Monitor(MonitorCommand),
     /// Mixer mutation.
@@ -826,18 +862,9 @@ pub enum ApplicationCommand {
     /// Clipboard history, paste, search and preview, saved pins, and the
     /// clipboard settings.
     Clipboard(ClipboardCommand),
-    SetLoggingSetting(LoggingSetting),
+    /// Logging settings, the log folder and its files, and the problem report.
+    Logging(LoggingCommand),
     Overlay(OverlayCommand),
-    /// Opens the log folder in the file manager.
-    OpenLogFolder,
-    /// Opens the prefilled bug report form.
-    ReportProblem,
-    ClearLogs,
-    /// Sets a command ID's global shortcut, or removes it for `None`.
-    SetShortcut {
-        command: String,
-        trigger: Option<kestrel_core::ShortcutTrigger>,
-    },
     Processes(ProcessesCommand),
     Camera(CameraRequest),
     Recording(RecordingCommand),
@@ -855,8 +882,7 @@ pub enum ApplicationCommand {
     /// Command bar queries, ranked results, ranking, and providers.
     CommandBar(CommandBarCommand),
     QuickPanel(QuickPanelCommand),
-    ImportConfiguration(std::path::PathBuf),
-    ExportConfiguration(std::path::PathBuf),
+
     Capture(CaptureCommand),
     /// Removes the chosen Kestrel-owned paths after stopping services, then
     /// quits.

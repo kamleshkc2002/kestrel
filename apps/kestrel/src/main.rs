@@ -30,8 +30,7 @@ use kestrel::{
     ClipboardLifecycle, ClipboardViewModel, CloseAction, ConfigurationWarning, FeaturesCommand,
     LoadedConfiguration, MicrophoneCommand, MonitorViewModel, SnippetDraft, SnippetMatch,
     SnippetsCommand, StatusNotifierIntegration, UpdatesCommand, configuration_path,
-    disable as disable_autostart, enable as enable_autostart, export_file, import_file, load, save,
-    setup,
+    enable as enable_autostart, load, save, setup,
 };
 use kestrel::{
     ApplicationWindowDecision, CaptureCommand, CaptureId, CommandBarCommand, FocusTarget,
@@ -45,6 +44,7 @@ use kestrel_platform::update_install::DownloadedUpdate;
 use kestrel_services::alerts::notification_text;
 
 use controller::capture::CaptureOperation;
+use controller::logging::LoggingOperation;
 use controller::processes::ProcessesOperation;
 use controller::shelf::{ShelfOperation, shelf_capture_add};
 use controller::snippets::SnippetsOperation;
@@ -468,8 +468,12 @@ fn inline_command_operation(action: CommandLineAction) -> Option<ControllerOpera
         CommandLineAction::ClearClipboardSelection => ControllerOperation::Clipboard(
             kestrel::ClipboardCommand::History(kestrel::ClipboardServiceCommand::ClearSelection),
         ),
-        CommandLineAction::AddDesktopEntry => ControllerOperation::AddDesktopEntry,
-        CommandLineAction::RemoveDesktopEntry => ControllerOperation::RemoveDesktopEntry,
+        CommandLineAction::AddDesktopEntry => {
+            ControllerOperation::DesktopEntry(kestrel::DesktopEntryCommand::Add)
+        }
+        CommandLineAction::RemoveDesktopEntry => {
+            ControllerOperation::DesktopEntry(kestrel::DesktopEntryCommand::Remove)
+        }
         CommandLineAction::ApplyPreset(preset) => {
             ControllerOperation::Features(FeaturesCommand::ApplyPreset(preset))
         }
@@ -952,15 +956,9 @@ enum ControllerOperation {
     Refresh,
     Features(FeaturesCommand),
     KeepAwake(kestrel::KeepAwakeCommand),
-    SetAppearance(AppearancePreference),
-    SetCloseAction(CloseAction),
-    SetAutostart(bool),
-    SetWhatsNew(bool),
-    MarkWhatsNewRead,
+    Settings(kestrel::SettingsCommand),
     Updates(UpdatesOperation),
-    AddDesktopEntry,
-    DismissDesktopEntry,
-    RemoveDesktopEntry,
+    DesktopEntry(kestrel::DesktopEntryCommand),
     Monitor(kestrel::MonitorCommand),
     Audio(kestrel::AudioCommand),
     Microphone(MicrophoneCommand),
@@ -968,13 +966,8 @@ enum ControllerOperation {
     Capture(CaptureOperation),
     AudioSettings(kestrel::AudioSettingsCommand),
     Clipboard(kestrel::ClipboardCommand),
-    SetLoggingSetting(kestrel::LoggingSetting),
+    Logging(LoggingOperation),
     Overlay(kestrel::OverlayCommand),
-    ClearLogs,
-    SetShortcut {
-        command: String,
-        trigger: Option<kestrel_core::ShortcutTrigger>,
-    },
     ScreenToolsSetting(kestrel::ScreenToolsSetting),
     SetRecordingSetting(kestrel::RecordingSetting),
     Processes(ProcessesOperation),
@@ -982,8 +975,7 @@ enum ControllerOperation {
     Snippets(SnippetsOperation),
     CommandBar(CommandBarCommand),
     QuickPanel(kestrel::QuickPanelCommand),
-    ImportConfiguration(PathBuf),
-    ExportConfiguration(PathBuf),
+
     Scratchpad(kestrel::ScratchpadCommand),
     Shelf(ShelfOperation),
 }
@@ -1505,7 +1497,9 @@ impl ApplicationController {
             CloseSaveStep::Start(parked) => {
                 self.pending_after_close_save.set(parked.after);
                 self.start_operation(
-                    ControllerOperation::SetCloseAction(parked.action),
+                    ControllerOperation::Settings(kestrel::SettingsCommand::SetCloseAction(
+                        parked.action,
+                    )),
                     "kestrel-close-action",
                 );
             }
@@ -2444,60 +2438,14 @@ impl ControllerState {
                 self.run_features_operation(command, config_path)?
             }
             ControllerOperation::KeepAwake(command) => self.run_keep_awake_operation(command),
-            ControllerOperation::SetAppearance(appearance) => {
-                let old = self.configuration.clone();
-                self.configuration.ui.appearance = appearance;
-                if let Err(error) = persist(config_path, &self.configuration) {
-                    self.configuration = old;
-                    return Err(format!("Appearance change was not saved: {error}"));
-                }
-
-                "Appearance updated".to_owned()
-            }
-            ControllerOperation::SetCloseAction(close_action) => {
-                self.commit_close_action(close_action, config_path)?
-            }
-            ControllerOperation::SetAutostart(enabled) => {
-                self.set_autostart(enabled, config_path)?;
-                format!("Autostart {}", if enabled { "enabled" } else { "disabled" })
-            }
-            ControllerOperation::SetWhatsNew(enabled) => {
-                let old = self.configuration.clone();
-                self.configuration.startup.whats_new = enabled;
-                if let Err(error) = persist(config_path, &self.configuration) {
-                    self.configuration = old;
-                    return Err(format!("The what's new setting was not saved: {error}"));
-                }
-                if enabled {
-                    "Overview offers what's new after an update".to_owned()
-                } else {
-                    "Overview no longer offers what's new after an update".to_owned()
-                }
-            }
-            ControllerOperation::MarkWhatsNewRead => {
-                self.runtime.mark_whats_new_read();
-                String::new()
+            ControllerOperation::Settings(command) => {
+                self.run_settings_operation(command, config_path)?
             }
             ControllerOperation::Updates(operation) => {
                 self.run_updates_operation(operation, config_path)?
             }
-            ControllerOperation::AddDesktopEntry => {
-                self.runtime.add_desktop_entry().map_err(|error| {
-                    format!("Could not add Kestrel to the applications menu: {error}")
-                })?;
-                "Kestrel is now in the applications menu".to_owned()
-            }
-            ControllerOperation::DismissDesktopEntry => {
-                self.runtime.dismiss_desktop_entry().map_err(|error| {
-                    format!("Could not hide the applications-menu offer: {error}")
-                })?;
-                "Kestrel will not be added to the applications menu".to_owned()
-            }
-            ControllerOperation::RemoveDesktopEntry => {
-                self.runtime.remove_desktop_entry().map_err(|error| {
-                    format!("Could not remove Kestrel from the applications menu: {error}")
-                })?;
-                "Kestrel was removed from the applications menu".to_owned()
+            ControllerOperation::DesktopEntry(command) => {
+                self.run_desktop_entry_operation(command)?
             }
             ControllerOperation::Monitor(command) => {
                 self.run_monitor_operation(command, config_path)?
@@ -2517,69 +2465,11 @@ impl ControllerState {
             ControllerOperation::Clipboard(command) => {
                 self.run_clipboard_operation(command, config_path)?
             }
-            ControllerOperation::SetLoggingSetting(setting) => {
-                let mut candidate = self.configuration.clone();
-                let message = match setting {
-                    kestrel::LoggingSetting::Debug(true) => {
-                        candidate.logging.debug = true;
-                        "Debug logging is on".to_owned()
-                    }
-                    kestrel::LoggingSetting::Debug(false) => {
-                        candidate.logging.debug = false;
-                        "Debug logging is off".to_owned()
-                    }
-                    kestrel::LoggingSetting::RetentionDays(days) => {
-                        candidate.logging.retention_days = days;
-                        format!("Logs are kept for {days} days")
-                    }
-                    kestrel::LoggingSetting::MaxTotalMegabytes(megabytes) => {
-                        candidate.logging.max_total_megabytes = megabytes;
-                        format!("Logs use at most {megabytes} MB")
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
+            ControllerOperation::Logging(operation) => {
+                self.run_logging_operation(operation, config_path)?
             }
             ControllerOperation::Overlay(command) => {
                 self.run_overlay_operation(command, config_path)?
-            }
-            ControllerOperation::ClearLogs => match kestrel::logging::logger() {
-                Some(logger) => match logger.clear() {
-                    Ok(removed) => format!("Removed {removed} log file(s)"),
-                    Err(error) => return Err(format!("The logs were not cleared: {error}")),
-                },
-                None => "Logging is unavailable without a home folder".to_owned(),
-            },
-            ControllerOperation::SetShortcut { command, trigger } => {
-                let describe = |command: &str| {
-                    CommandLineAction::parse(command)
-                        .map_or_else(|_| command.to_owned(), |action| action.description())
-                };
-                let mut candidate = self.configuration.clone();
-                if let Err(error) = candidate.shortcuts.set_binding(&command, trigger.as_ref()) {
-                    return Err(match error {
-                        kestrel_core::ShortcutEditError::InUse { command: holder } => format!(
-                            "{} is already set for “{}”",
-                            trigger
-                                .as_ref()
-                                .map(kestrel::shortcut_label)
-                                .unwrap_or_default(),
-                            describe(&holder)
-                        ),
-                        kestrel_core::ShortcutEditError::Full => format!(
-                            "At most {} shortcuts can be kept; remove one first",
-                            kestrel_core::MAX_SHORTCUT_BINDINGS
-                        ),
-                    });
-                }
-                let message = match &trigger {
-                    Some(trigger) => format!(
-                        "{} now runs “{}”",
-                        kestrel::shortcut_label(trigger),
-                        describe(&command)
-                    ),
-                    None => format!("Removed the shortcut for “{}”", describe(&command)),
-                };
-                self.commit_configuration(candidate, config_path, message)?
             }
             ControllerOperation::ScreenToolsSetting(setting) => {
                 self.set_screen_tools_setting(setting, config_path)?
@@ -2605,45 +2495,6 @@ impl ControllerState {
             ControllerOperation::Shelf(operation) => {
                 self.run_shelf_operation(operation, config_path)?
             }
-            ControllerOperation::ImportConfiguration(path) => {
-                let imported = import_file(&path)
-                    .map_err(|error| format!("Could not import {}: {error}", path.display()))?;
-                let old_configuration = self.configuration.clone();
-                let old_warnings = std::mem::replace(&mut self.warnings, imported.warnings);
-                let candidate = imported.configuration;
-                if let Err(error) = self.runtime.apply_configuration(&candidate) {
-                    self.warnings = old_warnings;
-                    self.restore_configuration(old_configuration.clone());
-                    return Err(format!(
-                        "Imported configuration could not be applied: {error:?}"
-                    ));
-                }
-                let old_autostart = old_configuration.startup.autostart;
-                let new_autostart = candidate.startup.autostart;
-                if old_autostart != new_autostart {
-                    if let Err(error) = set_autostart_side_effect(new_autostart) {
-                        self.warnings = old_warnings;
-                        self.restore_configuration(old_configuration.clone());
-                        return Err(format!("Imported autostart preference failed: {error}"));
-                    }
-                }
-                if let Err(error) = persist(config_path, &candidate) {
-                    if old_autostart != new_autostart {
-                        let _ = set_autostart_side_effect(old_autostart);
-                    }
-                    self.warnings = old_warnings;
-                    self.restore_configuration(old_configuration);
-                    return Err(format!("Imported configuration was not saved: {error}"));
-                }
-                self.configuration = candidate;
-                self.preset_snapshot = None;
-                format!("Imported configuration from {}", path.display())
-            }
-            ControllerOperation::ExportConfiguration(path) => {
-                export_file(&path, &self.configuration)
-                    .map_err(|error| format!("Could not export {}: {error}", path.display()))?;
-                format!("Exported configuration to {}", path.display())
-            }
         };
         if self.configuration.logging != logging_before {
             if let Some(logger) = kestrel::logging::logger() {
@@ -2655,23 +2506,6 @@ impl ControllerState {
         Ok(message)
     }
 
-    fn commit_close_action(
-        &mut self,
-        close_action: CloseAction,
-        config_path: Option<&Path>,
-    ) -> Result<String, String> {
-        let old = self.configuration.clone();
-        self.configuration.ui.close_action = close_action;
-        if let Err(error) = persist(config_path, &self.configuration) {
-            self.configuration = old;
-            return Err(format!("The close button setting was not saved: {error}"));
-        }
-        Ok(match close_action {
-            CloseAction::Ask => "The close button asks whether to keep running".to_owned(),
-            CloseAction::Minimize => "The close button minimizes the window".to_owned(),
-            CloseAction::Quit => "The close button quits the app".to_owned(),
-        })
-    }
     fn commit_configuration(
         &mut self,
         candidate: ApplicationConfiguration,
@@ -2700,27 +2534,6 @@ impl ControllerState {
         self.configuration = configuration.clone();
         let _ = self.runtime.apply_configuration(&configuration);
     }
-
-    fn set_autostart(&mut self, enabled: bool, config_path: Option<&Path>) -> Result<(), String> {
-        if let Some(reason) = kestrel::autostart_unavailable_reason() {
-            return Err(reason);
-        }
-        let old = self.configuration.clone();
-        if old.startup.autostart != enabled {
-            set_autostart_side_effect(enabled)
-                .map_err(|error| format!("Could not change autostart: {error}"))?;
-        }
-        self.configuration.startup.autostart = enabled;
-        if let Err(error) = persist(config_path, &self.configuration) {
-            if old.startup.autostart != enabled {
-                let _ = set_autostart_side_effect(old.startup.autostart);
-            }
-            self.configuration = old;
-            return Err(format!("Autostart change was not saved: {error}"));
-        }
-
-        Ok(())
-    }
 }
 
 fn persist(path: Option<&Path>, configuration: &ApplicationConfiguration) -> Result<(), String> {
@@ -2730,14 +2543,6 @@ fn persist(path: Option<&Path>, configuration: &ApplicationConfiguration) -> Res
             .to_owned()
     })?;
     save(path, configuration).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn set_autostart_side_effect(enabled: bool) -> Result<(), String> {
-    if enabled {
-        enable_autostart().map_err(|error| error.to_string())
-    } else {
-        disable_autostart().map_err(|error| error.to_string())
-    }
 }
 
 fn apply_targeted_panel(
@@ -3153,7 +2958,7 @@ fn print_command_line(command_line: &adw::gio::ApplicationCommandLine, text: &st
 
 /// Opens a link or a local file in the desktop's handler; a failure shows a
 /// copyable link.
-fn launch_uri(controller: &Rc<ApplicationController>, uri: &str) {
+pub(crate) fn launch_uri(controller: &Rc<ApplicationController>, uri: &str) {
     let parent = controller
         .window
         .borrow()
@@ -3226,41 +3031,15 @@ fn dispatch_commands(
                 ApplicationCommand::KeepAwake(command) => {
                     controller::keep_awake::dispatch(&controller, command);
                 }
-                ApplicationCommand::SetAppearance(appearance) => controller.request_operation(
-                    ControllerOperation::SetAppearance(appearance),
-                    "kestrel-appearance-change",
-                ),
-                ApplicationCommand::SetCloseAction(close_action) => controller.request_operation(
-                    ControllerOperation::SetCloseAction(close_action),
-                    "kestrel-close-action-change",
-                ),
-                ApplicationCommand::SetAutostart(enabled) => controller.request_operation(
-                    ControllerOperation::SetAutostart(enabled),
-                    "kestrel-autostart-change",
-                ),
-                ApplicationCommand::SetWhatsNew(enabled) => controller.request_operation(
-                    ControllerOperation::SetWhatsNew(enabled),
-                    "kestrel-whats-new-change",
-                ),
-                ApplicationCommand::MarkWhatsNewRead => controller.request_operation(
-                    ControllerOperation::MarkWhatsNewRead,
-                    "kestrel-whats-new-read",
-                ),
+                ApplicationCommand::Settings(command) => {
+                    controller::settings::dispatch(&controller, command);
+                }
                 ApplicationCommand::Updates(command) => {
                     controller::updates::dispatch(&controller, command);
                 }
-                ApplicationCommand::AddDesktopEntry => controller.request_operation(
-                    ControllerOperation::AddDesktopEntry,
-                    "kestrel-desktop-entry-add",
-                ),
-                ApplicationCommand::DismissDesktopEntry => controller.request_operation(
-                    ControllerOperation::DismissDesktopEntry,
-                    "kestrel-desktop-entry-dismiss",
-                ),
-                ApplicationCommand::RemoveDesktopEntry => controller.request_operation(
-                    ControllerOperation::RemoveDesktopEntry,
-                    "kestrel-desktop-entry-remove",
-                ),
+                ApplicationCommand::DesktopEntry(command) => {
+                    controller::desktop_entry::dispatch(&controller, command);
+                }
                 ApplicationCommand::Monitor(command) => {
                     controller::monitor::dispatch(&controller, command);
                 }
@@ -3282,37 +3061,11 @@ fn dispatch_commands(
                 ApplicationCommand::Processes(command) => {
                     controller::processes::dispatch(&controller, command);
                 }
-                ApplicationCommand::SetLoggingSetting(setting) => controller.request_operation(
-                    ControllerOperation::SetLoggingSetting(setting),
-                    "kestrel-logging-setting",
-                ),
-                ApplicationCommand::ClearLogs => controller
-                    .request_operation(ControllerOperation::ClearLogs, "kestrel-clear-logs"),
+                ApplicationCommand::Logging(command) => {
+                    controller::logging::dispatch(&controller, command);
+                }
                 ApplicationCommand::Overlay(command) => {
                     controller::overlay::dispatch(&controller, command);
-                }
-                ApplicationCommand::SetShortcut { command, trigger } => controller
-                    .request_operation(
-                        ControllerOperation::SetShortcut { command, trigger },
-                        "kestrel-shortcut-setting",
-                    ),
-                ApplicationCommand::OpenLogFolder => {
-                    let Some(logger) = kestrel::logging::logger() else {
-                        controller.show_message("Logging is unavailable without a home folder");
-                        continue;
-                    };
-                    if let Err(error) = logger.ensure_directory() {
-                        controller
-                            .show_message(&format!("The log folder was not created: {error}"));
-                        continue;
-                    }
-                    let uri = gtk::gio::File::for_path(logger.directory()).uri();
-                    launch_uri(&controller, &uri);
-                }
-                ApplicationCommand::ReportProblem => {
-                    let environment = kestrel::bug_report::ReportEnvironment::from_system();
-                    let uri = kestrel::bug_report::bug_report_url(&environment);
-                    launch_uri(&controller, &uri);
                 }
                 ApplicationCommand::ScreenTools(command) => {
                     controller::screen_tools::dispatch(&controller, command);
@@ -3342,14 +3095,6 @@ fn dispatch_commands(
                 ApplicationCommand::QuickPanel(command) => {
                     controller::quick_panel::dispatch(&controller, command);
                 }
-                ApplicationCommand::ImportConfiguration(path) => controller.request_operation(
-                    ControllerOperation::ImportConfiguration(path),
-                    "kestrel-configuration-import",
-                ),
-                ApplicationCommand::ExportConfiguration(path) => controller.request_operation(
-                    ControllerOperation::ExportConfiguration(path),
-                    "kestrel-configuration-export",
-                ),
                 ApplicationCommand::Shelf(command) => {
                     controller::shelf::dispatch(&controller, &application, command);
                 }

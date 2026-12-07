@@ -21,9 +21,9 @@ use kestrel_services::{
 };
 
 use crate::{
-    ApplicationCommand, CaptureCommand, ClipboardCommand, FeaturePreset, FeaturesCommand,
-    FocusTarget, KeepAwakeCommand, RecordingCommand, RecordingRequest, ScreenToolRequest,
-    ScreenToolsCommand, ShelfCommand, SpeedTestCommand,
+    ApplicationCommand, CaptureCommand, ClipboardCommand, DesktopEntryCommand, FeaturePreset,
+    FeaturesCommand, FocusTarget, KeepAwakeCommand, RecordingCommand, RecordingRequest,
+    ScreenToolRequest, ScreenToolsCommand, ShelfCommand, SpeedTestCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -364,8 +364,10 @@ impl CommandLineAction {
             Self::ClearClipboardSelection => ApplicationCommand::Clipboard(
                 ClipboardCommand::History(ClipboardServiceCommand::ClearSelection),
             ),
-            Self::AddDesktopEntry => ApplicationCommand::AddDesktopEntry,
-            Self::RemoveDesktopEntry => ApplicationCommand::RemoveDesktopEntry,
+            Self::AddDesktopEntry => ApplicationCommand::DesktopEntry(DesktopEntryCommand::Add),
+            Self::RemoveDesktopEntry => {
+                ApplicationCommand::DesktopEntry(DesktopEntryCommand::Remove)
+            }
             Self::ApplyPreset(preset) => {
                 ApplicationCommand::Features(FeaturesCommand::ApplyPreset(preset))
             }
