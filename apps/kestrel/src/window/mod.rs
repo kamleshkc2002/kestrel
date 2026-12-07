@@ -40,11 +40,11 @@ use features::{
 use gtk::{Align, Orientation, PolicyType, accessible::Property};
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, AudioViewModel, CameraFrameSlot, CaptureCommand,
-    CaptureViewModel, FocusTarget, MicrophoneViewModel, MonitorViewModel, OverviewTool,
-    OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel, RecordingCommand,
-    RecordingRequest, RecordingSource, ScreenToolRequest, ScreenToolsCommand, ShortcutsViewModel,
-    SpeedTestViewModel, UpdateAction, UpdatePhaseViewModel, UpdatesCommand, UpdatesViewModel,
-    view_model::accessory_module_status,
+    CaptureViewModel, DesktopEntryCommand, FocusTarget, MicrophoneViewModel, MonitorViewModel,
+    OverviewTool, OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel,
+    RecordingCommand, RecordingRequest, RecordingSource, ScreenToolRequest, ScreenToolsCommand,
+    SettingsCommand, ShortcutsViewModel, SpeedTestViewModel, UpdateAction, UpdatePhaseViewModel,
+    UpdatesCommand, UpdatesViewModel, view_model::accessory_module_status,
 };
 use kestrel_services::recording::RecordingClock;
 use monitor::{build_monitor_group, build_speed_test_group};
@@ -1246,7 +1246,9 @@ fn build_desktop_entry_banner(commands: &Sender<ApplicationCommand>) -> adw::Pre
     not_now.set_valign(Align::Center);
     let sender = commands.clone();
     not_now.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::DismissDesktopEntry);
+        let _ = sender.try_send(ApplicationCommand::DesktopEntry(
+            DesktopEntryCommand::Dismiss,
+        ));
     });
     row.add_suffix(&not_now);
     let add = gtk::Button::with_label("Add");
@@ -1254,7 +1256,7 @@ fn build_desktop_entry_banner(commands: &Sender<ApplicationCommand>) -> adw::Pre
     add.add_css_class("suggested-action");
     let sender = commands.clone();
     add.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::AddDesktopEntry);
+        let _ = sender.try_send(ApplicationCommand::DesktopEntry(DesktopEntryCommand::Add));
     });
     row.add_suffix(&add);
     let group = adw::PreferencesGroup::new();
@@ -1451,7 +1453,9 @@ fn build_page(
             banner.connect_button_clicked(move |banner| {
                 banner.set_revealed(false);
                 whats_new::open_whats_new(&window, &notes);
-                let _ = commands.try_send(ApplicationCommand::MarkWhatsNewRead);
+                let _ = commands.try_send(ApplicationCommand::Settings(
+                    SettingsCommand::MarkWhatsNewRead,
+                ));
             });
             body.append(&banner);
         }
