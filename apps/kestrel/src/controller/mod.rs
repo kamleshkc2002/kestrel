@@ -14,4 +14,5 @@ pub(crate) mod scratchpad;
 pub(crate) mod screen_tools;
 pub(crate) mod shelf;
 pub(crate) mod snippets;
+pub(crate) mod updates;
 pub(crate) mod url_cleanup;

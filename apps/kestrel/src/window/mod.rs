@@ -43,7 +43,7 @@ use kestrel::{
     CaptureViewModel, FocusTarget, MicrophoneViewModel, MonitorViewModel, OverviewTool,
     OverviewToolAction, OverviewToolViewModel, OverviewToolsViewModel, RecordingCommand,
     RecordingRequest, RecordingSource, ScreenToolRequest, ScreenToolsCommand, ShortcutsViewModel,
-    SpeedTestViewModel, UpdateAction, UpdatePhaseViewModel, UpdatesViewModel,
+    SpeedTestViewModel, UpdateAction, UpdatePhaseViewModel, UpdatesCommand, UpdatesViewModel,
     view_model::accessory_module_status,
 };
 use kestrel_services::recording::RecordingClock;
@@ -1318,15 +1318,19 @@ fn update_action_button(
     let url = url.map(str::to_owned);
     button.connect_clicked(move |_| {
         let command = match action {
-            UpdateAction::GetUpdate | UpdateAction::TryAgain => ApplicationCommand::DownloadUpdate,
+            UpdateAction::GetUpdate | UpdateAction::TryAgain => {
+                ApplicationCommand::Updates(UpdatesCommand::Download)
+            }
             UpdateAction::ViewRelease => match &url {
                 Some(url) => ApplicationCommand::OpenUri(url.clone()),
                 None => return,
             },
-            UpdateAction::Dismiss => ApplicationCommand::DismissUpdate,
-            UpdateAction::CancelDownload => ApplicationCommand::CancelUpdateDownload,
+            UpdateAction::Dismiss => ApplicationCommand::Updates(UpdatesCommand::Dismiss),
+            UpdateAction::CancelDownload => {
+                ApplicationCommand::Updates(UpdatesCommand::CancelDownload)
+            }
             UpdateAction::InstallAndRestart | UpdateAction::RestartToFinish => {
-                ApplicationCommand::InstallUpdateAndRestart
+                ApplicationCommand::Updates(UpdatesCommand::InstallAndRestart)
             }
         };
         let _ = sender.try_send(command);
@@ -1399,18 +1403,18 @@ fn build_update_consent_card(commands: &Sender<ApplicationCommand>) -> adw::Pref
     no.set_valign(Align::Center);
     let sender = commands.clone();
     no.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::SetUpdateCheck(
+        let _ = sender.try_send(ApplicationCommand::Updates(UpdatesCommand::SetCheck(
             kestrel::UpdateCheck::Disabled,
-        ));
+        )));
     });
     let check = gtk::Button::with_label("Check");
     check.add_css_class("suggested-action");
     check.set_valign(Align::Center);
     let sender = commands.clone();
     check.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::SetUpdateCheck(
+        let _ = sender.try_send(ApplicationCommand::Updates(UpdatesCommand::SetCheck(
             kestrel::UpdateCheck::Enabled,
-        ));
+        )));
     });
     row.add_suffix(&no);
     row.add_suffix(&check);
