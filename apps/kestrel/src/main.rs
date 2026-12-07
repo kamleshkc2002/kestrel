@@ -455,7 +455,7 @@ impl ControllerState {
             }
             "reset_ranking" => ControllerOperation::ResetCommandRanking,
             "microphone_toggle" => ControllerOperation::Microphone(MicrophoneCommand::ToggleMute),
-            "speed_test" => ControllerOperation::StartSpeedTest,
+            "speed_test" => ControllerOperation::SpeedTest(kestrel::SpeedTestCommand::Start),
             "clean_link" => ControllerOperation::UrlCleanup(kestrel::UrlCleanupCommand::CleanLink),
             "update.get" | "update.cancel" | "update.install" => {
                 let command = match action {
@@ -514,8 +514,12 @@ fn inline_command_operation(action: CommandLineAction) -> Option<ControllerOpera
         CommandLineAction::UnmuteMicrophone => {
             ControllerOperation::Microphone(MicrophoneCommand::SetMuted(false))
         }
-        CommandLineAction::StartSpeedTest => ControllerOperation::StartSpeedTest,
-        CommandLineAction::CancelSpeedTest => ControllerOperation::CancelSpeedTest,
+        CommandLineAction::StartSpeedTest => {
+            ControllerOperation::SpeedTest(kestrel::SpeedTestCommand::Start)
+        }
+        CommandLineAction::CancelSpeedTest => {
+            ControllerOperation::SpeedTest(kestrel::SpeedTestCommand::Cancel)
+        }
         CommandLineAction::CaptureScreenshot => {
             ControllerOperation::Capture(CaptureOperation::Begin(None))
         }
@@ -1033,8 +1037,7 @@ enum ControllerOperation {
     Monitor(kestrel::MonitorCommand),
     Audio(kestrel::AudioCommand),
     Microphone(MicrophoneCommand),
-    StartSpeedTest,
-    CancelSpeedTest,
+    SpeedTest(kestrel::SpeedTestCommand),
     Capture(CaptureOperation),
     AudioSettings(kestrel::AudioSettingsCommand),
     Clipboard(kestrel::ClipboardCommand),
@@ -2695,16 +2698,7 @@ impl ControllerState {
             }
             ControllerOperation::Audio(command) => self.execute_audio(command),
             ControllerOperation::Microphone(command) => self.execute_microphone(command),
-            ControllerOperation::StartSpeedTest => self
-                .runtime
-                .start_speed_test()
-                .map(|()| "Speed test started".to_owned())
-                .unwrap_or_else(|error| error),
-            ControllerOperation::CancelSpeedTest => self
-                .runtime
-                .cancel_speed_test()
-                .map(|()| "Speed test cancellation requested".to_owned())
-                .unwrap_or_else(|error| error),
+            ControllerOperation::SpeedTest(command) => self.run_speed_test_operation(command),
             ControllerOperation::Processes(operation) => {
                 self.run_processes_operation(operation, config_path)?
             }
@@ -3573,16 +3567,9 @@ fn dispatch_commands(
                 ApplicationCommand::Microphone(command) => {
                     controller::audio::dispatch_microphone(&controller, command);
                 }
-                ApplicationCommand::StartSpeedTest => controller.request_targeted_operation(
-                    ControllerOperation::StartSpeedTest,
-                    "kestrel-speed-test-start",
-                    TargetedPanel::SpeedTest,
-                ),
-                ApplicationCommand::CancelSpeedTest => controller.request_targeted_operation(
-                    ControllerOperation::CancelSpeedTest,
-                    "kestrel-speed-test-cancel",
-                    TargetedPanel::SpeedTest,
-                ),
+                ApplicationCommand::SpeedTest(command) => {
+                    controller::speed_test::dispatch(&controller, command);
+                }
                 ApplicationCommand::Capture(command) => {
                     controller::capture::dispatch(&controller, &application, command);
                 }

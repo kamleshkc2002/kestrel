@@ -1211,7 +1211,9 @@ fn build_overview_tools_group(
             // Runs where its progress and result are shown.
             OverviewTool::SpeedTest => button.connect_clicked(move |_| {
                 let _ = sender.try_send(ApplicationCommand::Focus(FocusTarget::SpeedTest));
-                let _ = sender.try_send(ApplicationCommand::StartSpeedTest);
+                let _ = sender.try_send(ApplicationCommand::SpeedTest(
+                    kestrel::SpeedTestCommand::Start,
+                ));
             }),
             OverviewTool::AudioMixer => button.connect_clicked(move |_| {
                 let _ = sender.try_send(ApplicationCommand::Focus(FocusTarget::Audio));

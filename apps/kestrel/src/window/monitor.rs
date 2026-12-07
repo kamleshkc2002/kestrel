@@ -228,7 +228,9 @@ pub(super) fn build_speed_test_group(
     start.update_property(&[Property::Label("Start network speed test")]);
     let sender = commands.clone();
     start.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::StartSpeedTest);
+        let _ = sender.try_send(ApplicationCommand::SpeedTest(
+            kestrel::SpeedTestCommand::Start,
+        ));
     });
     let cancel = gtk::Button::with_label("Cancel");
     cancel.set_valign(Align::Center);
@@ -236,7 +238,9 @@ pub(super) fn build_speed_test_group(
     cancel.update_property(&[Property::Label("Cancel network speed test")]);
     let sender = commands.clone();
     cancel.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::CancelSpeedTest);
+        let _ = sender.try_send(ApplicationCommand::SpeedTest(
+            kestrel::SpeedTestCommand::Cancel,
+        ));
     });
     row.add_suffix(&start);
     row.add_suffix(&cancel);
