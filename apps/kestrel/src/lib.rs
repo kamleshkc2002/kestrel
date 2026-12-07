@@ -87,15 +87,23 @@ pub use view_model::{
     WhatsNewSection, WhatsNewViewModel, output_icon, shortcut_label,
 };
 
-/// Command-bar action from the window.
+/// Command-bar actions from the window, settings, and ranked results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandBarCommand {
+    /// Runs the command bar query whose results the window shows.
+    Query(String),
     /// Runs a ranked result.
     Run(String),
     Pin {
         id: String,
         pinned: bool,
     },
+    /// Clears the learned ranking.
+    ResetRanking,
+    /// Sets how many results the bar shows at most.
+    SetResultLimit(u32),
+    /// Enables or disables a result provider.
+    SetProvider(CommandProviderSwitch),
 }
 
 /// Command-bar provider switch.
@@ -835,13 +843,9 @@ pub enum ApplicationCommand {
     Scratchpad(ScratchpadCommand),
     /// Shelf entries, the floating shelf, and the install handoff.
     Shelf(ShelfCommand),
-    /// Runs the command bar query whose results the window shows.
-    CommandQuery(String),
+    /// Command bar queries, ranked results, ranking, and providers.
     CommandBar(CommandBarCommand),
-    ResetCommandRanking,
-    SetCommandResultLimit(u32),
     QuickPanel(QuickPanelCommand),
-    SetCommandProvider(CommandProviderSwitch),
     ImportConfiguration(std::path::PathBuf),
     ExportConfiguration(std::path::PathBuf),
     Capture(CaptureCommand),
