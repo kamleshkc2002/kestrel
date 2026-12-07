@@ -23,7 +23,7 @@ use kestrel_services::{
 use crate::{
     ApplicationCommand, CaptureCommand, ClipboardCommand, FeaturePreset, FocusTarget,
     KeepAwakeCommand, RecordingCommand, RecordingRequest, ScreenToolRequest, ScreenToolsCommand,
-    ShelfCommand,
+    ShelfCommand, SpeedTestCommand,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -342,8 +342,8 @@ impl CommandLineAction {
             Self::UnmuteMicrophone => {
                 ApplicationCommand::Microphone(MicrophoneCommand::SetMuted(false))
             }
-            Self::StartSpeedTest => ApplicationCommand::StartSpeedTest,
-            Self::CancelSpeedTest => ApplicationCommand::CancelSpeedTest,
+            Self::StartSpeedTest => ApplicationCommand::SpeedTest(SpeedTestCommand::Start),
+            Self::CancelSpeedTest => ApplicationCommand::SpeedTest(SpeedTestCommand::Cancel),
             Self::CaptureScreenshot => ApplicationCommand::Capture(CaptureCommand::Begin(None)),
             Self::CaptureScreen => {
                 ApplicationCommand::Capture(CaptureCommand::Begin(Some(CaptureMode::Screen)))

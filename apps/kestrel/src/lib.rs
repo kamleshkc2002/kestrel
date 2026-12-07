@@ -344,6 +344,15 @@ pub enum MonitorCommand {
     },
 }
 
+/// The user-requested network speed test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedTestCommand {
+    /// Starts a user-requested speed test.
+    Start,
+    /// Cancels the speed test.
+    Cancel,
+}
+
 impl MonitorSetting {
     /// Applies the edit within bounds; false when nothing changed.
     pub fn apply(self, monitoring: &mut kestrel_core::MonitorConfiguration) -> bool {
@@ -794,10 +803,8 @@ pub enum ApplicationCommand {
     Audio(AudioCommand),
     /// Microphone mutation.
     Microphone(MicrophoneCommand),
-    /// Starts a user-requested speed test.
-    StartSpeedTest,
-    /// Cancels the speed test.
-    CancelSpeedTest,
+    /// Starts or cancels the speed test.
+    SpeedTest(SpeedTestCommand),
     AudioSettings(AudioSettingsCommand),
     /// Clipboard history, paste, search and preview, saved pins, and the
     /// clipboard settings.
