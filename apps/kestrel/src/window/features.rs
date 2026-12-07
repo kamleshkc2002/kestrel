@@ -7,8 +7,8 @@ use gtk::{Align, Orientation, accessible::Property, gdk};
 use kestrel::view_model::{FeatureHubSection, FeatureIndicator, ShortcutChoiceViewModel};
 use kestrel::{
     ApplicationCommand, ApplicationViewModel, ConfirmationViewModel, FeatureViewModel,
-    KeepAwakeCommand, QuickToggleCommand, QuickToggleControlViewModel, QuickToggleMutation,
-    QuickToggleViewModel, ShortcutsViewModel, shortcut_label,
+    FeaturesCommand, KeepAwakeCommand, QuickToggleCommand, QuickToggleControlViewModel,
+    QuickToggleMutation, QuickToggleViewModel, ShortcutsViewModel, shortcut_label,
 };
 use kestrel_core::{KeepAwakeDuration, ShortcutModifiers, ShortcutTrigger};
 use std::{cell::RefCell, rc::Rc};
@@ -78,10 +78,12 @@ fn build_feature_row(
     let sender = commands.clone();
     let feature_id = feature.id.clone();
     enabled.connect_state_set(move |_, state| {
-        let _ = sender.try_send(ApplicationCommand::SetFeatureEnabled {
-            feature_id: feature_id.clone(),
-            enabled: state,
-        });
+        let _ = sender.try_send(ApplicationCommand::Features(
+            FeaturesCommand::SetFeatureEnabled {
+                feature_id: feature_id.clone(),
+                enabled: state,
+            },
+        ));
         gtk::glib::Propagation::Proceed
     });
     controls.append(&enabled);
@@ -224,21 +226,25 @@ pub(super) fn build_quick_toggle_group(
                 let id = toggle.id;
                 let next = percentage.saturating_sub(10);
                 decrease.connect_clicked(move |_| {
-                    let _ = sender.try_send(ApplicationCommand::QuickToggle(QuickToggleCommand {
-                        id,
-                        mutation: QuickToggleMutation::SetLevel(next),
-                        confirmation_token: None,
-                    }));
+                    let _ = sender.try_send(ApplicationCommand::Features(
+                        FeaturesCommand::QuickToggle(QuickToggleCommand {
+                            id,
+                            mutation: QuickToggleMutation::SetLevel(next),
+                            confirmation_token: None,
+                        }),
+                    ));
                 });
                 let sender = commands.clone();
                 let id = toggle.id;
                 let next = percentage.saturating_add(10).min(100);
                 increase.connect_clicked(move |_| {
-                    let _ = sender.try_send(ApplicationCommand::QuickToggle(QuickToggleCommand {
-                        id,
-                        mutation: QuickToggleMutation::SetLevel(next),
-                        confirmation_token: None,
-                    }));
+                    let _ = sender.try_send(ApplicationCommand::Features(
+                        FeaturesCommand::QuickToggle(QuickToggleCommand {
+                            id,
+                            mutation: QuickToggleMutation::SetLevel(next),
+                            confirmation_token: None,
+                        }),
+                    ));
                 });
 
                 controls.append(&decrease);
@@ -452,7 +458,9 @@ fn send_with_confirmation(
     commands: &Sender<ApplicationCommand>,
 ) {
     let Some(confirmation) = confirmation else {
-        let _ = commands.try_send(ApplicationCommand::QuickToggle(command));
+        let _ = commands.try_send(ApplicationCommand::Features(FeaturesCommand::QuickToggle(
+            command,
+        )));
         return;
     };
     let dialog = adw::MessageDialog::builder()
@@ -467,7 +475,9 @@ fn send_with_confirmation(
     let commands = commands.clone();
     dialog.connect_response(None, move |dialog, response| {
         if response == "confirm" {
-            let _ = commands.try_send(ApplicationCommand::QuickToggle(command.clone()));
+            let _ = commands.try_send(ApplicationCommand::Features(FeaturesCommand::QuickToggle(
+                command.clone(),
+            )));
         }
         dialog.close();
     });

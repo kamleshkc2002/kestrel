@@ -7,7 +7,7 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation};
 use kestrel::{
-    ApplicationCommand, ApplicationViewModel, FeaturePreset, SetupPresetViewModel,
+    ApplicationCommand, ApplicationViewModel, FeaturePreset, FeaturesCommand, SetupPresetViewModel,
     SetupSensitiveViewModel, SetupViewModel,
 };
 
@@ -60,7 +60,8 @@ fn welcome_step(
     let dialog_for_skip = dialog.clone();
     let commands_for_skip = commands.clone();
     skip.connect_clicked(move |_| {
-        let _ = commands_for_skip.try_send(ApplicationCommand::SkipSetup);
+        let _ =
+            commands_for_skip.try_send(ApplicationCommand::Features(FeaturesCommand::SkipSetup));
         dialog_for_skip.close();
     });
 
@@ -229,11 +230,13 @@ fn finish_step(
         } else {
             kestrel::UpdateCheck::Disabled
         };
-        let _ = commands_for_finish.try_send(ApplicationCommand::FinishSetup {
-            preset,
-            left_off,
-            update_check,
-        });
+        let _ = commands_for_finish.try_send(ApplicationCommand::Features(
+            FeaturesCommand::FinishSetup {
+                preset,
+                left_off,
+                update_check,
+            },
+        ));
         dialog_for_finish.close();
     });
 

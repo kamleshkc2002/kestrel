@@ -11,10 +11,10 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property, glib};
 use kestrel::{
-    ApplicationCommand, ApplicationViewModel, AudioCommand, AudioViewModel, FocusTarget,
-    KeepAwakeCommand, MicrophoneCommand, MicrophoneViewModel, PeripheralKind, QuickToggleCommand,
-    QuickToggleId, QuickToggleMutation, QuickToggleViewModel, RecordingCommand, RecordingRequest,
-    RecordingViewModel, output_icon,
+    ApplicationCommand, ApplicationViewModel, AudioCommand, AudioViewModel, FeaturesCommand,
+    FocusTarget, KeepAwakeCommand, MicrophoneCommand, MicrophoneViewModel, PeripheralKind,
+    QuickToggleCommand, QuickToggleId, QuickToggleMutation, QuickToggleViewModel, RecordingCommand,
+    RecordingRequest, RecordingViewModel, output_icon,
     view_model::{
         AccessoryLevel, AccessoryReading, ActiveAlertViewModel, ControlFeedback, ControlReadings,
         MicrophoneReading, MonitorViewModel, OverlayItem, OverlaySources, OverlayViewModel,
@@ -569,11 +569,11 @@ impl KeyboardLightControls {
             "Keyboard light level, 0 to 100 percent",
             commands,
             Rc::new(|percent| {
-                ApplicationCommand::QuickToggle(QuickToggleCommand {
+                ApplicationCommand::Features(FeaturesCommand::QuickToggle(QuickToggleCommand {
                     id: QuickToggleId::KeyboardLight,
                     mutation: QuickToggleMutation::SetLevel(percent),
                     confirmation_token: None,
-                })
+                }))
             }),
         );
         container.append(&slider.scale);
@@ -764,11 +764,13 @@ impl LightButton {
             } else {
                 pressed_last.get()
             };
-            let _ = sender.try_send(ApplicationCommand::QuickToggle(QuickToggleCommand {
-                id: QuickToggleId::KeyboardLight,
-                mutation: QuickToggleMutation::SetLevel(value),
-                confirmation_token: None,
-            }));
+            let _ = sender.try_send(ApplicationCommand::Features(FeaturesCommand::QuickToggle(
+                QuickToggleCommand {
+                    id: QuickToggleId::KeyboardLight,
+                    mutation: QuickToggleMutation::SetLevel(value),
+                    confirmation_token: None,
+                },
+            )));
         });
         let control = Self {
             button,

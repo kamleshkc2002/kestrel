@@ -709,6 +709,31 @@ pub enum QuickPanelCommand {
     SetFavorites(Vec<String>),
 }
 
+/// Feature switches, presets, first-launch setup, and quick toggles from the
+/// Feature Hub, Overview, Settings, setup, and the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeaturesCommand {
+    /// Sets a quick toggle's observed state.
+    QuickToggle(QuickToggleCommand),
+    /// Flips a quick toggle from its current observed state.
+    FlipQuickToggle(QuickToggleId),
+    SetFeatureEnabled {
+        feature_id: String,
+        enabled: bool,
+    },
+    ApplyPreset(FeaturePreset),
+    /// Finishes first-launch setup: the chosen preset, minus the features
+    /// left off. No preset changes nothing.
+    FinishSetup {
+        preset: Option<FeaturePreset>,
+        left_off: Vec<String>,
+        update_check: kestrel_core::UpdateCheck,
+    },
+    /// Records setup as done without changing any feature.
+    SkipSetup,
+    UndoPreset,
+}
+
 /// Scratchpad tab and editor actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScratchpadCommand {
@@ -770,26 +795,10 @@ pub enum ApplicationCommand {
     /// Presents the window and focuses one control.
     Focus(FocusTarget),
     RefreshCapabilities,
-    QuickToggle(QuickToggleCommand),
-    /// Flips a quick toggle from its current observed state.
-    FlipQuickToggle(QuickToggleId),
+    /// Feature switches, presets, first-launch setup, and quick toggles.
+    Features(FeaturesCommand),
     /// Keep-awake sessions and their chosen length.
     KeepAwake(KeepAwakeCommand),
-    SetFeatureEnabled {
-        feature_id: String,
-        enabled: bool,
-    },
-    ApplyPreset(FeaturePreset),
-    /// Finishes first-launch setup: the chosen preset, minus the features
-    /// left off. No preset changes nothing.
-    FinishSetup {
-        preset: Option<FeaturePreset>,
-        left_off: Vec<String>,
-        update_check: kestrel_core::UpdateCheck,
-    },
-    /// Records setup as done without changing any feature.
-    SkipSetup,
-    UndoPreset,
     SetAppearance(AppearancePreference),
     SetCloseAction(CloseAction),
     SetAutostart(bool),
