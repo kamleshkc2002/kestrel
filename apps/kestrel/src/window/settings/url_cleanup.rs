@@ -6,7 +6,7 @@ use crate::window::widgets::{FilterRows, plain_row, stacked_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, accessible::Property};
-use kestrel::{ApplicationCommand, ApplicationViewModel};
+use kestrel::{ApplicationCommand, ApplicationViewModel, UrlCleanupCommand};
 
 use kestrel_core::{RemovedParam, SiteRule, UrlCleanupErrorKind, UrlRules, clean_url};
 
@@ -159,7 +159,9 @@ fn build_preview_group(
     ]);
     let sender = commands.clone();
     automatic_switch.connect_state_set(move |_, enabled| {
-        let _ = sender.try_send(ApplicationCommand::SetUrlCleanupAutomatic(enabled));
+        let _ = sender.try_send(ApplicationCommand::UrlCleanup(
+            UrlCleanupCommand::SetAutomatic(enabled),
+        ));
         gtk::glib::Propagation::Proceed
     });
     automatic.add_suffix(&automatic_switch);
@@ -219,7 +221,9 @@ fn build_rules_group(
     extra_row.connect_apply(move |row| {
         let params = parse_params(&row.text());
         *extra_apply.borrow_mut() = params.clone();
-        let _ = sender.try_send(ApplicationCommand::SetUrlCleanupExtraGlobal(params));
+        let _ = sender.try_send(ApplicationCommand::UrlCleanup(
+            UrlCleanupCommand::SetExtraGlobal(params),
+        ));
         refresh_apply();
     });
     group.add(&extra_row);
@@ -269,11 +273,11 @@ fn build_rules_group(
                 site.enabled = enabled;
                 site.params = params.clone();
             }
-            let _ = sender.try_send(ApplicationCommand::SetUrlCleanupSite {
+            let _ = sender.try_send(ApplicationCommand::UrlCleanup(UrlCleanupCommand::SetSite {
                 host: host_apply.clone(),
                 enabled,
                 params,
-            });
+            }));
             refresh_apply();
         });
 
@@ -288,11 +292,11 @@ fn build_rules_group(
                 site.enabled = enabled;
                 site.params = params.clone();
             }
-            let _ = sender.try_send(ApplicationCommand::SetUrlCleanupSite {
+            let _ = sender.try_send(ApplicationCommand::UrlCleanup(UrlCleanupCommand::SetSite {
                 host: host_switch.clone(),
                 enabled,
                 params,
-            });
+            }));
             refresh_switch();
             gtk::glib::Propagation::Proceed
         });
