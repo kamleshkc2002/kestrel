@@ -26,12 +26,12 @@ use kestrel::view_model::{
     SpeedTestViewModel,
 };
 use kestrel::{
-    AlertKind, AppearancePreference, ApplicationCommand, ApplicationRuntime, ApplicationViewModel,
+    AppearancePreference, ApplicationCommand, ApplicationRuntime, ApplicationViewModel,
     ClipboardLifecycle, ClipboardViewModel, CloseAction, ConfigurationWarning, FeaturePreset,
-    LoadedConfiguration, MicrophoneCommand, MonitorReadout, MonitorViewModel, PanelMoveDirection,
-    SnippetDraft, SnippetMatch, SnippetsCommand, StatusNotifierIntegration, UpdatesCommand,
-    configuration_path, disable as disable_autostart, enable as enable_autostart, export_file,
-    import_file, load, save, setup,
+    LoadedConfiguration, MicrophoneCommand, MonitorViewModel, SnippetDraft, SnippetMatch,
+    SnippetsCommand, StatusNotifierIntegration, UpdatesCommand, configuration_path,
+    disable as disable_autostart, enable as enable_autostart, export_file, import_file, load, save,
+    setup,
 };
 use kestrel::{
     ApplicationWindowDecision, CaptureCommand, CaptureId, CommandBarCommand, CommandProviderSwitch,
@@ -1030,28 +1030,7 @@ enum ControllerOperation {
     AddDesktopEntry,
     DismissDesktopEntry,
     RemoveDesktopEntry,
-    SetMonitorReadoutVisible {
-        readout: MonitorReadout,
-        visible: bool,
-    },
-    SetMonitorSetting(kestrel::MonitorSetting),
-    ShowLocalAddresses(bool),
-    MoveMonitorReadout {
-        readout: MonitorReadout,
-        direction: PanelMoveDirection,
-    },
-    SetAlertEnabled {
-        kind: AlertKind,
-        enabled: bool,
-    },
-    SetAlertThreshold {
-        kind: AlertKind,
-        threshold: f64,
-    },
-    SetAlertSustain {
-        kind: AlertKind,
-        duration: Duration,
-    },
+    Monitor(kestrel::MonitorCommand),
     Audio(kestrel::AudioCommand),
     Microphone(MicrophoneCommand),
     StartSpeedTest,
@@ -2711,87 +2690,8 @@ impl ControllerState {
                 })?;
                 "Kestrel was removed from the applications menu".to_owned()
             }
-            ControllerOperation::SetMonitorReadoutVisible { readout, visible } => {
-                let mut candidate = self.configuration.clone();
-                if visible {
-                    if !candidate.monitoring.readouts.contains(&readout) {
-                        candidate.monitoring.readouts.push(readout);
-                    }
-                } else {
-                    candidate
-                        .monitoring
-                        .readouts
-                        .retain(|entry| *entry != readout);
-                }
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!(
-                        "{} readout {}",
-                        readout.label(),
-                        if visible { "shown" } else { "hidden" }
-                    ),
-                )?
-            }
-            ControllerOperation::SetMonitorSetting(setting) => {
-                let mut candidate = self.configuration.clone();
-                if !setting.apply(&mut candidate.monitoring) {
-                    return Ok("Monitoring settings unchanged".to_owned());
-                }
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    "Monitoring settings updated".to_owned(),
-                )?
-            }
-            ControllerOperation::ShowLocalAddresses(shown) => {
-                self.runtime.set_local_addresses_shown(shown);
-                String::new()
-            }
-            ControllerOperation::MoveMonitorReadout { readout, direction } => {
-                let mut candidate = self.configuration.clone();
-                if !kestrel::move_entry(&mut candidate.monitoring.readouts, &readout, direction) {
-                    return Ok(format!(
-                        "{} readout is already at that boundary",
-                        readout.label()
-                    ));
-                }
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    "Monitor readout order updated".to_owned(),
-                )?
-            }
-            ControllerOperation::SetAlertEnabled { kind, enabled } => {
-                let mut candidate = self.configuration.clone();
-                candidate.monitoring.alerts.rule_mut(kind).enabled = enabled;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!(
-                        "{} alerts {}",
-                        kind.label(),
-                        if enabled { "enabled" } else { "disabled" }
-                    ),
-                )?
-            }
-            ControllerOperation::SetAlertThreshold { kind, threshold } => {
-                let mut candidate = self.configuration.clone();
-                candidate.monitoring.alerts.rule_mut(kind).threshold = threshold;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("{} alert threshold updated", kind.label()),
-                )?
-            }
-            ControllerOperation::SetAlertSustain { kind, duration } => {
-                let mut candidate = self.configuration.clone();
-                candidate.monitoring.set_alert_sustain(kind, duration);
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("{} alert duration updated", kind.label()),
-                )?
+            ControllerOperation::Monitor(command) => {
+                self.run_monitor_operation(command, config_path)?
             }
             ControllerOperation::Audio(command) => self.execute_audio(command),
             ControllerOperation::Microphone(command) => self.execute_microphone(command),
@@ -3661,41 +3561,9 @@ fn dispatch_commands(
                     ControllerOperation::RemoveDesktopEntry,
                     "kestrel-desktop-entry-remove",
                 ),
-                ApplicationCommand::SetMonitorReadoutVisible { readout, visible } => controller
-                    .request_operation(
-                        ControllerOperation::SetMonitorReadoutVisible { readout, visible },
-                        "kestrel-monitor-readout-visibility",
-                    ),
-                ApplicationCommand::SetMonitorSetting(setting) => controller.request_operation(
-                    ControllerOperation::SetMonitorSetting(setting),
-                    "kestrel-monitor-setting",
-                ),
-                ApplicationCommand::ShowLocalAddresses(shown) => controller
-                    .request_targeted_operation(
-                        ControllerOperation::ShowLocalAddresses(shown),
-                        "kestrel-local-addresses",
-                        TargetedPanel::Monitor,
-                    ),
-                ApplicationCommand::MoveMonitorReadout { readout, direction } => controller
-                    .request_operation(
-                        ControllerOperation::MoveMonitorReadout { readout, direction },
-                        "kestrel-monitor-readout-movement",
-                    ),
-                ApplicationCommand::SetAlertEnabled { kind, enabled } => controller
-                    .request_operation(
-                        ControllerOperation::SetAlertEnabled { kind, enabled },
-                        "kestrel-alert-enabled",
-                    ),
-                ApplicationCommand::SetAlertThreshold { kind, threshold } => controller
-                    .request_operation(
-                        ControllerOperation::SetAlertThreshold { kind, threshold },
-                        "kestrel-alert-threshold",
-                    ),
-                ApplicationCommand::SetAlertSustain { kind, duration } => controller
-                    .request_operation(
-                        ControllerOperation::SetAlertSustain { kind, duration },
-                        "kestrel-alert-sustain",
-                    ),
+                ApplicationCommand::Monitor(command) => {
+                    controller::monitor::dispatch(&controller, command);
+                }
                 ApplicationCommand::Audio(command) => {
                     controller::audio::dispatch_mixer(&controller, command);
                 }

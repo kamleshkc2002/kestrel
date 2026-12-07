@@ -5,7 +5,8 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property};
 use kestrel::{
-    AlertKind, ApplicationCommand, ApplicationViewModel, PanelMoveDirection, ProcessesCommand,
+    AlertKind, ApplicationCommand, ApplicationViewModel, MonitorCommand, PanelMoveDirection,
+    ProcessesCommand,
 };
 use std::{cell::RefCell, time::Duration};
 
@@ -52,8 +53,9 @@ pub(super) fn add_monitoring_readouts_group(
         let sender = commands.clone();
         let readout = setting.readout;
         visibility.connect_state_set(move |_, visible| {
-            let _ =
-                sender.try_send(ApplicationCommand::SetMonitorReadoutVisible { readout, visible });
+            let _ = sender.try_send(ApplicationCommand::Monitor(
+                MonitorCommand::SetReadoutVisible { readout, visible },
+            ));
             gtk::glib::Propagation::Proceed
         });
         let up = gtk::Button::builder().icon_name("go-up-symbolic").build();
@@ -63,10 +65,10 @@ pub(super) fn add_monitoring_readouts_group(
         up.set_sensitive(setting.can_move_up);
         let sender = commands.clone();
         up.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::MoveMonitorReadout {
+            let _ = sender.try_send(ApplicationCommand::Monitor(MonitorCommand::MoveReadout {
                 readout,
                 direction: PanelMoveDirection::Up,
-            });
+            }));
         });
         let down = gtk::Button::builder().icon_name("go-down-symbolic").build();
         let down_label = format!("Move {} readout down", setting.label);
@@ -78,10 +80,10 @@ pub(super) fn add_monitoring_readouts_group(
         down.set_sensitive(setting.can_move_down);
         let sender = commands.clone();
         down.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::MoveMonitorReadout {
+            let _ = sender.try_send(ApplicationCommand::Monitor(MonitorCommand::MoveReadout {
                 readout,
                 direction: PanelMoveDirection::Down,
-            });
+            }));
         });
         let tray = gtk::ToggleButton::with_label("Tray");
         tray.set_active(setting.in_tray);
@@ -99,12 +101,12 @@ pub(super) fn add_monitoring_readouts_group(
         }));
         let sender = commands.clone();
         tray.connect_toggled(move |button| {
-            let _ = sender.try_send(ApplicationCommand::SetMonitorSetting(
+            let _ = sender.try_send(ApplicationCommand::Monitor(MonitorCommand::SetSetting(
                 kestrel::MonitorSetting::TrayReadout {
                     readout,
                     shown: button.is_active(),
                 },
-            ));
+            )));
         });
         controls.append(&visibility);
         controls.append(&tray);
@@ -146,9 +148,9 @@ pub(super) fn add_monitoring_readouts_group(
     let sender = commands.clone();
     unit_row.connect_selected_notify(move |row| {
         if let Some(unit) = units.get(row.selected() as usize) {
-            let _ = sender.try_send(ApplicationCommand::SetMonitorSetting(
+            let _ = sender.try_send(ApplicationCommand::Monitor(MonitorCommand::SetSetting(
                 kestrel::MonitorSetting::NetworkRateUnit(*unit),
-            ));
+            )));
         }
     });
     readout_group.add(&unit_row);
@@ -164,9 +166,9 @@ pub(super) fn add_monitoring_readouts_group(
         .build();
     let sender = commands.clone();
     per_core.connect_active_notify(move |row| {
-        let _ = sender.try_send(ApplicationCommand::SetMonitorSetting(
+        let _ = sender.try_send(ApplicationCommand::Monitor(MonitorCommand::SetSetting(
             kestrel::MonitorSetting::PerCoreCpu(row.is_active()),
-        ));
+        )));
     });
     readout_group.add(&per_core);
     filter_rows.push((
@@ -211,10 +213,12 @@ pub(super) fn add_monitoring_alerts_group(
         enabled.set_tooltip_text(Some(&enabled_label));
         let sender = commands.clone();
         enabled.connect_state_set(move |_, value| {
-            let _ = sender.try_send(ApplicationCommand::SetAlertEnabled {
-                kind,
-                enabled: value,
-            });
+            let _ = sender.try_send(ApplicationCommand::Monitor(
+                MonitorCommand::SetAlertEnabled {
+                    kind,
+                    enabled: value,
+                },
+            ));
             gtk::glib::Propagation::Proceed
         });
         row.add_suffix(&enabled);
@@ -234,10 +238,12 @@ pub(super) fn add_monitoring_alerts_group(
         threshold.update_property(&[Property::Label(&format!("{} alert threshold", rule.label))]);
         let sender = commands.clone();
         on_spin_row_settled(&threshold, move |value| {
-            let _ = sender.try_send(ApplicationCommand::SetAlertThreshold {
-                kind,
-                threshold: value,
-            });
+            let _ = sender.try_send(ApplicationCommand::Monitor(
+                MonitorCommand::SetAlertThreshold {
+                    kind,
+                    threshold: value,
+                },
+            ));
         });
         row.add_row(&threshold);
 
@@ -265,10 +271,12 @@ pub(super) fn add_monitoring_alerts_group(
         let spans = choices.iter().map(|(_, span)| *span).collect::<Vec<_>>();
         sustained.connect_selected_notify(move |combo| {
             if let Some(duration) = spans.get(combo.selected() as usize) {
-                let _ = sender.try_send(ApplicationCommand::SetAlertSustain {
-                    kind,
-                    duration: *duration,
-                });
+                let _ = sender.try_send(ApplicationCommand::Monitor(
+                    MonitorCommand::SetAlertSustain {
+                        kind,
+                        duration: *duration,
+                    },
+                ));
             }
         });
         row.add_row(&sustained);
