@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::{CommandBarCommand, CommandProviderSwitch};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Runs one command bar command from the window, the floating bar, or Settings.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: CommandBarCommand) {

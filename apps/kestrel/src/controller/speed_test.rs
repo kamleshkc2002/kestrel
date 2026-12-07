@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use kestrel::SpeedTestCommand;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Starts or cancels the speed test from the Monitoring page, Overview, the
 /// command bar, or the command line.

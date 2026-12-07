@@ -7,7 +7,7 @@ use adw::prelude::*;
 use kestrel::{ApplicationCommand, ProcessActionKind, ProcessLimit, ProcessesCommand};
 use kestrel_platform::processes::ProcessIdentity;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 pub(crate) enum ProcessesOperation {
     Refresh,

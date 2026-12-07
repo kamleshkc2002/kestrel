@@ -6,7 +6,7 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::{ClipboardCommand, ClipboardServiceCommand};
 
-use crate::{
+use super::{
     ApplicationController, CLIPBOARD_PREVIEW_BYTES, CLIPBOARD_SEARCH_LIMIT, ControllerOperation,
     ControllerState, TargetedPanel,
 };

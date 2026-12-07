@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use kestrel::DesktopEntryCommand;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState};
+use super::{ApplicationController, ControllerOperation, ControllerState};
 
 /// Runs one applications-menu command from Settings or Overview.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: DesktopEntryCommand) {

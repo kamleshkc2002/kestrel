@@ -1,0 +1,388 @@
+//! Tests for the shared controller: presenting, close handling, dispatch,
+//! and the tick lifecycle.
+
+use super::snippets::SnippetsOperation;
+use super::tick::TickUpdate;
+use super::{
+    ApplicationController, CloseOutcome, ControllerContext, ControllerOperation, RefreshResult,
+    TargetedPanel, close_outcome, feature_focus_target, is_local_file_uri,
+};
+use kestrel::{MonitorReadout, PanelMoveDirection};
+use kestrel_core::{ApplicationConfiguration, CloseAction};
+
+struct SilentNotifier;
+
+impl kestrel_platform::notifications::AlertNotifier for SilentNotifier {
+    fn notify(
+        &self,
+        _: &kestrel_platform::notifications::AlertNotification,
+    ) -> Result<(), kestrel_platform::notifications::NotificationError> {
+        Ok(())
+    }
+}
+
+/// Builds a controller with no window; workers publish to `refresh_results`.
+fn controller_for(
+    configuration: &ApplicationConfiguration,
+    refresh_results: async_channel::Sender<RefreshResult>,
+) -> (
+    std::rc::Rc<ApplicationController>,
+    async_channel::Receiver<TickUpdate>,
+) {
+    let mut runtime =
+        kestrel::ApplicationRuntime::new(configuration).expect("built-in features have valid IDs");
+    runtime.start();
+    let (commands, _command_receiver) = async_channel::unbounded();
+    let (tick_results, tick_receiver) = async_channel::unbounded();
+    let (update_results, _update_receiver) = async_channel::unbounded();
+    let (update_install_results, update_install_receiver) = async_channel::unbounded();
+    let controller = ApplicationController::new(
+        runtime,
+        configuration.clone(),
+        Vec::new(),
+        ControllerContext {
+            config_path: None,
+            offer_setup: false,
+            refresh_results,
+            tick_results,
+            update_results,
+            update_install_results,
+            update_install_receiver,
+            commands,
+            notifier: std::sync::Arc::new(SilentNotifier),
+            capture_notifier: std::sync::Arc::new(
+                kestrel_platform::notifications::DesktopNotifier::new(),
+            ),
+            status_notifier: None,
+            appearance: std::rc::Rc::new(kestrel::appearance::AppearanceStyles::new()),
+        },
+    );
+    (controller, tick_receiver)
+}
+
+#[test]
+fn local_files_go_to_the_file_launcher_and_links_to_the_uri_launcher() {
+    for (uri, local) in [
+        ("file:///home/user/Videos/Kestrel", true),
+        ("FILE:///tmp/take.webm", true),
+        ("https://github.com/kamleshkc2002/kestrel/releases", false),
+        ("mailto:someone@example.org", false),
+        ("file:", false),
+        ("", false),
+    ] {
+        assert_eq!(is_local_file_uri(uri), local, "{uri}");
+    }
+}
+
+#[test]
+fn close_decision_asks_once_and_ignores_a_second_request() {
+    for (action, dialog_open, expected) in [
+        (CloseAction::Ask, false, CloseOutcome::Ask),
+        (CloseAction::Ask, true, CloseOutcome::Ignore),
+        (CloseAction::Minimize, false, CloseOutcome::Minimize),
+        (CloseAction::Minimize, true, CloseOutcome::Minimize),
+        (CloseAction::Quit, false, CloseOutcome::QuitApplication),
+        (CloseAction::Quit, true, CloseOutcome::QuitApplication),
+    ] {
+        assert_eq!(
+            close_outcome(action, dialog_open),
+            expected,
+            "{action:?} with dialog open: {dialog_open}"
+        );
+    }
+}
+
+#[test]
+fn close_save_starts_only_when_no_operation_runs() {
+    use super::{AfterCloseSave, CloseSaveStep, ParkedCloseSave, close_save_step};
+
+    let minimize = ParkedCloseSave {
+        action: CloseAction::Minimize,
+        after: None,
+    };
+    let quit = ParkedCloseSave {
+        action: CloseAction::Quit,
+        after: Some(AfterCloseSave::Quit),
+    };
+    for (busy, parked, expected) in [
+        (false, None, CloseSaveStep::Idle),
+        (true, None, CloseSaveStep::Idle),
+        (false, Some(minimize), CloseSaveStep::Start(minimize)),
+        (true, Some(minimize), CloseSaveStep::Park(minimize)),
+        (false, Some(quit), CloseSaveStep::Start(quit)),
+        (true, Some(quit), CloseSaveStep::Park(quit)),
+    ] {
+        assert_eq!(
+            close_save_step(busy, parked),
+            expected,
+            "busy: {busy}, parked: {parked:?}"
+        );
+    }
+}
+
+#[test]
+fn monitor_readout_movement_is_bounded_and_deterministic() {
+    let mut readouts = vec![MonitorReadout::Cpu, MonitorReadout::Memory];
+    assert!(!kestrel::move_entry(
+        &mut readouts,
+        &MonitorReadout::Cpu,
+        PanelMoveDirection::Up
+    ));
+    assert!(kestrel::move_entry(
+        &mut readouts,
+        &MonitorReadout::Cpu,
+        PanelMoveDirection::Down
+    ));
+    assert_eq!(readouts, vec![MonitorReadout::Memory, MonitorReadout::Cpu]);
+    assert!(!kestrel::move_entry(
+        &mut readouts,
+        &MonitorReadout::Cpu,
+        PanelMoveDirection::Down
+    ));
+}
+
+/// Disabled ticks spawn no worker or result; enabled ticks still sample.
+#[test]
+fn monitor_ticks_are_inert_while_the_feature_is_disabled() {
+    use kestrel_platform::system_monitor::FEATURE_ID as SYSTEM_MONITOR_ID;
+
+    let (disabled_refresh, _disabled_refresh_receiver) = async_channel::unbounded();
+    let (disabled, disabled_receiver) =
+        controller_for(&ApplicationConfiguration::default(), disabled_refresh);
+    assert_eq!(
+        disabled.request_tick(),
+        super::tick::TICK_IDLE_INTERVAL,
+        "a tick with nothing to poll runs at the slow pace"
+    );
+    assert!(
+        !disabled.monitoring.get(),
+        "a disabled monitor must not start a sampling worker"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        disabled_receiver.try_recv().is_err(),
+        "a disabled monitor must not publish a sample"
+    );
+
+    let mut configuration = ApplicationConfiguration::default();
+    configuration
+        .set_feature_enabled(SYSTEM_MONITOR_ID, true)
+        .expect("feature ID is valid");
+    let (enabled_refresh, _enabled_refresh_receiver) = async_channel::unbounded();
+    let (enabled, enabled_receiver) = controller_for(&configuration, enabled_refresh);
+    // The first tick runs at the startup pace; later ones follow the
+    // interval the previous sample reported.
+    assert_eq!(enabled.request_tick(), super::tick::TICK_INTERVAL);
+    assert!(
+        enabled.monitoring.get(),
+        "an enabled monitor samples on the next tick"
+    );
+    assert!(
+        enabled_receiver.recv_blocking().is_ok(),
+        "an enabled monitor publishes its tick result"
+    );
+    // The next tick follows the interval the finished sample reported.
+    enabled.monitoring.set(false);
+    enabled
+        .monitor_interval
+        .set(std::time::Duration::from_millis(500));
+    assert_eq!(
+        enabled.request_tick(),
+        std::time::Duration::from_millis(500),
+        "the configured monitoring interval paces the next tick"
+    );
+}
+
+#[test]
+fn command_runs_render_the_whole_window_and_queries_stay_targeted() {
+    let (refresh_results, refresh_receiver) = async_channel::unbounded();
+    let (controller, _tick_receiver) =
+        controller_for(&ApplicationConfiguration::default(), refresh_results);
+
+    controller.request_command_operation(
+        ControllerOperation::CommandBar(kestrel::CommandBarCommand::Run(
+            "kestrel:refresh".to_owned(),
+        )),
+        "kestrel-command-run",
+    );
+    assert_eq!(
+        controller.targeted.get(),
+        TargetedPanel::Full,
+        "a run can change any feature, so every panel follows it"
+    );
+    let _ = refresh_receiver
+        .recv_blocking()
+        .expect("the run publishes a result");
+    controller.refreshing.set(false);
+
+    controller.request_command_operation(
+        ControllerOperation::CommandBar(kestrel::CommandBarCommand::Query("refresh".to_owned())),
+        "kestrel-command-query",
+    );
+    assert_eq!(
+        controller.targeted.get(),
+        TargetedPanel::Commands,
+        "typing re-renders only the command bar panel"
+    );
+    let _ = refresh_receiver
+        .recv_blocking()
+        .expect("the query publishes a result");
+    controller.refreshing.set(false);
+
+    // Searches arriving while an operation runs wait for it; none is
+    // refused, and only the newest of each kind runs.
+    controller.refreshing.set(true);
+    for query in ["first", "newest"] {
+        controller.request_clipboard_operation(
+            ControllerOperation::Clipboard(kestrel::ClipboardCommand::Search(query.to_owned())),
+            "kestrel-clipboard-search",
+        );
+    }
+    controller.request_snippet_operation(
+        ControllerOperation::Snippets(SnippetsOperation::Command(
+            kestrel::SnippetsCommand::Search(String::new()),
+        )),
+        "kestrel-snippet-search",
+    );
+    assert!(
+        refresh_receiver.is_empty(),
+        "a busy worker starts nothing new"
+    );
+    assert_eq!(
+        controller.pending_clipboard_query.borrow().as_deref(),
+        Some("newest")
+    );
+    assert_eq!(
+        controller.pending_snippet_query.borrow().as_deref(),
+        Some("")
+    );
+
+    controller.refreshing.set(false);
+    controller.dispatch_pending_searches();
+    assert_eq!(controller.targeted.get(), TargetedPanel::Clipboard);
+    assert!(
+        controller.pending_clipboard_query.borrow().is_none(),
+        "the clipboard search started"
+    );
+    assert_eq!(
+        controller.pending_snippet_query.borrow().as_deref(),
+        Some(""),
+        "the snippet search waits for the clipboard search"
+    );
+    let _ = refresh_receiver
+        .recv_blocking()
+        .expect("the parked clipboard search publishes a result");
+    controller.refreshing.set(false);
+    controller.dispatch_pending_searches();
+    assert_eq!(controller.targeted.get(), TargetedPanel::Snippets);
+    let _ = refresh_receiver
+        .recv_blocking()
+        .expect("the parked snippet search publishes a result");
+    controller.refreshing.set(false);
+}
+
+#[test]
+fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
+    use kestrel::ApplicationRuntime;
+    use kestrel::FocusTarget;
+    use kestrel_platform::quick_toggles::ALL_QUICK_TOGGLES;
+
+    let page_targets: [(&str, FocusTarget); 19] = [
+        (
+            kestrel_platform::system_monitor::FEATURE_ID,
+            FocusTarget::Monitoring,
+        ),
+        (kestrel_platform::audio::FEATURE_ID, FocusTarget::Audio),
+        (
+            kestrel_platform::audio::MICROPHONE_FEATURE_ID,
+            FocusTarget::Audio,
+        ),
+        (
+            kestrel_platform::speed_test::FEATURE_ID,
+            FocusTarget::SpeedTest,
+        ),
+        (kestrel_platform::capture::FEATURE_ID, FocusTarget::Capture),
+        (
+            kestrel_platform::recording::FEATURE_ID,
+            FocusTarget::Capture,
+        ),
+        (
+            kestrel_platform::screen_tools::TEXT_FEATURE_ID,
+            FocusTarget::Capture,
+        ),
+        (
+            kestrel_platform::screen_tools::QR_FEATURE_ID,
+            FocusTarget::Capture,
+        ),
+        (
+            kestrel_platform::screen_tools::COLOR_FEATURE_ID,
+            FocusTarget::Capture,
+        ),
+        (kestrel_platform::camera::FEATURE_ID, FocusTarget::Camera),
+        (
+            kestrel_platform::processes::FEATURE_ID,
+            FocusTarget::Processes,
+        ),
+        (
+            kestrel_platform::processes::LISTENERS_FEATURE_ID,
+            FocusTarget::Processes,
+        ),
+        (
+            kestrel_platform::clipboard::FEATURE_ID,
+            FocusTarget::Clipboard,
+        ),
+        (
+            kestrel_platform::applications::FEATURE_ID,
+            FocusTarget::Commands,
+        ),
+        (
+            kestrel_platform::snippets::FEATURE_ID,
+            FocusTarget::Snippets,
+        ),
+        (kestrel::SCRATCHPAD_ID, FocusTarget::Scratchpad),
+        (
+            kestrel_platform::file_actions::FEATURE_ID,
+            FocusTarget::Shelf,
+        ),
+        (
+            kestrel_platform::global_shortcuts::FEATURE_ID,
+            FocusTarget::Shortcuts,
+        ),
+        (kestrel::OVERLAY_ID, FocusTarget::Settings),
+    ];
+    let hub_fallbacks: Vec<&str> = ALL_QUICK_TOGGLES
+        .into_iter()
+        .map(|toggle| toggle.feature_id())
+        .chain([kestrel::STATUS_NOTIFIER_ID])
+        .collect();
+
+    let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default())
+        .expect("built-in features have valid IDs");
+    let mut seen = Vec::new();
+    for registration in runtime
+        .registrations()
+        .filter(|registration| registration.feature.configurable)
+    {
+        let id = registration.feature.id;
+        seen.push(id);
+        let target = feature_focus_target(id);
+        if let Some((_, expected)) = page_targets.iter().find(|(page_id, _)| *page_id == id) {
+            assert_eq!(target, *expected, "{id} opens the wrong page");
+        } else {
+            assert!(
+                hub_fallbacks.contains(&id),
+                "{id} is neither mapped to a page nor listed as a Feature Hub fallback"
+            );
+            assert_eq!(
+                target,
+                FocusTarget::FeatureHub,
+                "{id} falls back to the hub"
+            );
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        page_targets.len() + hub_fallbacks.len(),
+        "every configurable feature is classified once"
+    );
+}

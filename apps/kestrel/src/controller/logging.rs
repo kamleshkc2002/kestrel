@@ -6,7 +6,7 @@ use std::{path::Path, rc::Rc};
 use adw::prelude::*;
 use kestrel::LoggingCommand;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState};
+use super::{ApplicationController, ControllerOperation, ControllerState};
 
 /// Logging commands that run as controller operations; opening the folder and
 /// the problem report stay on the GTK thread.
@@ -37,12 +37,12 @@ pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: LoggingC
                 return;
             }
             let uri = gtk::gio::File::for_path(logger.directory()).uri();
-            crate::launch_uri(controller, &uri);
+            super::launch_uri(controller, &uri);
         }
         LoggingCommand::ReportProblem => {
             let environment = kestrel::bug_report::ReportEnvironment::from_system();
             let uri = kestrel::bug_report::bug_report_url(&environment);
-            crate::launch_uri(controller, &uri);
+            super::launch_uri(controller, &uri);
         }
     }
 }

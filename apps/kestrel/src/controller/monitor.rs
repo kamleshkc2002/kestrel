@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::MonitorCommand;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Runs one monitoring command from the Monitoring page or its settings.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: MonitorCommand) {

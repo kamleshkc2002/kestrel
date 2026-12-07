@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::{AudioCommand, AudioSettingsCommand, MicrophoneCommand};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Runs one mixer command from the window, overlay, or command line.
 pub(crate) fn dispatch_mixer(controller: &Rc<ApplicationController>, command: AudioCommand) {

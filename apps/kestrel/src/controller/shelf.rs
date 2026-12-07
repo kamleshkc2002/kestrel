@@ -9,11 +9,11 @@ use adw::{glib, prelude::*};
 use kestrel::{ApplicationViewModel, ShelfCommand};
 use kestrel_platform::install_handoff::{InstallTarget, Provider};
 
-use crate::window::{self, ShelfSurface};
-use crate::{
-    ApplicationController, ControllerOperation, ControllerState, added_message, capture_editor,
-    present_with,
+use super::{
+    ApplicationController, ControllerOperation, ControllerState, added_message, present_with,
 };
+use crate::capture_editor;
+use crate::window::{self, ShelfSurface};
 
 /// Loads a shelf image file through the desktop's image loader, within the
 /// shelf's image bound.

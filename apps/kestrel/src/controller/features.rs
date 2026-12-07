@@ -7,7 +7,7 @@ use kestrel::{
     ApplicationCommand, FeaturesCommand, FocusTarget, QuickToggleId, UpdatesCommand, setup,
 };
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, persist};
+use super::{ApplicationController, ControllerOperation, ControllerState, persist};
 
 /// Runs one feature switch, preset, setup, or quick toggle command.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: FeaturesCommand) {
@@ -203,7 +203,7 @@ impl ControllerState {
 
 #[cfg(test)]
 mod tests {
-    use crate::{ControllerState, feature_focus_target};
+    use crate::controller::{ControllerState, feature_focus_target};
     use kestrel::{ApplicationRuntime, FocusTarget};
     use kestrel_core::ApplicationConfiguration;
     use kestrel_platform::{applications::FEATURE_ID as COMMAND_BAR_ID, snippets};

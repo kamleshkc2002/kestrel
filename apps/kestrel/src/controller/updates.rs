@@ -19,7 +19,7 @@ use kestrel_platform::cancellation::CancellationToken;
 use kestrel_platform::update_install::{DownloadedUpdate, UpdateInstallErrorKind};
 use kestrel_services::update_install::InstallPhase;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Repaint rate while a download reports progress.
 const UPDATE_PROGRESS_REFRESH: Duration = Duration::from_millis(250);

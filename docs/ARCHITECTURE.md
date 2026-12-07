@@ -152,6 +152,11 @@ The application crate is the composition root:
 - optionally hosts an SNI integration when the target session provides one;
 - translates user interactions into core commands and renders results.
 
+`apps/kestrel/src/main.rs` keeps only process startup; the GTK controller lives
+in `apps/kestrel/src/controller/`, where `mod.rs` holds the shared
+`ApplicationController` and `ControllerState` with presenting, close handling,
+and dispatch, and one module per feature holds that feature's controller code.
+
 ### 4.5 `apps/kestrel-record`
 
 The recording helper is an executable started on demand by `apps/kestrel`. It

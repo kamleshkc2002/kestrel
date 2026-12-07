@@ -9,7 +9,7 @@ use kestrel::{
     export_file, import_file,
 };
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, persist};
+use super::{ApplicationController, ControllerOperation, ControllerState, persist};
 
 /// Runs one settings command from Settings, the close dialog, Overview, the
 /// shortcuts page, or the command bar.
