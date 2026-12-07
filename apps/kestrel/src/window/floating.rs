@@ -390,10 +390,12 @@ fn run_result_paste(commands: &Sender<ApplicationCommand>, ids: &RefCell<Vec<Str
             .strip_prefix("clipboard:")
             .and_then(|item_id| item_id.parse::<u64>().ok())
         {
-            let _ = commands.try_send(ApplicationCommand::ClipboardPaste {
-                item_id,
-                plain_text: false,
-            });
+            let _ = commands.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::Paste {
+                    item_id,
+                    plain_text: false,
+                },
+            ));
             return;
         }
         let _ = commands.try_send(ApplicationCommand::CommandBar(CommandBarCommand::Run(id)));

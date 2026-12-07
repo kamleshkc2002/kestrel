@@ -55,7 +55,9 @@ pub(super) fn add_clipboard_limits_group(
                     kestrel::ClipboardLimit::PinnedMaxAgeDays(value as u32)
                 }
             };
-            let _ = sender.try_send(ApplicationCommand::SetClipboardLimit(command));
+            let _ = sender.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::SetLimit(command),
+            ));
         });
     };
 
@@ -184,10 +186,12 @@ pub(super) fn add_clipboard_limits_group(
     let pin_store = clipboard.pin_store.clone();
     keep_switch.connect_state_set(move |switch, pinned| {
         if pinned {
-            let _ = sender.try_send(ApplicationCommand::SetClipboardKeepPinned {
-                keep_pinned: true,
-                delete_saved: false,
-            });
+            let _ = sender.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::SetKeepPinned {
+                    keep_pinned: true,
+                    delete_saved: false,
+                },
+            ));
             return gtk::glib::Propagation::Proceed;
         }
         ask_delete_saved_pins(switch, &sender, &pin_store);
@@ -270,7 +274,9 @@ pub(super) fn add_clipboard_limits_group(
     ]);
     let sender = commands.clone();
     filter_switch.connect_state_set(move |_, filter| {
-        let _ = sender.try_send(ApplicationCommand::SetClipboardFilterSensitive(filter));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(
+            kestrel::ClipboardCommand::SetFilterSensitive(filter),
+        ));
         gtk::glib::Propagation::Proceed
     });
     filter.add_suffix(&filter_switch);
@@ -310,7 +316,9 @@ pub(super) fn add_clipboard_limits_group(
     ]);
     let sender = commands.clone();
     paste_switch.connect_state_set(move |_, plain| {
-        let _ = sender.try_send(ApplicationCommand::SetClipboardPastePlainText(plain));
+        let _ = sender.try_send(ApplicationCommand::Clipboard(
+            kestrel::ClipboardCommand::SetPastePlainText(plain),
+        ));
         gtk::glib::Propagation::Proceed
     });
     paste.add_suffix(&paste_switch);
@@ -337,7 +345,9 @@ pub(super) fn add_clipboard_limits_group(
     let sender = commands.clone();
     layout.connect_selected_notify(move |row| {
         if let Some(layout) = layouts.get(row.selected() as usize) {
-            let _ = sender.try_send(ApplicationCommand::SetClipboardLayout(*layout));
+            let _ = sender.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::SetLayout(*layout),
+            ));
         }
     });
     clipboard_group.add(&layout);
@@ -365,7 +375,9 @@ pub(super) fn add_clipboard_limits_group(
             // The subtitle explains the method in effect, including the
             // typed method's terminal warning.
             row.set_subtitle(keys.description());
-            let _ = sender.try_send(ApplicationCommand::SetClipboardPasteKeys(*keys));
+            let _ = sender.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::SetPasteKeys(*keys),
+            ));
         }
     });
     clipboard_group.add(&paste_keys);
@@ -425,10 +437,12 @@ fn ask_delete_saved_pins(
     pin_store: &kestrel::ClipboardPinStoreViewModel,
 ) {
     let Some(window) = switch.root().and_downcast::<gtk::Window>() else {
-        let _ = commands.try_send(ApplicationCommand::SetClipboardKeepPinned {
-            keep_pinned: false,
-            delete_saved: false,
-        });
+        let _ = commands.try_send(ApplicationCommand::Clipboard(
+            kestrel::ClipboardCommand::SetKeepPinned {
+                keep_pinned: false,
+                delete_saved: false,
+            },
+        ));
         return;
     };
     let dialog = adw::MessageDialog::builder()
@@ -446,10 +460,12 @@ fn ask_delete_saved_pins(
     dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
     let commands = commands.clone();
     dialog.connect_response(None, move |dialog, response| {
-        let _ = commands.try_send(ApplicationCommand::SetClipboardKeepPinned {
-            keep_pinned: false,
-            delete_saved: response == "delete",
-        });
+        let _ = commands.try_send(ApplicationCommand::Clipboard(
+            kestrel::ClipboardCommand::SetKeepPinned {
+                keep_pinned: false,
+                delete_saved: response == "delete",
+            },
+        ));
         dialog.close();
     });
     dialog.present();
@@ -481,7 +497,9 @@ fn confirm_delete_saved_pins(
     let commands = commands.clone();
     dialog.connect_response(None, move |dialog, response| {
         if response == "delete" {
-            let _ = commands.try_send(ApplicationCommand::WipeSavedPins);
+            let _ = commands.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::WipeSavedPins,
+            ));
         }
         dialog.close();
     });
@@ -508,7 +526,9 @@ fn ask_reset_saved_pins(button: &gtk::Button, commands: &Sender<ApplicationComma
     let commands = commands.clone();
     dialog.connect_response(None, move |dialog, response| {
         if response == "reset" {
-            let _ = commands.try_send(ApplicationCommand::ResetSavedPins);
+            let _ = commands.try_send(ApplicationCommand::Clipboard(
+                kestrel::ClipboardCommand::ResetSavedPins,
+            ));
         }
         dialog.close();
     });

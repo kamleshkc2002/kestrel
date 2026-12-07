@@ -54,7 +54,9 @@ pub use kestrel_services::capture::{
         MIN_SPOTLIGHT_DIM_PERCENT, Rect, RgbaImage, decode_png,
     },
 };
-pub use kestrel_services::clipboard::{ClipboardCommand, ClipboardLifecycle};
+pub use kestrel_services::clipboard::{
+    ClipboardCommand as ClipboardServiceCommand, ClipboardLifecycle,
+};
 pub use kestrel_services::microphone::MicrophoneCommand;
 pub use kestrel_services::quick_toggles::QuickToggleCommand;
 pub use kestrel_services::screen_tools::Selection;
@@ -572,6 +574,48 @@ pub enum AudioSettingsCommand {
     Preference(AudioPreferenceEdit),
 }
 
+/// Clipboard history, paste, search and preview, saved pins, and the
+/// clipboard settings, from the window, the command bar, Settings, or the
+/// command line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipboardCommand {
+    /// Clipboard history mutation.
+    History(ClipboardServiceCommand),
+    /// Puts an entry on the clipboard, hides the window, and pastes it into
+    /// the previous application.
+    Paste {
+        item_id: u64,
+        plain_text: bool,
+    },
+    /// The keystroke a paste sends.
+    SetPasteKeys(ClipboardPasteKeys),
+    /// Bounded clipboard search.
+    Search(String),
+    /// Bounded entry preview.
+    Preview(u64),
+    /// Reads the text in an image entry and copies it without retaining it.
+    CopyImageText(u64),
+    SetLayout(ClipboardLayout),
+    SetLimit(ClipboardLimit),
+    /// Turns the second opt-in on; turning it off asks about the store.
+    SetKeepPinned {
+        keep_pinned: bool,
+        delete_saved: bool,
+    },
+    /// Deletes the encrypted store's file and its keyring item.
+    WipeSavedPins,
+    /// Discards an unreadable store and starts a fresh one.
+    ResetSavedPins,
+    SetFilterSensitive(bool),
+    SetPastePlainText(bool),
+    /// Saves one clipboard image entry as a bounded PNG.
+    ExportImage {
+        entry_id: u64,
+        dest: std::path::PathBuf,
+        replace: bool,
+    },
+}
+
 /// Keep-awake sessions from the window, tray, overlay, or command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepAwakeCommand {
@@ -730,33 +774,9 @@ pub enum ApplicationCommand {
     /// Cancels the speed test.
     CancelSpeedTest,
     AudioSettings(AudioSettingsCommand),
-    /// Clipboard history mutation.
+    /// Clipboard history, paste, search and preview, saved pins, and the
+    /// clipboard settings.
     Clipboard(ClipboardCommand),
-    /// Puts an entry on the clipboard, hides the window, and pastes it into
-    /// the previous application.
-    ClipboardPaste {
-        item_id: u64,
-        plain_text: bool,
-    },
-    /// The keystroke a paste sends.
-    SetClipboardPasteKeys(kestrel_core::ClipboardPasteKeys),
-    /// Bounded clipboard search.
-    ClipboardSearch(String),
-    /// Bounded entry preview.
-    ClipboardPreview(u64),
-    /// Reads the text in an image entry and copies it without retaining it.
-    ClipboardCopyImageText(u64),
-    SetClipboardLayout(ClipboardLayout),
-    SetClipboardLimit(ClipboardLimit),
-    /// Turns the second opt-in on; turning it off asks about the store.
-    SetClipboardKeepPinned {
-        keep_pinned: bool,
-        delete_saved: bool,
-    },
-    /// Deletes the encrypted store's file and its keyring item.
-    WipeSavedPins,
-    /// Discards an unreadable store and starts a fresh one.
-    ResetSavedPins,
     SetLoggingSetting(LoggingSetting),
     Overlay(OverlayCommand),
     /// Opens the log folder in the file manager.
@@ -775,8 +795,6 @@ pub enum ApplicationCommand {
     CopyText(String),
     OpenUri(String),
     ScreenTools(ScreenToolsCommand),
-    SetClipboardFilterSensitive(bool),
-    SetClipboardPastePlainText(bool),
     /// Cleans a single copied link as soon as it is copied.
     SetUrlCleanupAutomatic(bool),
     /// Replaces the extra parameter names that apply to every site.
@@ -795,12 +813,6 @@ pub enum ApplicationCommand {
     Scratchpad(ScratchpadCommand),
     /// Shelf entries, the floating shelf, and the install handoff.
     Shelf(ShelfCommand),
-    /// Saves one clipboard image entry as a bounded PNG.
-    ExportClipboardImage {
-        entry_id: u64,
-        dest: std::path::PathBuf,
-        replace: bool,
-    },
     /// Runs the command bar query whose results the window shows.
     CommandQuery(String),
     CommandBar(CommandBarCommand),
