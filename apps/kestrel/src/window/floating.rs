@@ -89,7 +89,9 @@ impl FloatingSurface {
         query.update_property(&[Property::Label("Command bar search")]);
         let sender = commands.clone();
         query.connect_search_changed(move |entry| {
-            let _ = sender.try_send(ApplicationCommand::CommandQuery(entry.text().to_string()));
+            let _ = sender.try_send(ApplicationCommand::CommandBar(CommandBarCommand::Query(
+                entry.text().to_string(),
+            )));
         });
         root.prepend(&surface.status);
         root.prepend(&query);

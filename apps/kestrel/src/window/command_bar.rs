@@ -4,7 +4,7 @@ use super::widgets::plain_row;
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, Orientation, accessible::Property};
-use kestrel::ApplicationCommand;
+use kestrel::{ApplicationCommand, CommandBarCommand};
 
 pub(super) struct CommandPanel {
     pub(super) container: gtk::Box,
@@ -51,7 +51,9 @@ pub(super) fn build_command_panel(
     query_row.set_activatable_widget(Some(&query));
     let sender = commands.clone();
     query.connect_search_changed(move |entry| {
-        let _ = sender.try_send(ApplicationCommand::CommandQuery(entry.text().to_string()));
+        let _ = sender.try_send(ApplicationCommand::CommandBar(CommandBarCommand::Query(
+            entry.text().to_string(),
+        )));
     });
     if !command_bar.query.is_empty() {
         query.set_text(&command_bar.query);
@@ -98,7 +100,9 @@ pub(super) fn build_command_panel(
                     kestrel::CommandProviderSwitch::Clipboard(enabled)
                 }
             };
-            let _ = sender.try_send(ApplicationCommand::SetCommandProvider(switch));
+            let _ = sender.try_send(ApplicationCommand::CommandBar(
+                CommandBarCommand::SetProvider(switch),
+            ));
             gtk::glib::Propagation::Proceed
         });
         row.add_suffix(&toggle);
@@ -137,7 +141,9 @@ pub(super) fn build_command_panel(
     reset.set_tooltip_text(Some("Drop every pin and learned count"));
     let sender = commands.clone();
     reset.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::ResetCommandRanking);
+        let _ = sender.try_send(ApplicationCommand::CommandBar(
+            CommandBarCommand::ResetRanking,
+        ));
     });
     ranking_row.add_suffix(&reset);
     group.add(&ranking_row);
@@ -210,9 +216,9 @@ pub(super) fn fill_command_panel(
         let sender = commands.clone();
         let id = result.id.clone();
         run.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::CommandBar(
-                kestrel::CommandBarCommand::Run(id.clone()),
-            ));
+            let _ = sender.try_send(ApplicationCommand::CommandBar(CommandBarCommand::Run(
+                id.clone(),
+            )));
         });
         controls.append(&run);
 
@@ -223,12 +229,10 @@ pub(super) fn fill_command_panel(
         let id = result.id.clone();
         let pinned = result.pinned;
         pin.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::CommandBar(
-                kestrel::CommandBarCommand::Pin {
-                    id: id.clone(),
-                    pinned: !pinned,
-                },
-            ));
+            let _ = sender.try_send(ApplicationCommand::CommandBar(CommandBarCommand::Pin {
+                id: id.clone(),
+                pinned: !pinned,
+            }));
         });
         controls.append(&pin);
         row.add_suffix(&controls);

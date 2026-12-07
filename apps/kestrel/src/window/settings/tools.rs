@@ -674,7 +674,9 @@ pub(super) fn add_command_bar_group(
     let sender = commands.clone();
     on_spin_row_settled(&results, move |value| {
         let value = value.max(0.0) as u32;
-        let _ = sender.try_send(ApplicationCommand::SetCommandResultLimit(value));
+        let _ = sender.try_send(ApplicationCommand::CommandBar(
+            kestrel::CommandBarCommand::SetResultLimit(value),
+        ));
     });
     command_group.add(&results);
     filter_rows.push((

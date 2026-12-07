@@ -34,8 +34,7 @@ use kestrel::{
     setup,
 };
 use kestrel::{
-    ApplicationWindowDecision, CaptureCommand, CaptureId, CommandBarCommand, CommandProviderSwitch,
-    FocusTarget,
+    ApplicationWindowDecision, CaptureCommand, CaptureId, CommandBarCommand, FocusTarget,
 };
 use kestrel_core::{ApplicationConfiguration, FeatureConfigurationSnapshot};
 use kestrel_platform::cancellation::CancellationToken;
@@ -453,7 +452,7 @@ impl ControllerState {
                     kestrel::ClipboardServiceCommand::ClearSelection,
                 ))
             }
-            "reset_ranking" => ControllerOperation::ResetCommandRanking,
+            "reset_ranking" => ControllerOperation::CommandBar(CommandBarCommand::ResetRanking),
             "microphone_toggle" => ControllerOperation::Microphone(MicrophoneCommand::ToggleMute),
             "speed_test" => ControllerOperation::SpeedTest(kestrel::SpeedTestCommand::Start),
             "clean_link" => ControllerOperation::UrlCleanup(kestrel::UrlCleanupCommand::CleanLink),
@@ -1053,12 +1052,8 @@ enum ControllerOperation {
     Processes(ProcessesOperation),
     UrlCleanup(kestrel::UrlCleanupCommand),
     Snippets(SnippetsOperation),
-    CommandQuery(String),
     CommandBar(CommandBarCommand),
-    ResetCommandRanking,
-    SetCommandResultLimit(u32),
     QuickPanel(kestrel::QuickPanelCommand),
-    SetCommandProvider(CommandProviderSwitch),
     ImportConfiguration(PathBuf),
     ExportConfiguration(PathBuf),
     Scratchpad(kestrel::ScratchpadCommand),
@@ -1673,9 +1668,9 @@ impl ApplicationController {
             }
             if target == FocusTarget::CommandBar {
                 // Transient search state ends with the surface.
-                let _ = controller
-                    .commands
-                    .try_send(ApplicationCommand::CommandQuery(String::new()));
+                let _ = controller.commands.try_send(ApplicationCommand::CommandBar(
+                    CommandBarCommand::Query(String::new()),
+                ));
             }
             glib::Propagation::Proceed
         });
@@ -1908,26 +1903,6 @@ impl ApplicationController {
         }
     }
 
-    /// Queues command-bar work; the newest query survives a busy worker.
-    fn request_command_operation(&self, operation: ControllerOperation, worker_name: &'static str) {
-        if let ControllerOperation::CommandQuery(query) = &operation {
-            if self.refreshing.get() {
-                *self.pending_command_query.borrow_mut() = Some(query.clone());
-                return;
-            }
-        }
-        // A run can switch features, apply presets, or change configuration,
-        // so it renders every panel; queries and ranking edits stay targeted.
-        if matches!(
-            &operation,
-            ControllerOperation::CommandBar(CommandBarCommand::Run(_))
-        ) {
-            self.request_operation(operation, worker_name);
-            return;
-        }
-        self.request_targeted_operation(operation, worker_name, TargetedPanel::Commands);
-    }
-
     /// Starts each parked search in turn; one that finds a worker busy again
     /// parks again and runs after it, so each slot is released before its
     /// search is requested.
@@ -1951,7 +1926,7 @@ impl ApplicationController {
         let command = self.pending_command_query.borrow_mut().take();
         if let Some(query) = command {
             self.request_command_operation(
-                ControllerOperation::CommandQuery(query),
+                ControllerOperation::CommandBar(CommandBarCommand::Query(query)),
                 "kestrel-command-query",
             );
         }
@@ -2787,77 +2762,11 @@ impl ControllerState {
             ControllerOperation::Snippets(operation) => {
                 self.run_snippets_operation(operation, config_path)?
             }
-            ControllerOperation::CommandQuery(query) => {
-                self.command_query = query.clone();
-                self.refresh_command_results();
-                String::new()
-            }
-            ControllerOperation::CommandBar(command) => match command {
-                CommandBarCommand::Run(id) => self.run_command_result(&id, config_path),
-                CommandBarCommand::Pin { id, pinned } => {
-                    match self.runtime.set_command_pinned(&id, pinned) {
-                        Ok(()) => {
-                            self.refresh_command_results();
-                            format!("{} \"{id}\"", if pinned { "Pinned" } else { "Unpinned" })
-                        }
-                        Err(error) => format!("The pin was not saved: {error}"),
-                    }
-                }
-            },
-            ControllerOperation::ResetCommandRanking => {
-                match self.runtime.reset_command_ranking() {
-                    Ok(()) => {
-                        self.refresh_command_results();
-                        "Command ranking reset".to_owned()
-                    }
-                    Err(error) => format!("The ranking was not reset: {error}"),
-                }
-            }
-            ControllerOperation::SetCommandResultLimit(results) => {
-                let mut candidate = self.configuration.clone();
-                candidate.command_bar.max_results = results;
-                self.commit_configuration(
-                    candidate,
-                    config_path,
-                    format!("The command bar shows at most {results} results"),
-                )?
+            ControllerOperation::CommandBar(command) => {
+                self.run_command_bar_operation(command, config_path)?
             }
             ControllerOperation::QuickPanel(command) => {
                 self.run_quick_panel_operation(command, config_path)?
-            }
-            ControllerOperation::SetCommandProvider(switch) => {
-                let mut candidate = self.configuration.clone();
-                let message = match switch {
-                    CommandProviderSwitch::Applications(enabled) => {
-                        candidate.command_bar.enable_applications = enabled;
-                        format!("Application results {}", if enabled { "on" } else { "off" })
-                    }
-                    CommandProviderSwitch::Files(enabled) => {
-                        candidate.command_bar.enable_files = enabled;
-                        if enabled && candidate.command_bar.file_roots.is_empty() {
-                            "File search stays off until a root is configured".to_owned()
-                        } else {
-                            format!("File results {}", if enabled { "on" } else { "off" })
-                        }
-                    }
-                    CommandProviderSwitch::Scripts(enabled) => {
-                        candidate.command_bar.enable_scripts = enabled;
-                        format!("Script results {}", if enabled { "on" } else { "off" })
-                    }
-                    CommandProviderSwitch::Emoji(enabled) => {
-                        candidate.command_bar.enable_emoji = enabled;
-                        format!("Emoji results {}", if enabled { "on" } else { "off" })
-                    }
-                    CommandProviderSwitch::Windows(enabled) => {
-                        candidate.command_bar.enable_windows = enabled;
-                        format!("Window results {}", if enabled { "on" } else { "off" })
-                    }
-                    CommandProviderSwitch::Clipboard(enabled) => {
-                        candidate.command_bar.enable_clipboard = enabled;
-                        format!("Clipboard results {}", if enabled { "on" } else { "off" })
-                    }
-                };
-                self.commit_configuration(candidate, config_path, message)?
             }
             ControllerOperation::Scratchpad(command) => {
                 self.run_scratchpad_operation(command, config_path)?
@@ -3630,29 +3539,12 @@ fn dispatch_commands(
                 ApplicationCommand::Snippets(command) => {
                     controller::snippets::dispatch(&controller, command);
                 }
-                ApplicationCommand::CommandQuery(query) => controller.request_command_operation(
-                    ControllerOperation::CommandQuery(query),
-                    "kestrel-command-query",
-                ),
-                ApplicationCommand::CommandBar(command) => controller.request_command_operation(
-                    ControllerOperation::CommandBar(command),
-                    "kestrel-command-run",
-                ),
-                ApplicationCommand::ResetCommandRanking => controller.request_command_operation(
-                    ControllerOperation::ResetCommandRanking,
-                    "kestrel-command-reset",
-                ),
-                ApplicationCommand::SetCommandResultLimit(results) => controller.request_operation(
-                    ControllerOperation::SetCommandResultLimit(results),
-                    "kestrel-command-limit",
-                ),
+                ApplicationCommand::CommandBar(command) => {
+                    controller::command_bar::dispatch(&controller, command);
+                }
                 ApplicationCommand::QuickPanel(command) => {
                     controller::quick_panel::dispatch(&controller, command);
                 }
-                ApplicationCommand::SetCommandProvider(switch) => controller.request_operation(
-                    ControllerOperation::SetCommandProvider(switch),
-                    "kestrel-command-provider",
-                ),
                 ApplicationCommand::ImportConfiguration(path) => controller.request_operation(
                     ControllerOperation::ImportConfiguration(path),
                     "kestrel-configuration-import",
@@ -3991,7 +3883,9 @@ mod tests {
         controller.refreshing.set(false);
 
         controller.request_command_operation(
-            super::ControllerOperation::CommandQuery("refresh".to_owned()),
+            super::ControllerOperation::CommandBar(kestrel::CommandBarCommand::Query(
+                "refresh".to_owned(),
+            )),
             "kestrel-command-query",
         );
         assert_eq!(
