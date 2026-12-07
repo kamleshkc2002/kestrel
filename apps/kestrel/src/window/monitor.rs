@@ -201,7 +201,9 @@ fn build_addresses_row(
     })]);
     let sender = commands.clone();
     button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::ShowLocalAddresses(!shown));
+        let _ = sender.try_send(ApplicationCommand::Monitor(
+            kestrel::MonitorCommand::ShowLocalAddresses(!shown),
+        ));
     });
     row.add_suffix(&button);
     row

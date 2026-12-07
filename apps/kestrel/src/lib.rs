@@ -313,6 +313,37 @@ pub enum MonitorSetting {
     },
 }
 
+/// Monitoring page and settings edits: readouts, units, local addresses, and
+/// the alert rules.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MonitorCommand {
+    SetReadoutVisible {
+        readout: MonitorReadout,
+        visible: bool,
+    },
+    /// Monitoring units, per-core load, and tray readouts.
+    SetSetting(MonitorSetting),
+    /// Reads local addresses into the monitoring panel, or hides them.
+    ShowLocalAddresses(bool),
+    MoveReadout {
+        readout: MonitorReadout,
+        direction: PanelMoveDirection,
+    },
+    SetAlertEnabled {
+        kind: AlertKind,
+        enabled: bool,
+    },
+    SetAlertThreshold {
+        kind: AlertKind,
+        threshold: f64,
+    },
+    /// How long a reading must stay past the threshold before alerting.
+    SetAlertSustain {
+        kind: AlertKind,
+        duration: std::time::Duration,
+    },
+}
+
 impl MonitorSetting {
     /// Applies the edit within bounds; false when nothing changed.
     pub fn apply(self, monitoring: &mut kestrel_core::MonitorConfiguration) -> bool {
@@ -757,31 +788,8 @@ pub enum ApplicationCommand {
     DismissDesktopEntry,
     /// Removes the applications-menu entry Kestrel wrote.
     RemoveDesktopEntry,
-    SetMonitorReadoutVisible {
-        readout: MonitorReadout,
-        visible: bool,
-    },
-    /// Monitoring units, per-core load, and tray readouts.
-    SetMonitorSetting(MonitorSetting),
-    /// Reads local addresses into the monitoring panel, or hides them.
-    ShowLocalAddresses(bool),
-    MoveMonitorReadout {
-        readout: MonitorReadout,
-        direction: PanelMoveDirection,
-    },
-    SetAlertEnabled {
-        kind: AlertKind,
-        enabled: bool,
-    },
-    SetAlertThreshold {
-        kind: AlertKind,
-        threshold: f64,
-    },
-    /// How long a reading must stay past the threshold before alerting.
-    SetAlertSustain {
-        kind: AlertKind,
-        duration: std::time::Duration,
-    },
+    /// Monitoring readouts, settings, local addresses, and alerts.
+    Monitor(MonitorCommand),
     /// Mixer mutation.
     Audio(AudioCommand),
     /// Microphone mutation.

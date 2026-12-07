@@ -6,6 +6,7 @@ pub(crate) mod audio;
 pub(crate) mod capture;
 pub(crate) mod clipboard;
 pub(crate) mod keep_awake;
+pub(crate) mod monitor;
 pub(crate) mod overlay;
 pub(crate) mod processes;
 pub(crate) mod quick_panel;
