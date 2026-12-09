@@ -3,11 +3,10 @@
 use std::{path::Path, rc::Rc};
 
 use kestrel::QuickPanelCommand;
+use kestrel::command_line::CommandLineAction;
 
-use crate::{
-    ApplicationController, CommandLineAction, ControllerOperation, ControllerState,
-    window::QuickPanelEntry,
-};
+use super::{ApplicationController, ControllerOperation, ControllerState};
+use crate::window::QuickPanelEntry;
 
 /// Runs one quick panel setting from the Settings page.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: QuickPanelCommand) {

@@ -5,9 +5,8 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::{SnippetDraft, SnippetLimit, SnippetsCommand};
 
-use crate::{
-    ApplicationController, ControllerOperation, ControllerState, HandoffKind, TargetedPanel,
-};
+use super::handoff::HandoffKind;
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Maximum snippets returned per search.
 const SNIPPET_SEARCH_LIMIT: usize = 100;

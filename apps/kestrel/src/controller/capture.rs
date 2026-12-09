@@ -10,9 +10,8 @@ use adw::{glib, prelude::*};
 use kestrel::{ApplicationCommand, CaptureCommand, CaptureId, FocusTarget};
 use kestrel_platform::notifications::CaptureNotificationAction;
 
-use crate::{
-    ApplicationController, ControllerOperation, ControllerState, TargetedPanel, capture_editor,
-};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use crate::capture_editor;
 
 pub(crate) enum CaptureOperation {
     Begin(Option<kestrel::CaptureMode>),

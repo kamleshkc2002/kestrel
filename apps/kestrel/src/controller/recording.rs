@@ -9,7 +9,8 @@ use std::thread;
 use adw::glib;
 use kestrel::{ApplicationCommand, RecordingCommand};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, screen_selection};
+use super::{ApplicationController, ControllerOperation, ControllerState};
+use crate::screen_selection;
 
 /// Runs one recording command from the window, overlay, tray, or command line.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: RecordingCommand) {

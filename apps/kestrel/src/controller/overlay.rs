@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::{OverlayCommand, OverlayModule};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState};
+use super::{ApplicationController, ControllerOperation, ControllerState};
 
 /// Runs one status overlay setting from the Settings page.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: OverlayCommand) {

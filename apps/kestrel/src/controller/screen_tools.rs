@@ -5,7 +5,8 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::{ApplicationCommand, ScreenToolRequest, ScreenToolsCommand, ScreenToolsSetting};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, screen_selection};
+use super::{ApplicationController, ControllerOperation, ControllerState};
+use crate::screen_selection;
 
 /// Runs one screen tool command from the window, Settings, or the command line.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: ScreenToolsCommand) {

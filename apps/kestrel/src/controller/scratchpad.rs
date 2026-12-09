@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use kestrel::{ScratchpadCommand, ScratchpadLimit};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Runs one scratchpad command from the Notes page or Settings.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: ScratchpadCommand) {

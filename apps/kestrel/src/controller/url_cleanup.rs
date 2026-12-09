@@ -5,7 +5,7 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::UrlCleanupCommand;
 
-use crate::{ApplicationController, ControllerOperation, ControllerState};
+use super::{ApplicationController, ControllerOperation, ControllerState};
 
 /// Runs one link cleanup command from Settings or the command bar.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: UrlCleanupCommand) {

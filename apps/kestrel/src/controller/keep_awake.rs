@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use kestrel::{ApplicationViewModel, KeepAwakeCommand};
 
-use crate::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
+use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
 /// Runs one keep-awake command from the window, tray, overlay, or command line.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: KeepAwakeCommand) {
