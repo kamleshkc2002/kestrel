@@ -1121,7 +1121,8 @@ fn connect_file_chooser(
         } else {
             ("Import configuration", "Import")
         };
-        choose_path(&window, title, accept, None, save, move |path| {
+        let name = save.then(configuration_export_name);
+        choose_path(&window, title, accept, name.as_deref(), save, move |path| {
             let command = if save {
                 ApplicationCommand::Settings(SettingsCommand::ExportConfiguration(path))
             } else {
@@ -1130,4 +1131,15 @@ fn connect_file_chooser(
             let _ = sender.try_send(command);
         });
     });
+}
+
+/// The name Export suggests, stamped with the local time it was opened, so
+/// the user only picks a folder: `kestrel_2026_12_05_14_30.toml`.
+fn configuration_export_name() -> String {
+    gtk::glib::DateTime::now_local()
+        .and_then(|time| time.format("%Y_%m_%d_%H_%M"))
+        .map_or_else(
+            |_| "kestrel.toml".to_owned(),
+            |stamp| format!("kestrel_{stamp}.toml"),
+        )
 }
