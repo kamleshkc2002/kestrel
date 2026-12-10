@@ -12,24 +12,20 @@ use kestrel_services::paste::PasteTargetSource;
 ///
 /// The clipboard worker asks a clone on a disposable lookup thread. On COSMIC
 /// and wlroots the provider runs in app-ID-only mode, so title events are never
-/// stored. A session that cannot name the active window is remembered and later
-/// lookups skip discovery.
+/// stored. Discovery is retried for each paste; an unsupported or transiently
+/// unavailable session simply falls back for that paste, so no state is carried
+/// between clones.
 #[derive(Clone)]
-struct WindowPasteTargetSource {
-    unavailable: bool,
-}
+struct WindowPasteTargetSource;
 
 impl WindowPasteTargetSource {
     fn new() -> Self {
-        Self { unavailable: false }
+        Self
     }
 }
 
 impl PasteTargetSource for WindowPasteTargetSource {
     fn active_app_id(&mut self) -> Option<String> {
-        if self.unavailable {
-            return None;
-        }
         let mut provider = match discover_active_app_id_provider() {
             Ok(provider) => provider,
             Err(error) => {
@@ -37,7 +33,6 @@ impl PasteTargetSource for WindowPasteTargetSource {
                     target: CLIPBOARD_HISTORY_ID,
                     "paste target lookup is unavailable: {error}"
                 );
-                self.unavailable = true;
                 return None;
             }
         };

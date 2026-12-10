@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
@@ -2074,6 +2075,8 @@ struct WorkerState<B, P> {
     paste_target_source: Option<Box<dyn PasteTargetSource>>,
     /// Worker-assigned revision for paste target replies.
     paste_generation: u64,
+    /// One target lookup may run at a time; a stuck backend holds this slot.
+    paste_target_lookup_slot: Arc<AtomicBool>,
     /// Sends target replies back to this worker.
     commands: Sender<WorkerCommand>,
     /// The active or last paste; only one runs at a time.
@@ -2110,6 +2113,15 @@ const RETURN_WINDOW: Duration = Duration::from_secs(3);
 struct WatchSetup {
     clipboard: ClipboardWatchMode,
     privacy: bool,
+}
+
+/// Releases the one paste-target lookup slot on drop, even after a panic.
+struct LookupSlot(Arc<AtomicBool>);
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct WorkerHandles {
@@ -2158,6 +2170,7 @@ fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
         paste_observation: PasteObservation::default(),
         paste_target_source: None,
         paste_generation: 0,
+        paste_target_lookup_slot: Arc::new(AtomicBool::new(false)),
         commands,
         paste: None,
         returned: None,
@@ -2767,17 +2780,32 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
     }
 
     /// Starts one disposable lookup thread; it never blocks this worker.
+    ///
+    /// Only one lookup may run at a time. A stale lookup that ignores its
+    /// deadline keeps the slot, so later pastes use the default immediately
+    /// instead of piling up threads and compositor connections.
     fn start_paste_target_lookup(&mut self, generation: u64, now: Instant) {
         let Some(source) = self.paste_target_source.as_ref() else {
             let keys = self.policy.paste_keys;
             self.deliver_pending_paste(now, keys);
             return;
         };
+        if self
+            .paste_target_lookup_slot
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let keys = self.policy.paste_keys;
+            self.deliver_pending_paste(now, keys);
+            return;
+        }
         let mut source = source.clone_source();
+        let slot = LookupSlot(Arc::clone(&self.paste_target_lookup_slot));
         let commands = self.commands.clone();
         match thread::Builder::new()
             .name("kestrel-paste-target".to_string())
             .spawn(move || {
+                let _slot = slot;
                 let app_id = source.active_app_id();
                 let _ = commands.send(WorkerCommand::PasteTarget { generation, app_id });
             }) {
@@ -4340,6 +4368,7 @@ mod tests {
             paste_observation: super::PasteObservation::default(),
             paste_target_source: None,
             paste_generation: 0,
+            paste_target_lookup_slot: Arc::new(AtomicBool::new(false)),
             commands: {
                 let (sender, _receiver) = std::sync::mpsc::channel();
                 sender
@@ -5113,6 +5142,117 @@ mod tests {
             },
             item_id,
         )
+    }
+
+    fn start_paste(service: &ClipboardHistoryService, item_id: u64) {
+        service
+            .execute(ClipboardCommand::PasteItem {
+                item_id,
+                plain_text: false,
+            })
+            .expect("paste stages");
+        service.observe_paste(super::PasteObservation {
+            focus_released: false,
+            modifiers_released: false,
+        });
+        wait_for(service, |snapshot| {
+            snapshot.paste == Some(super::PasteStage::WaitingForModifiers)
+        });
+        service.observe_paste(super::PasteObservation {
+            focus_released: false,
+            modifiers_released: true,
+        });
+        wait_for(service, |snapshot| {
+            snapshot.paste == Some(super::PasteStage::WaitingForFocus)
+        });
+        service.observe_paste(super::PasteObservation {
+            focus_released: true,
+            modifiers_released: true,
+        });
+    }
+
+    #[test]
+    fn a_stuck_lookup_keeps_later_pastes_on_the_default_until_it_finishes() {
+        let mut paste_policy = long_lived();
+        paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlV;
+        let (mut paste, item_id) = start_gated_paste(paste_policy, Some("kitty"));
+        let first = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            first.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::CtrlV
+            )),
+            "the first paste falls back at the deadline"
+        );
+        assert_eq!(paste.calls.load(Ordering::SeqCst), 1);
+
+        let started = Instant::now();
+        start_paste(&paste.service, item_id);
+        let second = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            second.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::CtrlV
+            )),
+            "the busy slot falls back to the default immediately"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "the second paste does not wait for its own target deadline"
+        );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            1,
+            "no second lookup starts while the first is stuck"
+        );
+        assert_eq!(
+            paste.keys.lock().expect("fake keys").as_slice(),
+            [
+                kestrel_core::ClipboardPasteKeys::CtrlV,
+                kestrel_core::ClipboardPasteKeys::CtrlV
+            ]
+        );
+
+        let _ = paste.release.send(());
+        thread::sleep(Duration::from_millis(80));
+        start_paste(&paste.service, item_id);
+        let third = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            third.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::CtrlShiftV
+            )),
+            "a freed slot starts a new lookup"
+        );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            2,
+            "exactly one more lookup starts"
+        );
+        assert_eq!(
+            paste.keys.lock().expect("fake keys").as_slice(),
+            [
+                kestrel_core::ClipboardPasteKeys::CtrlV,
+                kestrel_core::ClipboardPasteKeys::CtrlV,
+                kestrel_core::ClipboardPasteKeys::CtrlShiftV
+            ]
+        );
+        paste.service.stop();
     }
 
     #[test]
