@@ -1,19 +1,20 @@
 //! Clipboard history runtime features.
 
+use std::sync::Arc;
+
 use super::window_decision::active_external_app_id;
 use super::*;
 use kestrel_platform::secret_service::{PinKeyStore, SecretServiceKeyStore};
-use kestrel_platform::windows::discover_window_provider;
+use kestrel_platform::windows::discover_active_app_id_provider;
 use kestrel_services::paste::PasteTargetSource;
 
 /// Names the active application at paste time without reading window titles.
 ///
-/// The clipboard worker calls this off the GTK thread. Discovery is repeated per
-/// paste and the provider is dropped before returning. A session whose provider
-/// cannot be discovered is remembered, so later pastes skip discovery and a
-/// Wayland provider that cannot become ready costs at most its two-second
-/// startup bound, once; a lookup that fails after discovery uses the default
-/// for that paste only.
+/// The clipboard worker asks a clone on a disposable lookup thread. On COSMIC
+/// and wlroots the provider runs in app-ID-only mode, so title events are never
+/// stored. A session that cannot name the active window is remembered and later
+/// lookups skip discovery.
+#[derive(Clone)]
 struct WindowPasteTargetSource {
     unavailable: bool,
 }
@@ -29,7 +30,7 @@ impl PasteTargetSource for WindowPasteTargetSource {
         if self.unavailable {
             return None;
         }
-        let mut provider = match discover_window_provider() {
+        let mut provider = match discover_active_app_id_provider() {
             Ok(provider) => provider,
             Err(error) => {
                 log::debug!(
@@ -52,6 +53,10 @@ impl PasteTargetSource for WindowPasteTargetSource {
                 None
             }
         }
+    }
+
+    fn clone_source(&self) -> Box<dyn PasteTargetSource> {
+        Box::new(self.clone())
     }
 }
 
@@ -141,17 +146,8 @@ impl ApplicationRuntime {
                 preview,
                 ocr_unavailable: clipboard_ocr_unavailable(),
                 paste_unavailable: self.clipboard_paste_unavailable(),
-                paste_targets_unavailable: self.clipboard_paste_targets_unavailable(),
             },
         )
-    }
-
-    /// Why per-application paste shortcuts cannot see the active app, when the
-    /// command bar's window source has already reported it.
-    pub fn clipboard_paste_targets_unavailable(&self) -> Option<String> {
-        self.window_provider_unavailable
-            .as_ref()
-            .map(ToString::to_string)
     }
 
     /// Reads the text in an image entry and puts it on the clipboard without

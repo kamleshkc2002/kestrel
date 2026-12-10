@@ -205,14 +205,6 @@ impl ApplicationController {
             }
         }
         let view_model = self.current_view_model();
-        if kind == HandoffKind::ClipboardPaste {
-            let last = view_model.clipboard.last_pasted_into.clone();
-            if *self.shown_last_paste_app.borrow() != last {
-                *self.shown_last_paste_app.borrow_mut() = last;
-                self.apply_refresh_result(Ok((view_model, String::new())), TargetedPanel::Full);
-                return;
-            }
-        }
         if let Some(view) = self.window.borrow().as_ref() {
             let panel = match kind {
                 HandoffKind::ClipboardPaste => TargetedPanel::Clipboard,

@@ -370,18 +370,12 @@ pub(super) fn add_clipboard_limits_group(
                 .unwrap_or(0) as u32,
         )
         .build();
-    paste_keys.update_property(&[
-        Property::Label("Default paste shortcut"),
-        Property::Description(&subtitle),
-    ]);
     let sender = commands.clone();
     paste_keys.connect_selected_notify(move |row| {
         if let Some(keys) = combinations.get(row.selected() as usize) {
-            // The subtitle explains the default and the method in effect,
-            // including the typed method's terminal warning.
-            let subtitle = paste_keys_subtitle(*keys);
-            row.set_subtitle(&subtitle);
-            row.update_property(&[Property::Description(&subtitle)]);
+            // The subtitle keeps the default explanation and adds the method in
+            // effect, including the typed method's warning.
+            row.set_subtitle(&paste_keys_subtitle(*keys));
             let _ = sender.try_send(ApplicationCommand::Clipboard(
                 kestrel::ClipboardCommand::SetPasteKeys(*keys),
             ));
@@ -424,201 +418,25 @@ pub(super) fn add_clipboard_limits_group(
     filter_rows.push((
         paste_keys.upcast(),
         "default paste shortcut method type the text shortcut keystroke ctrl v shift insert \
-         previous application terminals"
+         previous application terminals rules"
             .to_owned(),
     ));
     group.add(&clipboard_group);
 }
 
-/// The choices a per-application rule can set; typing stays global.
-const CHORD_PASTE_KEYS: [kestrel::ClipboardPasteKeys; 3] = [
-    kestrel::ClipboardPasteKeys::CtrlV,
-    kestrel::ClipboardPasteKeys::CtrlShiftV,
-    kestrel::ClipboardPasteKeys::ShiftInsert,
-];
-
-/// The default shortcut's subtitle, explaining rules and built-in terminals.
+/// The default shortcut's subtitle, including the selected method's detail.
 fn paste_keys_subtitle(keys: kestrel::ClipboardPasteKeys) -> String {
-    format!(
-        "Used for applications without their own shortcut. For shortcut pastes, terminals get \
-         Ctrl+Shift+V automatically where Kestrel can see the active application. {}",
-        keys.description()
-    )
-}
-
-/// Per-application paste shortcuts, the last target, and an entry to add one.
-pub(super) fn add_clipboard_paste_overrides_group(
-    view_model: &ApplicationViewModel,
-    commands: &Sender<ApplicationCommand>,
-    filter_rows: &mut Vec<(gtk::Widget, String)>,
-) -> adw::PreferencesGroup {
-    let clipboard = &view_model.clipboard;
-    let description = match &clipboard.paste_targets_unavailable {
-        Some(reason) => format!(
-            "Kestrel cannot see the active application here, so every app gets the default \
-             shortcut. {reason}"
-        ),
-        None => "The active application chooses its own shortcut when a clipboard entry is \
-                 pasted. Where Kestrel cannot see the active application, every app gets the \
-                 default shortcut."
-            .to_owned(),
-    };
-    let group = adw::PreferencesGroup::builder()
-        .title("Paste shortcut per app")
-        .description(&description)
-        .build();
-
-    let last = clipboard.last_pasted_into.as_deref().filter(|app_id| {
-        !clipboard
-            .policy
-            .paste_key_overrides
-            .iter()
-            .any(|rule| rule.app_id.eq_ignore_ascii_case(app_id))
-    });
-    if let Some(app_id) = last {
-        let title = format!("Last pasted into: {app_id}");
-        let row = adw::ComboRow::builder()
-            .title(&title)
-            .subtitle("Give this application its own paste shortcut.")
-            .model(&gtk::StringList::new(
-                &CHORD_PASTE_KEYS
-                    .iter()
-                    .map(|keys| keys.label())
-                    .collect::<Vec<_>>(),
-            ))
-            .selected(0)
-            .build();
-        row.update_property(&[
-            Property::Label(&title),
-            Property::Description(
-                "Choose a paste shortcut for the application Kestrel pasted into last, then Add.",
-            ),
-        ]);
-        let add = gtk::Button::with_label("Add");
-        add.add_css_class("flat");
-        add.set_tooltip_text(Some("Add this application's paste shortcut"));
-        let label = format!("Add paste shortcut for {app_id}");
-        add.update_property(&[
-            Property::Label(&label),
-            Property::Description("Adds a rule for this application with the chosen shortcut."),
-        ]);
-        let sender = commands.clone();
-        let app_id = app_id.to_owned();
-        let filter_app_id = app_id.clone();
-        let row_add = row.clone();
-        add.connect_clicked(move |_| {
-            let keys = CHORD_PASTE_KEYS
-                .get(row_add.selected() as usize)
-                .copied()
-                .unwrap_or(kestrel::ClipboardPasteKeys::CtrlV);
-            let _ = sender.try_send(ApplicationCommand::Clipboard(
-                kestrel::ClipboardCommand::SetPasteKeyOverride {
-                    app_id: app_id.clone(),
-                    keys,
-                },
-            ));
-        });
-        row.add_suffix(&add);
-        group.add(&row);
-        filter_rows.push((
-            row.upcast(),
-            format!("last pasted into application paste shortcut {filter_app_id}"),
-        ));
+    let base = "Used for applications without their own shortcut. Where Kestrel can see the \
+                active application, terminals get Ctrl+Shift+V automatically, and rules in the \
+                configuration file choose others.";
+    if keys == kestrel::ClipboardPasteKeys::TypeText {
+        format!(
+            "{base} Type the text types into every application. {}",
+            keys.description()
+        )
+    } else {
+        format!("{base} {}", keys.description())
     }
-
-    for rule in &clipboard.policy.paste_key_overrides {
-        let app_id = rule.app_id.clone();
-        let row = adw::ComboRow::builder()
-            .title(&rule.app_id)
-            .subtitle(format!("Pastes with {}", rule.keys.label()))
-            .model(&gtk::StringList::new(
-                &CHORD_PASTE_KEYS
-                    .iter()
-                    .map(|keys| keys.label())
-                    .collect::<Vec<_>>(),
-            ))
-            .selected(
-                CHORD_PASTE_KEYS
-                    .iter()
-                    .position(|keys| *keys == rule.keys)
-                    .unwrap_or(0) as u32,
-            )
-            .build();
-        let label = format!("Paste shortcut for {app_id}");
-        row.update_property(&[
-            Property::Label(&label),
-            Property::Description("This application pastes with the chosen shortcut."),
-        ]);
-        let sender = commands.clone();
-        let app = app_id.clone();
-        row.connect_selected_notify(move |row| {
-            if let Some(keys) = CHORD_PASTE_KEYS.get(row.selected() as usize) {
-                row.set_subtitle(&format!("Pastes with {}", keys.label()));
-                let _ = sender.try_send(ApplicationCommand::Clipboard(
-                    kestrel::ClipboardCommand::SetPasteKeyOverride {
-                        app_id: app.clone(),
-                        keys: *keys,
-                    },
-                ));
-            }
-        });
-
-        let remove = gtk::Button::from_icon_name("user-trash-symbolic");
-        remove.add_css_class("flat");
-        remove.set_tooltip_text(Some("Remove this application's paste shortcut"));
-        let label = format!("Remove paste shortcut for {app_id}");
-        remove.update_property(&[
-            Property::Label(&label),
-            Property::Description(
-                "Removes this application's rule; it uses the default shortcut again.",
-            ),
-        ]);
-        let sender = commands.clone();
-        let app = app_id.clone();
-        remove.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Clipboard(
-                kestrel::ClipboardCommand::RemovePasteKeyOverride(app.clone()),
-            ));
-        });
-        row.add_suffix(&remove);
-        group.add(&row);
-        filter_rows.push((
-            row.upcast(),
-            format!("application paste shortcut {app_id} remove"),
-        ));
-    }
-
-    let entry = adw::EntryRow::builder()
-        .title("Add an application")
-        .show_apply_button(true)
-        .build();
-    entry.update_property(&[
-        Property::Label("Add an application paste shortcut"),
-        Property::Description(
-            "Type an application ID and press Return. The new rule starts with Ctrl+V.",
-        ),
-    ]);
-    let sender = commands.clone();
-    entry.connect_apply(move |row| {
-        let app_id = row.text().trim().to_owned();
-        if app_id.is_empty() {
-            return;
-        }
-        let _ = sender.try_send(ApplicationCommand::Clipboard(
-            kestrel::ClipboardCommand::SetPasteKeyOverride {
-                app_id,
-                keys: kestrel::ClipboardPasteKeys::CtrlV,
-            },
-        ));
-        row.set_text("");
-    });
-    group.add(&entry);
-    filter_rows.push((
-        entry.upcast(),
-        "add application paste shortcut app id default ctrl v".to_owned(),
-    ));
-
-    group
 }
 
 /// Turning the second opt-in off asks about the store; deleting is the default.

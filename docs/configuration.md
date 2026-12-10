@@ -51,8 +51,8 @@ keys = "shift_insert"
 `app_id` is trimmed and matched case-insensitively; `keys` is `ctrl_v`, `ctrl_shift_v`, or
 `shift_insert` (`type_text` is global only). Up to 32 entries are kept, app IDs must be unique,
 and an empty, overlong, repeated, or otherwise invalid entry is reported and skipped while the
-rest still apply. The same rules are editable on the Clipboard page under Paste shortcut per
-app, which also shows the application last pasted into.
+rest still apply. Where the desktop cannot report the active window, the default shortcut is
+used.
 
 `[url_cleanup] automatic` is `false` by default and turns on automatic
 cleaning of a single copied link. `extra_global` adds parameter names that

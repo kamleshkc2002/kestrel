@@ -1,6 +1,6 @@
 use super::{
     WindowBackend, WindowError, WindowErrorKind, WindowHandle, WindowInfo, WindowProvider,
-    bounded_text,
+    WindowProviderMode, bounded_text,
     event_loop::{self, RequestSender},
 };
 use std::{
@@ -37,6 +37,7 @@ struct Data {
     seat: Option<wl_seat::WlSeat>,
     entries: Vec<Entry>,
     next: u64,
+    app_id_only: bool,
 }
 
 impl Default for Data {
@@ -46,6 +47,7 @@ impl Default for Data {
             seat: None,
             entries: Vec::new(),
             next: 1,
+            app_id_only: false,
         }
     }
 }
@@ -65,8 +67,7 @@ pub struct WlrProvider {
 }
 
 impl WlrProvider {
-    /// Connect to the compositor and start the Wayland worker.
-    pub fn new() -> Result<Self, WindowError> {
+    pub(super) fn new_with_mode(mode: WindowProviderMode) -> Result<Self, WindowError> {
         let connection = Connection::connect_to_env().map_err(|error| {
             WindowError::new(
                 WindowErrorKind::Disconnected,
@@ -80,12 +81,16 @@ impl WlrProvider {
             )
         })?;
         let (ready_sender, ready_receiver) = mpsc::channel();
+        let app_id_only = mode == WindowProviderMode::AppIdOnly;
         let worker_thread = thread::Builder::new()
             .name("kestrel-windows".into())
             .spawn(move || {
                 let mut queue = connection.new_event_queue();
                 let queue_handle = queue.handle();
-                let mut data = Data::default();
+                let mut data = Data {
+                    app_id_only,
+                    ..Data::default()
+                };
                 connection.display().get_registry(&queue_handle, ());
                 let _ = queue.roundtrip(&mut data);
                 let ready = data.manager.is_some() && data.seat.is_some();
@@ -361,10 +366,13 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
             });
             data.entries.len() - 1
         });
+        let app_id_only = data.app_id_only;
         let entry = &mut data.entries[entry_index];
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
-                entry.title = bounded_text(&title)
+                if !app_id_only {
+                    entry.title = bounded_text(&title);
+                }
             }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 entry.app_id = Some(bounded_text(&app_id))
@@ -419,6 +427,7 @@ mod tests {
             seat: None,
             entries: vec![inactive, active, closed],
             next: 4,
+            app_id_only: false,
         };
         assert_eq!(active_app_id(&data), Some("org.example.Active".to_owned()));
         let data = Data {

@@ -6,7 +6,7 @@
 
 [[change]]
 feature = "clipboard.history"
-text = "Pasting a clipboard entry now uses the active application's own paste shortcut, with Ctrl+Shift+V for terminals and per-application rules on the Clipboard page."
+text = "Pasting a clipboard entry uses Ctrl+Shift+V in terminals automatically where Kestrel can see the active application, and the configuration file can choose a shortcut for other applications."
 
 [[change]]
 feature = "clipboard.history"

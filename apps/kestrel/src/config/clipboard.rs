@@ -172,7 +172,7 @@ fn paste_key_overrides(section: &mut Section<'_>) -> Vec<PasteKeyOverride> {
         {
             section.warn(
                 "paste_key_overrides",
-                format!("Paste shortcut {index} repeats {app_id}; it was ignored."),
+                format!("Paste shortcut {index} repeats an earlier application; it was ignored."),
             );
             continue;
         }
@@ -487,6 +487,20 @@ keys = "ctrl_v"
                 .warnings
                 .iter()
                 .all(|warning| { warning.feature_id == "clipboard.paste_key_overrides" })
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .all(|warning| !warning.reason.contains("Editor")
+                    && !warning.reason.contains("EDITOR")),
+            "configuration warnings never repeat an application ID"
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.reason.contains("earlier application"))
         );
     }
 

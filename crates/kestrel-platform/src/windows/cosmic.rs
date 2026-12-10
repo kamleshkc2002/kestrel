@@ -1,6 +1,6 @@
 use super::{
     MAX_WINDOWS, WindowBackend, WindowError, WindowErrorKind, WindowHandle, WindowInfo,
-    WindowProvider, bounded_text,
+    WindowProvider, WindowProviderMode, bounded_text,
     event_loop::{self, RequestSender},
 };
 use cosmic_protocols::{
@@ -44,6 +44,7 @@ struct State {
     seat: Option<wl_seat::WlSeat>,
     entries: Vec<Entry>,
     next: u64,
+    app_id_only: bool,
 }
 
 impl Default for State {
@@ -55,6 +56,7 @@ impl Default for State {
             seat: None,
             entries: Vec::new(),
             next: 1,
+            app_id_only: false,
         }
     }
 }
@@ -74,8 +76,7 @@ pub struct CosmicProvider {
 }
 
 impl CosmicProvider {
-    /// Connect to the compositor and start the Wayland worker.
-    pub fn new() -> Result<Self, WindowError> {
+    pub(super) fn new_with_mode(mode: WindowProviderMode) -> Result<Self, WindowError> {
         let connection = Connection::connect_to_env().map_err(|error| {
             WindowError::new(
                 WindowErrorKind::Disconnected,
@@ -89,12 +90,16 @@ impl CosmicProvider {
             )
         })?;
         let (ready_sender, ready_receiver) = mpsc::channel();
+        let app_id_only = mode == WindowProviderMode::AppIdOnly;
         let worker_thread = thread::Builder::new()
             .name("kestrel-windows".into())
             .spawn(move || {
                 let mut queue = connection.new_event_queue();
                 let queue_handle = queue.handle();
-                let mut state = State::default();
+                let mut state = State {
+                    app_id_only,
+                    ..State::default()
+                };
                 connection.display().get_registry(&queue_handle, ());
                 let _ = queue.roundtrip(&mut state);
                 let ready = state.info.is_some() && state.manager.is_some() && state.seat.is_some();
@@ -382,10 +387,13 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
             });
             state.entries.len() - 1
         });
+        let app_id_only = state.app_id_only;
         let entry = &mut state.entries[entry_index];
         match event {
             ext_foreign_toplevel_handle_v1::Event::Title { title } => {
-                entry.title = bounded_text(&title)
+                if !app_id_only {
+                    entry.title = bounded_text(&title);
+                }
             }
             ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 entry.app_id = Some(bounded_text(&app_id))
@@ -499,6 +507,7 @@ mod tests {
             seat: None,
             entries: vec![inactive, active, closed],
             next: 4,
+            app_id_only: false,
         };
         assert_eq!(active_app_id(&state), Some("org.example.Active".to_owned()));
 

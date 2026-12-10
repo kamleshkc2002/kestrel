@@ -31,6 +31,15 @@ pub enum WindowBackend {
     ExtForeignToplevelList,
 }
 
+/// What a provider is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowProviderMode {
+    /// The full command-bar window list, including titles.
+    Full,
+    /// Only the active window's application ID; title events are discarded.
+    AppIdOnly,
+}
+
 impl WindowBackend {
     /// Returns the human-readable backend label.
     pub fn label(self) -> &'static str {
@@ -201,13 +210,29 @@ fn wayland_globals() -> Result<Vec<String>, WindowProviderUnavailable> {
     Ok(globals.names)
 }
 
-/// Discovers the best window provider for the active graphical session.
+/// Discovers the best full window provider for the active graphical session.
 pub fn discover_window_provider() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> {
+    discover_window_provider_with(WindowProviderMode::Full)
+}
+
+/// Discovers a provider that reads only the active window's application ID.
+///
+/// On COSMIC and wlroots the provider ignores title events, so the paste path
+/// never holds window titles. The read-only ext list cannot report the active
+/// window and is rejected here.
+pub fn discover_active_app_id_provider()
+-> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> {
+    discover_window_provider_with(WindowProviderMode::AppIdOnly)
+}
+
+fn discover_window_provider_with(
+    mode: WindowProviderMode,
+) -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let globals = wayland_globals()?;
         let has_global = |name: &str| globals.iter().any(|global| global == name);
         if has_global("zcosmic_toplevel_info_v1") && has_global("zcosmic_toplevel_manager_v1") {
-            return cosmic::CosmicProvider::new()
+            return cosmic::CosmicProvider::new_with_mode(mode)
                 .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
                 .map_err(|error| WindowProviderUnavailable {
                     summary: format!(
@@ -218,7 +243,7 @@ pub fn discover_window_provider() -> Result<Box<dyn WindowProvider>, WindowProvi
                 });
         }
         if has_global("zwlr_foreign_toplevel_manager_v1") {
-            return wlr::WlrProvider::new()
+            return wlr::WlrProvider::new_with_mode(mode)
                 .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
                 .map_err(|error| WindowProviderUnavailable {
                     summary: format!(
@@ -229,6 +254,16 @@ pub fn discover_window_provider() -> Result<Box<dyn WindowProvider>, WindowProvi
                 });
         }
         if has_global("ext_foreign_toplevel_list_v1") {
+            if mode == WindowProviderMode::AppIdOnly {
+                return Err(WindowProviderUnavailable {
+                    summary: "This compositor offers only the read-only foreign-toplevel list, \
+                              which does not report the active window."
+                        .into(),
+                    remediation: "Use COSMIC, a wlroots compositor, or an X11 session for \
+                                  per-application paste shortcuts."
+                        .into(),
+                });
+            }
             return ext::ExtProvider::new()
                 .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
                 .map_err(|error| WindowProviderUnavailable {

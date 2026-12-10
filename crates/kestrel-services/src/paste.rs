@@ -17,11 +17,13 @@ use crate::clipboard::Unlogged;
 
 pub const DEFAULT_FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_MODIFIER_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the worker waits for the paste target before using the default.
+pub const DEFAULT_TARGET_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Application IDs that paste with Ctrl+Shift+V, from Wayland `app_id` and X11
-/// `WM_CLASS` values. Matching is case-insensitive; `XTerm` is the legacy
-/// capitalised spelling some X11 sessions report.
-pub const TERMINAL_APP_IDS: [&str; 18] = [
+/// `WM_CLASS` values. Matching is case-insensitive, so `XTerm` needs no separate
+/// entry.
+pub const TERMINAL_APP_IDS: [&str; 17] = [
     "com.system76.CosmicTerm",
     "org.gnome.Console",
     "kgx",
@@ -39,17 +41,19 @@ pub const TERMINAL_APP_IDS: [&str; 18] = [
     "com.gexperts.Tilix",
     "tilix",
     "xterm",
-    "XTerm",
 ];
 
 /// Supplies the application ID that will receive a paste.
 ///
-/// The clipboard worker calls this once, after the focus handoff is ready and
-/// before it sends the chord. Implementations must never block the GTK thread
-/// and must not read window titles.
+/// The clipboard worker calls this on a disposable thread after the focus
+/// handoff is ready and before it sends the chord. Implementations must not
+/// read window titles.
 pub trait PasteTargetSource: Send {
     /// The active application's ID, when the session exposes it.
     fn active_app_id(&mut self) -> Option<String>;
+
+    /// A fresh source for one lookup, sharing any release channel a test needs.
+    fn clone_source(&self) -> Box<dyn PasteTargetSource>;
 }
 
 /// The chord a paste sends: a user rule, then a known terminal, then the default.
@@ -144,6 +148,7 @@ impl HandoffStage {
 pub struct FocusHandoff {
     stage: HandoffStage,
     focus_timeout: Duration,
+    modifier_timeout: Duration,
     deadline: Instant,
 }
 
@@ -152,11 +157,25 @@ impl FocusHandoff {
         Self {
             stage: HandoffStage::WaitingForModifiers,
             focus_timeout,
+            modifier_timeout,
             deadline: now + modifier_timeout,
         }
     }
 
     pub const fn stage(&self) -> HandoffStage {
+        self.stage
+    }
+
+    /// Waits again after a ready handoff when the target lookup observed the
+    /// focus or modifiers change, using the original timeouts.
+    fn rearm(&mut self, now: Instant, observation: PasteObservation) -> HandoffStage {
+        if observation.modifiers_released {
+            self.stage = HandoffStage::WaitingForFocus;
+            self.deadline = now + self.focus_timeout;
+        } else {
+            self.stage = HandoffStage::WaitingForModifiers;
+            self.deadline = now + self.modifier_timeout;
+        }
         self.stage
     }
 
@@ -341,6 +360,13 @@ pub struct PasteOperation {
     stage: PasteStage,
     settings: PasteSettings,
     handoff: FocusHandoff,
+    /// Worker-assigned revision used to drop a stale target reply.
+    generation: u64,
+    /// When a pending target lookup falls back to the default.
+    target_deadline: Option<Instant>,
+    /// Keys and target chosen by a reply or deadline, waiting for focus and
+    /// modifiers to clear again.
+    pending_delivery: Option<ClipboardPasteKeys>,
 }
 
 impl PasteOperation {
@@ -358,6 +384,9 @@ impl PasteOperation {
             stage: PasteStage::Staged,
             settings,
             handoff: FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout),
+            generation: 0,
+            target_deadline: None,
+            pending_delivery: None,
         }
     }
 
@@ -374,6 +403,9 @@ impl PasteOperation {
             stage: PasteStage::Prepared,
             settings,
             handoff: FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout),
+            generation: 0,
+            target_deadline: None,
+            pending_delivery: None,
         }
     }
 
@@ -394,29 +426,35 @@ impl PasteOperation {
         matches!(self.payload, PastePayload::Staged(_))
     }
 
-    /// Replaces the keys the chord will send.
-    ///
-    /// The clipboard worker chooses these once, after the target application is
-    /// known and before the handoff is advanced.
-    pub fn set_keys(&mut self, keys: ClipboardPasteKeys) {
-        self.settings.keys = keys;
+    /// The worker revision that tags a target lookup for this paste.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
-    /// Whether the next [`Self::advance`] with this observation would deliver.
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// Whether a target lookup has started and not yet fallen back or replied.
+    pub fn awaiting_target(&self) -> bool {
+        self.target_deadline.is_some()
+    }
+
+    /// When a pending target lookup falls back to the default.
+    pub fn target_deadline(&self) -> Option<Instant> {
+        self.target_deadline
+    }
+
+    /// Starts the one target lookup for this paste.
     ///
-    /// Mirrors the handoff's two-stage transition without mutating anything, so
-    /// the caller can look up the paste target exactly once, right before the
-    /// delivery it enables.
-    pub fn delivers_on(&self, now: Instant, observation: PasteObservation) -> bool {
-        if self.stage.is_terminal() {
+    /// The worker starts the lookup thread and later calls [`Self::deliver_chord`]
+    /// with the reply or the default at the deadline.
+    pub fn begin_target_lookup(&mut self, deadline: Instant) -> bool {
+        if self.stage.is_terminal() || !self.is_chord() || self.target_deadline.is_some() {
             return false;
         }
-        let mut handoff = self.handoff;
-        match handoff.advance(now, observation) {
-            HandoffStage::WaitingForModifiers | HandoffStage::Abandoned(_) => false,
-            HandoffStage::WaitingForFocus => handoff.advance(now, observation).is_ready(),
-            HandoffStage::Ready => true,
-        }
+        self.target_deadline = Some(deadline);
+        true
     }
 
     /// The staged selection, absent for a typed paste.
@@ -432,6 +470,8 @@ impl PasteOperation {
         if !self.is_terminal() {
             self.stage = PasteStage::Failed(failure);
             self.payload = PastePayload::Cleared;
+            self.target_deadline = None;
+            self.pending_delivery = None;
         }
     }
 
@@ -451,18 +491,18 @@ impl PasteOperation {
         if !self.is_terminal() {
             self.stage = PasteStage::Abandoned(reason);
             self.payload = PastePayload::Cleared;
+            self.target_deadline = None;
+            self.pending_delivery = None;
         }
     }
 
     /// Advances the wait with the observations and, once both holds are gone,
-    /// delivers the paste.
+    /// delivers the paste synchronously.
     ///
-    /// Modifier release is observed while the window still holds the focus; the
-    /// caller hides once the stage reaches [`PasteStage::WaitingForFocus`].
-    ///
-    /// `still_owned` is whether Kestrel still tracks the staged selection as the
-    /// one it owns; a newer copy clears it before this call. A typed paste did
-    /// not stage anything, so it ignores this and the clipboard checks.
+    /// The clipboard worker uses [`Self::advance_handoff`] and
+    /// [`Self::deliver_chord`] for chord pastes so the target lookup does not
+    /// block it; this method remains the typed path and the state-machine test
+    /// seam.
     pub fn advance<B: ClipboardBackend, I: InsertionBackend + ?Sized>(
         &mut self,
         now: Instant,
@@ -471,34 +511,91 @@ impl PasteOperation {
         backend: &mut B,
         provider: &mut I,
     ) -> &PasteStage {
+        let stage = self.advance_handoff(now, observation);
+        if stage.is_ready() {
+            self.send(still_owned, backend, provider);
+        }
+        &self.stage
+    }
+
+    /// Advances only the focus and modifier handoff, without delivering.
+    ///
+    /// The caller hides its window once the stage reaches
+    /// [`PasteStage::WaitingForFocus`]. A ready handoff leaves the public stage at
+    /// `WaitingForFocus` while a chord target lookup is pending.
+    pub fn advance_handoff(&mut self, now: Instant, observation: PasteObservation) -> HandoffStage {
         if self.stage.is_terminal() {
-            return &self.stage;
+            return self.handoff.stage();
         }
         if matches!(self.stage, PasteStage::Staged | PasteStage::Prepared) {
             self.stage = PasteStage::WaitingForModifiers;
         }
-        match self.handoff.advance(now, observation) {
-            HandoffStage::WaitingForModifiers => {
-                self.stage = PasteStage::WaitingForModifiers;
-            }
-            HandoffStage::WaitingForFocus => {
-                self.stage = PasteStage::WaitingForFocus;
-                // The observation may already report a released focus, so take
-                // it in the same tick.
-                if self.handoff.advance(now, observation).is_ready() {
-                    self.send(still_owned, backend, provider);
-                }
-            }
-            HandoffStage::Abandoned(reason) => {
-                self.stage = PasteStage::Abandoned(match reason {
-                    HandoffAbandonReason::FocusTimeout => PasteAbandonReason::FocusTimeout,
-                    HandoffAbandonReason::ModifiersHeld => PasteAbandonReason::ModifiersHeld,
-                });
-                self.payload = PastePayload::Cleared;
-            }
-            HandoffStage::Ready => self.send(still_owned, backend, provider),
+        let mut stage = self.handoff.advance(now, observation);
+        if stage == HandoffStage::WaitingForFocus {
+            self.stage = PasteStage::WaitingForFocus;
+            // The observation may already report a released focus, so take it
+            // in the same tick.
+            stage = self.handoff.advance(now, observation);
+        } else if stage == HandoffStage::WaitingForModifiers {
+            self.stage = PasteStage::WaitingForModifiers;
         }
+        if let HandoffStage::Abandoned(reason) = stage {
+            self.stage = PasteStage::Abandoned(match reason {
+                HandoffAbandonReason::FocusTimeout => PasteAbandonReason::FocusTimeout,
+                HandoffAbandonReason::ModifiersHeld => PasteAbandonReason::ModifiersHeld,
+            });
+            self.payload = PastePayload::Cleared;
+            self.target_deadline = None;
+            self.pending_delivery = None;
+        }
+        stage
+    }
+
+    /// Sends a chord after the target lookup replied or its deadline passed.
+    ///
+    /// Everything is re-checked against the state at this moment: the paste must
+    /// still be pending, focus still elsewhere, modifiers released, and Kestrel
+    /// must still own the staged selection. If focus or modifiers changed while
+    /// the lookup was pending, the chosen keys wait for the original handoff
+    /// timeouts instead of sending stale; [`Self::take_pending_delivery`] returns
+    /// them once the handoff is ready again.
+    pub fn deliver_chord<B: ClipboardBackend, I: InsertionBackend + ?Sized>(
+        &mut self,
+        now: Instant,
+        keys: ClipboardPasteKeys,
+        observation: PasteObservation,
+        still_owned: bool,
+        backend: &mut B,
+        provider: &mut I,
+    ) -> &PasteStage {
+        if self.stage.is_terminal() || !self.is_chord() {
+            self.target_deadline = None;
+            self.pending_delivery = None;
+            return &self.stage;
+        }
+        self.target_deadline = None;
+        if !observation.modifiers_released || !observation.focus_released {
+            self.pending_delivery = Some(keys);
+            let stage = self.handoff.rearm(now, observation);
+            self.stage = match stage {
+                HandoffStage::WaitingForModifiers => PasteStage::WaitingForModifiers,
+                HandoffStage::WaitingForFocus => PasteStage::WaitingForFocus,
+                HandoffStage::Ready | HandoffStage::Abandoned(_) => self.stage.clone(),
+            };
+            return &self.stage;
+        }
+        self.pending_delivery = None;
+        self.settings.keys = keys;
+        self.send(still_owned, backend, provider);
         &self.stage
+    }
+
+    /// Takes the chosen keys once a re-armed handoff is ready again.
+    pub fn take_pending_delivery(&mut self) -> Option<ClipboardPasteKeys> {
+        if self.stage.is_terminal() || self.awaiting_target() || !self.handoff.stage().is_ready() {
+            return None;
+        }
+        self.pending_delivery.take()
     }
 
     fn send<B: ClipboardBackend, I: InsertionBackend + ?Sized>(
@@ -897,31 +994,32 @@ mod tests {
     fn chosen_keys_replace_the_staged_chord_before_delivery() {
         let now = Instant::now();
         let (mut operation, mut backend, mut provider) = staged_text("one", now);
-        operation.advance(
-            now + Duration::from_millis(10),
-            PasteObservation {
-                focus_released: false,
-                modifiers_released: true,
-            },
-            true,
-            &mut backend,
-            &mut provider,
-        );
-        assert!(
-            !operation.delivers_on(
-                now + Duration::from_millis(20),
+        assert_eq!(
+            operation.advance_handoff(
+                now + Duration::from_millis(10),
                 PasteObservation {
                     focus_released: false,
                     modifiers_released: true,
-                }
+                },
             ),
-            "the focus has not left yet"
+            super::HandoffStage::WaitingForFocus
         );
-        operation.set_keys(ClipboardPasteKeys::ShiftInsert);
-        assert!(operation.delivers_on(now + Duration::from_millis(20), released()));
+        assert!(
+            !operation.awaiting_target(),
+            "no lookup starts before the focus leaves"
+        );
+        let deadline = now + Duration::from_millis(500);
+        assert!(operation.begin_target_lookup(deadline));
+        assert!(operation.awaiting_target());
+        assert!(
+            operation
+                .advance_handoff(now + Duration::from_millis(20), released())
+                .is_ready()
+        );
         assert_eq!(
-            operation.advance(
+            operation.deliver_chord(
                 now + Duration::from_millis(20),
+                ClipboardPasteKeys::ShiftInsert,
                 released(),
                 true,
                 &mut backend,
@@ -930,6 +1028,7 @@ mod tests {
             &PasteStage::Done(ClipboardPasteKeys::ShiftInsert)
         );
         assert_eq!(provider.keys, [ClipboardPasteKeys::ShiftInsert]);
+        assert!(!operation.awaiting_target(), "the deadline is cleared");
     }
 
     #[test]
