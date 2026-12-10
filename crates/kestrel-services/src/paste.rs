@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use kestrel_core::{ClipboardPasteKeys, DEFAULT_SNIPPET_CONTENT_BYTES};
+use kestrel_core::{ClipboardPasteKeys, DEFAULT_SNIPPET_CONTENT_BYTES, PasteKeyOverride};
 use kestrel_platform::clipboard::{
     ClipboardBackend, ClipboardError, ClipboardErrorKind, OwnedSelection,
 };
@@ -17,6 +17,66 @@ use crate::clipboard::Unlogged;
 
 pub const DEFAULT_FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_MODIFIER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Application IDs that paste with Ctrl+Shift+V, from Wayland `app_id` and X11
+/// `WM_CLASS` values. Matching is case-insensitive; `XTerm` is the legacy
+/// capitalised spelling some X11 sessions report.
+pub const TERMINAL_APP_IDS: [&str; 18] = [
+    "com.system76.CosmicTerm",
+    "org.gnome.Console",
+    "kgx",
+    "org.gnome.Ptyxis",
+    "org.gnome.Terminal",
+    "gnome-terminal-server",
+    "org.kde.konsole",
+    "konsole",
+    "kitty",
+    "Alacritty",
+    "foot",
+    "footclient",
+    "org.wezfurlong.wezterm",
+    "com.mitchellh.ghostty",
+    "com.gexperts.Tilix",
+    "tilix",
+    "xterm",
+    "XTerm",
+];
+
+/// Supplies the application ID that will receive a paste.
+///
+/// The clipboard worker calls this once, after the focus handoff is ready and
+/// before it sends the chord. Implementations must never block the GTK thread
+/// and must not read window titles.
+pub trait PasteTargetSource: Send {
+    /// The active application's ID, when the session exposes it.
+    fn active_app_id(&mut self) -> Option<String>;
+}
+
+/// The chord a paste sends: a user rule, then a known terminal, then the default.
+///
+/// `type_text` is a global-only method, so it is never returned from a rule.
+pub fn paste_keys_for_app(
+    app_id: Option<&str>,
+    overrides: &[PasteKeyOverride],
+    default: ClipboardPasteKeys,
+) -> ClipboardPasteKeys {
+    let Some(app_id) = app_id.map(str::trim).filter(|app_id| !app_id.is_empty()) else {
+        return default;
+    };
+    if let Some(rule) = overrides
+        .iter()
+        .find(|rule| rule.app_id.trim().eq_ignore_ascii_case(app_id))
+    {
+        return rule.keys;
+    }
+    if TERMINAL_APP_IDS
+        .iter()
+        .any(|terminal| terminal.eq_ignore_ascii_case(app_id))
+    {
+        return ClipboardPasteKeys::CtrlShiftV;
+    }
+    default
+}
 
 /// How long the operation waits and what it sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,8 +273,8 @@ pub enum PasteStage {
     /// The window may hide now; the previous application has to take the focus.
     WaitingForFocus,
     Sending,
-    /// The paste shortcut was sent.
-    Done,
+    /// The paste shortcut was sent, with the keys that were used.
+    Done(ClipboardPasteKeys),
     /// The entry's text was typed.
     Typed,
     Abandoned(PasteAbandonReason),
@@ -225,7 +285,7 @@ impl PasteStage {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::Typed | Self::Abandoned(_) | Self::Failed(_)
+            Self::Done(_) | Self::Typed | Self::Abandoned(_) | Self::Failed(_)
         )
     }
 
@@ -236,7 +296,7 @@ impl PasteStage {
             Self::WaitingForModifiers => 2,
             Self::WaitingForFocus => 3,
             Self::Sending => 4,
-            Self::Done => 5,
+            Self::Done(_) => 5,
             Self::Abandoned(_) => 6,
             Self::Failed(_) => 7,
             Self::Typed => 8,
@@ -251,7 +311,10 @@ impl PasteStage {
             Self::WaitingForModifiers => {
                 Some("Paste: waiting for modifier keys to be released".to_owned())
             }
-            Self::Done => Some("Pasted into the previous application".to_owned()),
+            Self::Done(keys) => Some(format!(
+                "Pasted into the previous application with {}",
+                keys.label()
+            )),
             Self::Typed => Some("Typed into the previous application".to_owned()),
             Self::Abandoned(reason) => Some(reason.message().to_owned()),
             Self::Failed(failure) => Some(failure.message()),
@@ -324,6 +387,36 @@ impl PasteOperation {
 
     pub fn is_terminal(&self) -> bool {
         self.stage.is_terminal()
+    }
+
+    /// Whether this operation sends a chord rather than typing.
+    pub fn is_chord(&self) -> bool {
+        matches!(self.payload, PastePayload::Staged(_))
+    }
+
+    /// Replaces the keys the chord will send.
+    ///
+    /// The clipboard worker chooses these once, after the target application is
+    /// known and before the handoff is advanced.
+    pub fn set_keys(&mut self, keys: ClipboardPasteKeys) {
+        self.settings.keys = keys;
+    }
+
+    /// Whether the next [`Self::advance`] with this observation would deliver.
+    ///
+    /// Mirrors the handoff's two-stage transition without mutating anything, so
+    /// the caller can look up the paste target exactly once, right before the
+    /// delivery it enables.
+    pub fn delivers_on(&self, now: Instant, observation: PasteObservation) -> bool {
+        if self.stage.is_terminal() {
+            return false;
+        }
+        let mut handoff = self.handoff;
+        match handoff.advance(now, observation) {
+            HandoffStage::WaitingForModifiers | HandoffStage::Abandoned(_) => false,
+            HandoffStage::WaitingForFocus => handoff.advance(now, observation).is_ready(),
+            HandoffStage::Ready => true,
+        }
     }
 
     /// The staged selection, absent for a typed paste.
@@ -470,7 +563,7 @@ impl PasteOperation {
             Ok(true) => {
                 self.stage = PasteStage::Sending;
                 self.stage = match provider.press_keys(self.settings.keys) {
-                    Ok(()) => PasteStage::Done,
+                    Ok(()) => PasteStage::Done(self.settings.keys),
                     Err(error) => PasteStage::Failed(PasteFailure::new(
                         Some(provider.provider()),
                         error.message,
@@ -700,7 +793,7 @@ mod tests {
         let sent_at = now + Duration::from_millis(20);
         assert_eq!(
             operation.advance(sent_at, released(), true, &mut backend, &mut provider),
-            &PasteStage::Done
+            &PasteStage::Done(ClipboardPasteKeys::CtrlShiftV)
         );
         assert_eq!(provider.keys, [ClipboardPasteKeys::CtrlShiftV]);
 
@@ -712,8 +805,131 @@ mod tests {
             &mut backend,
             &mut provider,
         );
-        assert_eq!(operation.stage(), &PasteStage::Done);
+        assert_eq!(
+            operation.stage(),
+            &PasteStage::Done(ClipboardPasteKeys::CtrlShiftV)
+        );
+        assert_eq!(
+            operation.stage().message().as_deref(),
+            Some("Pasted into the previous application with Ctrl+Shift+V")
+        );
         assert_eq!(provider.keys.len(), 1);
+    }
+
+    #[test]
+    fn paste_keys_choose_a_rule_then_a_terminal_then_the_default() {
+        use kestrel_core::{ClipboardPasteKeys, PasteKeyOverride};
+
+        use super::{TERMINAL_APP_IDS, paste_keys_for_app};
+
+        let rule = PasteKeyOverride {
+            app_id: "org.example.Editor".to_owned(),
+            keys: ClipboardPasteKeys::ShiftInsert,
+        };
+        let rules = [rule];
+        assert_eq!(
+            paste_keys_for_app(
+                Some("ORG.EXAMPLE.EDITOR"),
+                &rules,
+                ClipboardPasteKeys::CtrlV
+            ),
+            ClipboardPasteKeys::ShiftInsert,
+            "a rule matches its app case-insensitively"
+        );
+        assert_eq!(
+            paste_keys_for_app(
+                Some("  org.example.Editor  "),
+                &rules,
+                ClipboardPasteKeys::CtrlV
+            ),
+            ClipboardPasteKeys::ShiftInsert,
+            "the app ID is trimmed before matching"
+        );
+        for terminal in ["kitty", "Alacritty", "gnome-terminal-server", "XTerm"] {
+            assert_eq!(
+                paste_keys_for_app(Some(terminal), &rules, ClipboardPasteKeys::CtrlV),
+                ClipboardPasteKeys::CtrlShiftV,
+                "{terminal}"
+            );
+        }
+        assert_eq!(
+            paste_keys_for_app(
+                Some("org.example.Editor"),
+                &[],
+                ClipboardPasteKeys::ShiftInsert
+            ),
+            ClipboardPasteKeys::ShiftInsert,
+            "a rule wins over the default, and a terminal without a rule beats it too"
+        );
+        assert_eq!(
+            paste_keys_for_app(
+                Some("org.example.Unknown"),
+                &rules,
+                ClipboardPasteKeys::ShiftInsert
+            ),
+            ClipboardPasteKeys::ShiftInsert,
+            "an unknown application keeps the default"
+        );
+        assert_eq!(
+            paste_keys_for_app(
+                Some("org.example.Unknown"),
+                &rules,
+                ClipboardPasteKeys::TypeText
+            ),
+            ClipboardPasteKeys::TypeText,
+            "the typed method stays the default where nothing matches"
+        );
+        for missing in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                paste_keys_for_app(missing, &rules, ClipboardPasteKeys::CtrlV),
+                ClipboardPasteKeys::CtrlV
+            );
+        }
+        assert!(
+            TERMINAL_APP_IDS
+                .iter()
+                .all(|terminal| !terminal.trim().is_empty()),
+            "every built-in terminal has an ID"
+        );
+    }
+
+    #[test]
+    fn chosen_keys_replace_the_staged_chord_before_delivery() {
+        let now = Instant::now();
+        let (mut operation, mut backend, mut provider) = staged_text("one", now);
+        operation.advance(
+            now + Duration::from_millis(10),
+            PasteObservation {
+                focus_released: false,
+                modifiers_released: true,
+            },
+            true,
+            &mut backend,
+            &mut provider,
+        );
+        assert!(
+            !operation.delivers_on(
+                now + Duration::from_millis(20),
+                PasteObservation {
+                    focus_released: false,
+                    modifiers_released: true,
+                }
+            ),
+            "the focus has not left yet"
+        );
+        operation.set_keys(ClipboardPasteKeys::ShiftInsert);
+        assert!(operation.delivers_on(now + Duration::from_millis(20), released()));
+        assert_eq!(
+            operation.advance(
+                now + Duration::from_millis(20),
+                released(),
+                true,
+                &mut backend,
+                &mut provider
+            ),
+            &PasteStage::Done(ClipboardPasteKeys::ShiftInsert)
+        );
+        assert_eq!(provider.keys, [ClipboardPasteKeys::ShiftInsert]);
     }
 
     #[test]
@@ -868,7 +1084,7 @@ mod tests {
         provider.error = None;
         assert_eq!(
             next.advance(now, released(), true, &mut backend, &mut provider),
-            &PasteStage::Done
+            &PasteStage::Done(ClipboardPasteKeys::CtrlV)
         );
         assert_eq!(provider.keys, [ClipboardPasteKeys::CtrlV]);
     }

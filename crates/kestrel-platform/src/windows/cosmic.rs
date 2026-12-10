@@ -61,6 +61,7 @@ impl Default for State {
 
 enum Request {
     Snapshot(mpsc::Sender<Result<Vec<WindowInfo>, WindowError>>),
+    ActiveAppId(mpsc::Sender<Result<Option<String>, WindowError>>),
     Activate(WindowHandle, mpsc::Sender<Result<(), WindowError>>),
     Minimize(WindowHandle, mpsc::Sender<Result<(), WindowError>>),
     Stop,
@@ -110,6 +111,18 @@ impl CosmicProvider {
                         match request {
                             Request::Snapshot(reply) => {
                                 let _ = reply.send(Ok(snapshot(state)));
+                            }
+                            Request::ActiveAppId(reply) => {
+                                let result = queue
+                                    .roundtrip(state)
+                                    .map_err(|error| {
+                                        WindowError::new(
+                                            WindowErrorKind::Disconnected,
+                                            format!("Wayland roundtrip failed: {error}"),
+                                        )
+                                    })
+                                    .map(|_| active_app_id(state));
+                                let _ = reply.send(result);
                             }
                             Request::Activate(handle, reply) => {
                                 let _ = reply.send(request_action(state, handle, true));
@@ -184,6 +197,16 @@ impl WindowProvider for CosmicProvider {
             .map_err(|_| WindowError::disconnected("COSMIC window worker stopped"))?
     }
 
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+        let (sender, receiver) = mpsc::channel();
+        self.requests
+            .send(Request::ActiveAppId(sender))
+            .map_err(|_| WindowError::disconnected("COSMIC window worker stopped"))?;
+        receiver
+            .recv()
+            .map_err(|_| WindowError::disconnected("COSMIC window worker stopped"))?
+    }
+
     fn activate(&mut self, handle: WindowHandle) -> Result<(), WindowError> {
         let (sender, receiver) = mpsc::channel();
         self.requests
@@ -219,6 +242,14 @@ fn snapshot(state: &State) -> Vec<WindowInfo> {
             minimized: entry.minimized,
         })
         .collect()
+}
+
+fn active_app_id(state: &State) -> Option<String> {
+    state
+        .entries
+        .iter()
+        .find(|entry| !entry.closed && entry.active)
+        .and_then(|entry| entry.app_id.clone())
 }
 
 fn request_action(state: &State, handle: WindowHandle, activate: bool) -> Result<(), WindowError> {
@@ -449,6 +480,33 @@ mod tests {
             minimized,
             closed,
         }
+    }
+
+    #[test]
+    fn active_app_id_returns_only_the_activated_window() {
+        let mut inactive = test_entry(true, false);
+        inactive.app_id = Some("org.example.Inactive".to_owned());
+        let mut active = test_entry(false, false);
+        active.app_id = Some("org.example.Active".to_owned());
+        active.active = true;
+        let mut closed = test_entry(false, true);
+        closed.app_id = Some("org.example.Closed".to_owned());
+        closed.active = true;
+        let state = State {
+            list: None,
+            info: None,
+            manager: None,
+            seat: None,
+            entries: vec![inactive, active, closed],
+            next: 4,
+        };
+        assert_eq!(active_app_id(&state), Some("org.example.Active".to_owned()));
+
+        let state = State {
+            entries: Vec::new(),
+            ..state
+        };
+        assert_eq!(active_app_id(&state), None, "no active window falls back");
     }
 
     #[test]

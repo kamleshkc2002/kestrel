@@ -637,6 +637,13 @@ pub enum ClipboardCommand {
     },
     /// The keystroke a paste sends.
     SetPasteKeys(ClipboardPasteKeys),
+    /// Gives one application its own paste shortcut.
+    SetPasteKeyOverride {
+        app_id: String,
+        keys: ClipboardPasteKeys,
+    },
+    /// Removes one application's paste shortcut.
+    RemovePasteKeyOverride(String),
     /// Bounded clipboard search.
     Search(String),
     /// Bounded entry preview.

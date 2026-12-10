@@ -1067,6 +1067,7 @@ impl ApplicationRuntime {
                 preview: clipboard.preview,
                 ocr_unavailable: clipboard_ocr_unavailable(),
                 paste_unavailable: self.clipboard_paste_unavailable(),
+                paste_targets_unavailable: self.clipboard_paste_targets_unavailable(),
             },
             SnippetsPresentation {
                 library: &self.snippet_library,

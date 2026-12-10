@@ -70,6 +70,11 @@ pub(super) fn build_settings_group(
         }
         SettingsPage::Clipboard => {
             tools::add_clipboard_limits_group(&group, view_model, commands, &mut filter_rows);
+            extra_groups.push(tools::add_clipboard_paste_overrides_group(
+                view_model,
+                commands,
+                &mut filter_rows,
+            ));
             extra_groups.extend(url_cleanup::url_cleanup_groups(
                 view_model,
                 commands,

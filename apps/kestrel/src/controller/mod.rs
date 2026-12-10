@@ -683,6 +683,10 @@ pub(crate) struct ApplicationController {
     targeted: Cell<TargetedPanel>,
     /// A paste waits for the window to hide and the modifiers to clear.
     paste_pending: Cell<bool>,
+    /// The last paste target the settings page shows; a paste that changes it
+    /// repaints the whole window, since targeted clipboard repaints skip the
+    /// settings groups.
+    shown_last_paste_app: RefCell<Option<String>>,
     /// One insertion observer runs at a time.
     snippet_insert_observing: Cell<bool>,
     /// Set after construction so paste polling can keep the controller alive.
@@ -867,6 +871,7 @@ impl ApplicationController {
             refreshing: Cell::new(false),
             targeted: Cell::new(TargetedPanel::Full),
             paste_pending: Cell::new(false),
+            shown_last_paste_app: RefCell::new(None),
             snippet_insert_observing: Cell::new(false),
             self_ref: RefCell::new(Weak::new()),
             monitoring: Cell::new(false),

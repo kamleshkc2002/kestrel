@@ -37,6 +37,12 @@ pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: Clipboar
         ClipboardCommand::Preview(_) => (Route::Clipboard, "kestrel-clipboard-preview"),
         ClipboardCommand::CopyImageText(_) => (Route::Targeted, "kestrel-clipboard-image-text"),
         ClipboardCommand::SetPasteKeys(_) => (Route::Full, "kestrel-clipboard-paste-keys"),
+        ClipboardCommand::SetPasteKeyOverride { .. } => {
+            (Route::Full, "kestrel-clipboard-paste-override")
+        }
+        ClipboardCommand::RemovePasteKeyOverride(_) => {
+            (Route::Full, "kestrel-clipboard-paste-override-remove")
+        }
         ClipboardCommand::SetLayout(_) => (Route::Full, "kestrel-clipboard-layout"),
         ClipboardCommand::SetLimit(_) => (Route::Full, "kestrel-clipboard-limit"),
         ClipboardCommand::SetKeepPinned { .. }
@@ -152,6 +158,66 @@ impl ControllerState {
                     candidate,
                     config_path,
                     format!("Paste method: {}", keys.label()),
+                );
+            }
+            ClipboardCommand::SetPasteKeyOverride { app_id, keys } => {
+                let app_id = app_id.trim();
+                if app_id.is_empty() {
+                    return Err("An application ID is required".to_owned());
+                }
+                if app_id.chars().count() > kestrel_core::MAX_CLIPBOARD_PASTE_APP_ID_CHARS {
+                    return Err(format!(
+                        "Application IDs are limited to {} characters",
+                        kestrel_core::MAX_CLIPBOARD_PASTE_APP_ID_CHARS
+                    ));
+                }
+                if keys == kestrel_core::ClipboardPasteKeys::TypeText {
+                    return Err("Typing the text can only be the default paste shortcut".to_owned());
+                }
+                let mut candidate = self.configuration.clone();
+                let overrides = &mut candidate.clipboard.paste_key_overrides;
+                match overrides
+                    .iter_mut()
+                    .find(|rule| rule.app_id.eq_ignore_ascii_case(app_id))
+                {
+                    Some(rule) => {
+                        rule.app_id = app_id.to_owned();
+                        rule.keys = keys;
+                    }
+                    None => {
+                        if overrides.len() >= kestrel_core::MAX_CLIPBOARD_PASTE_KEY_OVERRIDES {
+                            return Err(format!(
+                                "At most {} applications can have their own paste shortcut",
+                                kestrel_core::MAX_CLIPBOARD_PASTE_KEY_OVERRIDES
+                            ));
+                        }
+                        overrides.push(kestrel_core::PasteKeyOverride {
+                            app_id: app_id.to_owned(),
+                            keys,
+                        });
+                    }
+                }
+                return self.commit_configuration(
+                    candidate,
+                    config_path,
+                    format!("Paste shortcut for {app_id}: {}", keys.label()),
+                );
+            }
+            ClipboardCommand::RemovePasteKeyOverride(app_id) => {
+                let app_id = app_id.trim();
+                let mut candidate = self.configuration.clone();
+                let before = candidate.clipboard.paste_key_overrides.len();
+                candidate
+                    .clipboard
+                    .paste_key_overrides
+                    .retain(|rule| !rule.app_id.eq_ignore_ascii_case(app_id));
+                if before == candidate.clipboard.paste_key_overrides.len() {
+                    return Ok(format!("No paste shortcut is set for {app_id}"));
+                }
+                return self.commit_configuration(
+                    candidate,
+                    config_path,
+                    format!("Paste shortcut for {app_id} removed"),
                 );
             }
             ClipboardCommand::Search(query) => {

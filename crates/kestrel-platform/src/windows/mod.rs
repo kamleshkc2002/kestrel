@@ -130,6 +130,12 @@ pub trait WindowProvider: Send {
     fn backend(&self) -> WindowBackend;
     /// Lists currently tracked windows.
     fn windows(&mut self) -> Result<Vec<WindowInfo>, WindowError>;
+    /// Returns only the active window's application ID, never its title.
+    ///
+    /// Backends without an active-window state return `Ok(None)`. This path
+    /// exists so a caller that only needs the paste target does not enumerate
+    /// windows or read titles.
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError>;
     /// Requests activation of a window.
     fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError>;
     /// Requests minimization of a window.
@@ -298,6 +304,15 @@ mod x11 {
             .map_err(|error| WindowError::new(WindowErrorKind::Backend, error.to_string()))
     }
 
+    /// The instance part of `WM_CLASS`, which is the app ID paste rules match.
+    pub(super) fn wm_class_app_id(value: &[u8]) -> Option<String> {
+        value
+            .split(|byte| *byte == 0)
+            .next()
+            .map(|class_name| String::from_utf8_lossy(class_name).into_owned())
+            .filter(|class_name| !class_name.is_empty())
+    }
+
     impl X11Provider {
         pub fn connect() -> Result<Self, WindowError> {
             let (connection, _screen) = RustConnection::connect(None).map_err(|error| {
@@ -391,16 +406,13 @@ mod x11 {
                 .unwrap_or_default()
         }
 
+        fn app_id(&self, window: Window) -> Option<String> {
+            self.property(window, self.atoms.wm_class, AtomEnum::STRING.into())
+                .and_then(|value| wm_class_app_id(&value))
+        }
+
         fn info(&self, window: Window, active_window: Window) -> WindowInfo {
-            let app_id = self
-                .property(window, self.atoms.wm_class, AtomEnum::STRING.into())
-                .and_then(|value| {
-                    value
-                        .split(|byte| *byte == 0)
-                        .next()
-                        .map(|class_name| String::from_utf8_lossy(class_name).into_owned())
-                })
-                .filter(|class_name| !class_name.is_empty());
+            let app_id = self.app_id(window);
             let minimized = self
                 .property(window, self.atoms.state, AtomEnum::ATOM.into())
                 .map(|value| {
@@ -441,6 +453,21 @@ mod x11 {
                 .take(MAX_WINDOWS)
                 .map(|window| self.info(window, active_window))
                 .collect())
+        }
+
+        fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+            let active_window = self
+                .property(self.root, self.atoms.active, AtomEnum::WINDOW.into())
+                .and_then(|value| {
+                    value
+                        .get(..X11_WORD_BYTES)
+                        .map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                })
+                .unwrap_or(0);
+            if active_window == 0 {
+                return Ok(None);
+            }
+            Ok(self.app_id(active_window))
         }
 
         fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError> {
@@ -496,5 +523,19 @@ mod tests {
     #[test]
     fn titles_are_bounded_on_char_boundaries() {
         assert_eq!(bounded_text(&"é".repeat(300)).chars().count(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn x11_reads_only_the_wm_class_instance_for_the_app_id() {
+        assert_eq!(
+            x11::wm_class_app_id(b"kitty\0Kitty\0"),
+            Some("kitty".to_owned())
+        );
+        assert_eq!(
+            x11::wm_class_app_id(b"kestrel\0Kestrel\0"),
+            Some("kestrel".to_owned())
+        );
+        assert_eq!(x11::wm_class_app_id(b"\0Kitty\0"), None);
+        assert_eq!(x11::wm_class_app_id(b""), None);
     }
 }

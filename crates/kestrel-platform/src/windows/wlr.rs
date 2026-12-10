@@ -52,6 +52,7 @@ impl Default for Data {
 
 enum Request {
     Snapshot(mpsc::Sender<Result<Vec<WindowInfo>, WindowError>>),
+    ActiveAppId(mpsc::Sender<Result<Option<String>, WindowError>>),
     Activate(WindowHandle, mpsc::Sender<Result<(), WindowError>>),
     Minimize(WindowHandle, mpsc::Sender<Result<(), WindowError>>),
     Stop,
@@ -101,6 +102,18 @@ impl WlrProvider {
                         match request {
                             Request::Snapshot(reply) => {
                                 let _ = reply.send(Ok(snapshot(data)));
+                            }
+                            Request::ActiveAppId(reply) => {
+                                let result = queue
+                                    .roundtrip(data)
+                                    .map_err(|error| {
+                                        WindowError::new(
+                                            WindowErrorKind::Disconnected,
+                                            format!("Wayland roundtrip failed: {error}"),
+                                        )
+                                    })
+                                    .map(|_| active_app_id(data));
+                                let _ = reply.send(result);
                             }
                             Request::Activate(handle, reply) => {
                                 let _ = reply.send(request_action(data, handle, true));
@@ -166,6 +179,13 @@ fn snapshot(data: &Data) -> Vec<WindowInfo> {
         .collect()
 }
 
+fn active_app_id(data: &Data) -> Option<String> {
+    data.entries
+        .iter()
+        .find(|entry| !entry.closed && entry.active)
+        .and_then(|entry| entry.app_id.clone())
+}
+
 fn request_action(data: &Data, handle: WindowHandle, activate: bool) -> Result<(), WindowError> {
     let entry = data
         .entries
@@ -223,6 +243,16 @@ impl WindowProvider for WlrProvider {
         let (sender, receiver) = mpsc::channel();
         self.requests
             .send(Request::Snapshot(sender))
+            .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?;
+        receiver
+            .recv()
+            .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?
+    }
+
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+        let (sender, receiver) = mpsc::channel();
+        self.requests
+            .send(Request::ActiveAppId(sender))
             .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?;
         receiver
             .recv()
@@ -372,6 +402,30 @@ mod tests {
             minimized,
             closed,
         }
+    }
+
+    #[test]
+    fn active_app_id_returns_only_the_activated_window() {
+        let mut inactive = test_entry(true, false);
+        inactive.app_id = Some("org.example.Inactive".to_owned());
+        let mut active = test_entry(false, false);
+        active.app_id = Some("org.example.Active".to_owned());
+        active.active = true;
+        let mut closed = test_entry(false, true);
+        closed.app_id = Some("org.example.Closed".to_owned());
+        closed.active = true;
+        let data = Data {
+            manager: None,
+            seat: None,
+            entries: vec![inactive, active, closed],
+            next: 4,
+        };
+        assert_eq!(active_app_id(&data), Some("org.example.Active".to_owned()));
+        let data = Data {
+            entries: Vec::new(),
+            ..data
+        };
+        assert_eq!(active_app_id(&data), None, "no active window falls back");
     }
 
     #[test]

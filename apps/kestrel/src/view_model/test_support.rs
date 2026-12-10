@@ -127,6 +127,7 @@ pub(crate) fn clipboard_snapshot() -> ClipboardSnapshot {
         temporary_writes: kestrel_services::clipboard::TemporaryWriteState::Detected,
         skipped_temporary_writes: 0,
         paste: None,
+        last_paste_app_id: None,
         paste_unavailable: None,
         items: vec![
             ClipboardItemMetadata {

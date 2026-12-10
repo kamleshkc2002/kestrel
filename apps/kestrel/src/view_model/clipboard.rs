@@ -14,6 +14,8 @@ pub(crate) struct ClipboardPresentation<'a> {
     pub ocr_unavailable: Option<String>,
     /// Why pasting cannot send a keystroke, with a remedy.
     pub paste_unavailable: Option<String>,
+    /// Why the active application cannot be detected here, when known.
+    pub paste_targets_unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,10 @@ pub struct ClipboardViewModel {
     pub ocr_unavailable: Option<String>,
     /// Why pasting cannot send a keystroke, with a remedy.
     pub paste_unavailable: Option<String>,
+    /// Why the active application cannot be detected here, when known.
+    pub paste_targets_unavailable: Option<String>,
+    /// The app ID of the last successful chord paste, in memory only.
+    pub last_pasted_into: Option<String>,
     /// State and bounds of the encrypted pin store.
     pub pin_store: ClipboardPinStoreViewModel,
 }
@@ -127,7 +133,7 @@ pub(crate) fn match_ranges(text: &str, needle: &str) -> Vec<(usize, usize)> {
 }
 
 /// Editable policy values plus the bounds the controls must enforce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardPolicyViewModel {
     pub max_items: u32,
     pub max_item_bytes: u32,
@@ -137,8 +143,10 @@ pub struct ClipboardPolicyViewModel {
     pub clear_seconds: u64,
     pub filter_sensitive: bool,
     pub paste_plain_text: bool,
-    /// How a paste reaches the previous application.
+    /// How a paste reaches the previous application by default.
     pub paste_keys: kestrel_core::ClipboardPasteKeys,
+    /// Per-application paste shortcuts, matched case-insensitively.
+    pub paste_key_overrides: Vec<kestrel_core::PasteKeyOverride>,
     /// The second opt-in for keeping pinned text across restarts.
     pub keep_pinned: bool,
     /// How long a saved pin is kept.
@@ -183,6 +191,7 @@ impl ClipboardViewModel {
             filter_sensitive: configuration.filter_sensitive,
             paste_plain_text: configuration.paste_plain_text,
             paste_keys: configuration.paste_keys,
+            paste_key_overrides: configuration.paste_key_overrides.clone(),
             keep_pinned: configuration.keep_pinned,
             pinned_max_age_days: configuration.pinned_max_age_days,
             bounds,
@@ -220,6 +229,11 @@ impl ClipboardViewModel {
                 layout: configuration.history_layout,
                 ocr_unavailable: presentation.ocr_unavailable,
                 paste_unavailable: presentation.paste_unavailable,
+                paste_targets_unavailable: presentation.paste_targets_unavailable,
+                last_pasted_into: presentation
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.last_paste_app_id.clone()),
                 pin_store,
             };
         };
@@ -271,6 +285,8 @@ impl ClipboardViewModel {
             layout: configuration.history_layout,
             ocr_unavailable: presentation.ocr_unavailable,
             paste_unavailable: presentation.paste_unavailable,
+            paste_targets_unavailable: presentation.paste_targets_unavailable,
+            last_pasted_into: snapshot.last_paste_app_id.clone(),
             pin_store,
         }
     }
@@ -554,6 +570,40 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_presentation_carries_the_last_target_and_paste_rules() {
+        let mut configuration = ApplicationConfiguration::default();
+        configuration.clipboard.paste_key_overrides = vec![kestrel_core::PasteKeyOverride {
+            app_id: "org.example.Editor".to_owned(),
+            keys: kestrel_core::ClipboardPasteKeys::ShiftInsert,
+        }];
+        let mut snapshot = clipboard_snapshot();
+        snapshot.last_paste_app_id = Some("kitty".to_owned());
+        let clipboard = ClipboardViewModel::from_presentation(
+            &configuration.clipboard,
+            ClipboardPresentation {
+                snapshot: Some(snapshot),
+                running: true,
+                search_query: "",
+                matches: &[],
+                preview: None,
+                ocr_unavailable: None,
+                paste_unavailable: None,
+                paste_targets_unavailable: Some("no window list here".to_owned()),
+            },
+        );
+
+        assert_eq!(clipboard.last_pasted_into.as_deref(), Some("kitty"));
+        assert_eq!(
+            clipboard.policy.paste_key_overrides,
+            configuration.clipboard.paste_key_overrides
+        );
+        assert_eq!(
+            clipboard.paste_targets_unavailable.as_deref(),
+            Some("no window list here")
+        );
+    }
+
+    #[test]
     fn a_sandboxed_pin_store_cannot_be_enabled() {
         use kestrel_services::clipboard::{PinStoreState, PinStoreStatus};
 
@@ -649,6 +699,7 @@ mod tests {
                 preview: None,
                 ocr_unavailable: None,
                 paste_unavailable: None,
+                paste_targets_unavailable: None,
             },
         );
 
@@ -687,6 +738,7 @@ mod tests {
                 preview: None,
                 ocr_unavailable: None,
                 paste_unavailable: None,
+                paste_targets_unavailable: None,
             },
         );
 
@@ -723,6 +775,7 @@ mod tests {
                 preview: Some(&preview),
                 ocr_unavailable: None,
                 paste_unavailable: None,
+                paste_targets_unavailable: None,
             },
         );
 
