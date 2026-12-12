@@ -55,6 +55,17 @@ pub struct ClipboardPinStoreViewModel {
     pub unavailable: Option<String>,
 }
 
+impl ClipboardPinStoreViewModel {
+    /// Whether the saved-pins rows would show anything different: the status
+    /// text, the remedy, or the delete and reset controls.
+    pub fn saved_pin_rows_changed(&self, rendered: &Self) -> bool {
+        self.status != rendered.status
+            || self.remedy != rendered.remedy
+            || self.needs_reset != rendered.needs_reset
+            || self.can_delete != rendered.can_delete
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardItemViewModel {
     pub id: u64,
@@ -573,6 +584,37 @@ mod tests {
         assert!(!pin_store.needs_reset);
         assert!(!pin_store.can_delete);
         assert!(pin_store.remedy.is_none());
+
+        // A background save that finishes with the same counts shows the same
+        // rows; a later failure changes them and adds its remedy.
+        let saving = clipboard_pin_store(
+            &configuration,
+            true,
+            Some(&PinStoreStatus::saved(PinStoreState::Saving, 3, 4096)),
+            false,
+        );
+        let saved = clipboard_pin_store(
+            &configuration,
+            true,
+            Some(&PinStoreStatus::saved(PinStoreState::Saved, 3, 4096)),
+            false,
+        );
+        assert!(!saved.saved_pin_rows_changed(&saving));
+        // Saving the first pin changes the count the row shows.
+        let empty = clipboard_pin_store(
+            &configuration,
+            true,
+            Some(&PinStoreStatus::saved(PinStoreState::Saved, 0, 0)),
+            false,
+        );
+        assert!(saved.saved_pin_rows_changed(&empty));
+        let failed = clipboard_pin_store(
+            &configuration,
+            true,
+            Some(&PinStoreStatus::saved(PinStoreState::Failed, 3, 4096)),
+            false,
+        );
+        assert!(failed.saved_pin_rows_changed(&saved));
     }
 
     #[test]

@@ -5,13 +5,46 @@ use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, accessible::Property};
 use kestrel::{ApplicationCommand, ApplicationViewModel};
+use std::cell::RefCell;
+
+/// The saved-pins rows, refreshed from the clipboard tick without rebuilding
+/// the page.
+pub(crate) struct SavedPinRows {
+    saved: adw::ActionRow,
+    remedy: adw::ActionRow,
+    delete: gtk::Button,
+    reset: gtk::Button,
+    /// The store as these rows last rendered it.
+    rendered: RefCell<kestrel::ClipboardPinStoreViewModel>,
+}
+
+impl SavedPinRows {
+    /// Follows the store, touching the widgets only when what they show changes.
+    pub(crate) fn update(&self, pin_store: &kestrel::ClipboardPinStoreViewModel) {
+        let unchanged = {
+            let rendered = self.rendered.borrow();
+            !pin_store.saved_pin_rows_changed(&rendered)
+        };
+        if unchanged {
+            return;
+        }
+        self.saved.set_subtitle(&pin_store.status);
+        if let Some(remedy) = &pin_store.remedy {
+            self.remedy.set_subtitle(remedy);
+        }
+        self.remedy.set_visible(pin_store.remedy.is_some());
+        self.delete.set_sensitive(pin_store.can_delete);
+        self.reset.set_visible(pin_store.needs_reset);
+        *self.rendered.borrow_mut() = pin_store.clone();
+    }
+}
 
 pub(super) fn add_clipboard_limits_group(
     group: &adw::PreferencesGroup,
     view_model: &ApplicationViewModel,
     commands: &Sender<ApplicationCommand>,
     filter_rows: &mut Vec<(gtk::Widget, String)>,
-) {
+) -> SavedPinRows {
     let clipboard = &view_model.clipboard;
     let clipboard_group = adw::PreferencesGroup::builder()
         .title("Clipboard settings")
@@ -210,16 +243,17 @@ pub(super) fn add_clipboard_limits_group(
     saved.update_property(&[Property::Label("Saved pinned clipboard entries")]);
     clipboard_group.add(&saved);
 
-    if let Some(remedy) = &clipboard.pin_store.remedy {
-        let remedy_row = plain_row()
-            .title("Saved pins need attention")
-            .subtitle(remedy)
-            .subtitle_lines(0)
-            .sensitive(false)
-            .build();
-        remedy_row.update_property(&[Property::Label("Saved pins need attention")]);
-        clipboard_group.add(&remedy_row);
-    }
+    // The remedy row stays in the group and only its visibility changes, so a
+    // background failure never has to insert a row into the group's list.
+    let remedy_row = plain_row()
+        .title("Saved pins need attention")
+        .subtitle(clipboard.pin_store.remedy.as_deref().unwrap_or_default())
+        .subtitle_lines(0)
+        .sensitive(false)
+        .build();
+    remedy_row.set_visible(clipboard.pin_store.remedy.is_some());
+    remedy_row.update_property(&[Property::Label("Saved pins need attention")]);
+    clipboard_group.add(&remedy_row);
 
     let pin_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     pin_actions.set_valign(Align::Center);
@@ -236,17 +270,17 @@ pub(super) fn add_clipboard_limits_group(
         confirm_delete_saved_pins(button, &sender, &pin_store);
     });
     pin_actions.append(&delete_pins);
-    if clipboard.pin_store.needs_reset {
-        let reset = gtk::Button::with_label("Reset saved pins…");
-        reset.set_valign(Align::Center);
-        reset.add_css_class("destructive-action");
-        reset.update_property(&[Property::Label("Reset saved pins")]);
-        let sender = commands.clone();
-        reset.connect_clicked(move |button| {
-            ask_reset_saved_pins(button, &sender);
-        });
-        pin_actions.append(&reset);
-    }
+    // Reset is always present and only shown for a store that needs it.
+    let reset = gtk::Button::with_label("Reset saved pins…");
+    reset.set_valign(Align::Center);
+    reset.add_css_class("destructive-action");
+    reset.set_visible(clipboard.pin_store.needs_reset);
+    reset.update_property(&[Property::Label("Reset saved pins")]);
+    let sender = commands.clone();
+    reset.connect_clicked(move |button| {
+        ask_reset_saved_pins(button, &sender);
+    });
+    pin_actions.append(&reset);
     let pin_actions_row = stacked_row(
         "Saved-pin store",
         "Deleting the saved pins never removes pinned entries from this session.",
@@ -422,6 +456,13 @@ pub(super) fn add_clipboard_limits_group(
             .to_owned(),
     ));
     group.add(&clipboard_group);
+    SavedPinRows {
+        saved,
+        remedy: remedy_row,
+        delete: delete_pins,
+        reset,
+        rendered: RefCell::new(clipboard.pin_store.clone()),
+    }
 }
 
 /// The default shortcut's subtitle, including the selected method's detail.
