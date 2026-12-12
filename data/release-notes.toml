@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "global.shortcuts"
+text = "Copy command on the Shortcuts page starts this installation itself — the AppImage, the Flatpak app, or the running development build — with the path quoted for a desktop shortcut."
+
+[[change]]
 feature = "clipboard.history"
 text = "Resetting saved pins that could not be read clears the warning and saves new pins again."
 

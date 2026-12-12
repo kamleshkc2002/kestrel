@@ -31,6 +31,7 @@ pub(crate) fn test_shortcuts_presentation() -> ShortcutsPresentation<'static> {
         running: false,
         configured: &[],
         skipped: &[],
+        command_program: "kestrel",
     }
 }
 

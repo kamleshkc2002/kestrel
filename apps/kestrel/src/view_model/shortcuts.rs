@@ -10,6 +10,8 @@ pub(crate) struct ShortcutsPresentation<'a> {
     pub configured: &'a [kestrel_core::ShortcutBinding],
     /// Configured commands that are unknown to this build.
     pub skipped: &'a [String],
+    /// The program that starts this installation, quoted for a shell.
+    pub command_program: &'a str,
 }
 
 /// Where desktops keep custom shortcuts, for when Kestrel cannot register keys.
@@ -162,7 +164,10 @@ impl ShortcutsViewModel {
                     trigger,
                     state,
                     active,
-                    copy_command: format!("kestrel --command {}", binding.command),
+                    copy_command: format!(
+                        "{} --command {}",
+                        presentation.command_program, binding.command
+                    ),
                 }
             })
             .collect();
@@ -259,6 +264,7 @@ mod tests {
             running: true,
             configured: &configured,
             skipped: &["window.explode".to_owned()],
+            command_program: "kestrel",
         });
 
         assert!(view.status.contains("X11 key grabs"));
@@ -313,6 +319,7 @@ mod tests {
             running: false,
             configured: &configured,
             skipped: &[],
+            command_program: "kestrel",
         });
 
         assert!(view.desktop_steps.is_some());
@@ -340,6 +347,7 @@ mod tests {
             running: false,
             configured: &configured,
             skipped: &[],
+            command_program: "/opt/Kestrel/kestrel",
         });
 
         assert!(
@@ -355,8 +363,14 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("Super+Alt+V", "kestrel --command clipboard.quick-paste"),
-                ("Ctrl+Shift+F12", "kestrel --command window.show"),
+                (
+                    "Super+Alt+V",
+                    "/opt/Kestrel/kestrel --command clipboard.quick-paste"
+                ),
+                (
+                    "Ctrl+Shift+F12",
+                    "/opt/Kestrel/kestrel --command window.show"
+                ),
             ]
         );
         let choices = view
@@ -377,6 +391,7 @@ mod tests {
             running: true,
             configured: &full,
             skipped: &[],
+            command_program: "kestrel",
         });
         assert!(view.choices.is_empty(), "a full list offers nothing to add");
     }
