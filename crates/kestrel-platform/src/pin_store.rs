@@ -1,9 +1,11 @@
 //! Encrypted, atomic storage for pinned clipboard text.
 //!
-//! The file is a magic and version header, a fresh nonce, and the
-//! XChaCha20-Poly1305 ciphertext of length-prefixed records. Plaintext buffers are
-//! zeroized after use, and any truncated, corrupt, re-keyed, or unknown
-//! version is reported without exposing partial content.
+//! The native file is a magic and version header, a fresh nonce, and the
+//! XChaCha20-Poly1305 ciphertext of length-prefixed records. The sandboxed
+//! format adds a fresh salt to the header, from which the key source derives
+//! the key. Plaintext buffers are zeroized after use, and any truncated,
+//! corrupt, re-keyed, or unknown version is reported without exposing partial
+//! content.
 
 use std::{
     fmt,
@@ -27,7 +29,11 @@ pub const PIN_FILE_NAME: &str = "clipboard-pins.bin";
 
 const MAGIC: &[u8; 8] = b"KSTRLPIN";
 const FORMAT_VERSION: u8 = 1;
+const SALTED_FORMAT_VERSION: u8 = 2;
+/// The salt a salted file's key is derived with.
+pub const PIN_SALT_BYTES: usize = 32;
 const HEADER_LEN: usize = MAGIC.len() + 1;
+const SALTED_HEADER_LEN: usize = HEADER_LEN + PIN_SALT_BYTES;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 /// Refused before reading, so a planted file cannot exhaust memory.
@@ -111,8 +117,62 @@ impl fmt::Display for PinStoreError {
 
 impl std::error::Error for PinStoreError {}
 
-/// Reads saved pins; a missing file is `None`.
-pub fn read_pins(path: &Path, key: &PinKey) -> Result<Option<Vec<SavedPin>>, PinStoreError> {
+/// How a pin file's key is obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinFileFormat {
+    /// The key is stored outside the file, as in version 1.
+    Native,
+    /// The header carries a salt the key is derived with, as in version 2.
+    Salted,
+}
+
+/// An opened pin file whose header has been read but whose ciphertext is
+/// still encrypted.
+pub struct OpenedPins {
+    bytes: Vec<u8>,
+    format: PinFileFormat,
+    salt: Option<[u8; PIN_SALT_BYTES]>,
+}
+
+impl OpenedPins {
+    /// The format recorded in the header.
+    pub fn format(&self) -> PinFileFormat {
+        self.format
+    }
+
+    /// The header salt of a salted file.
+    pub fn salt(&self) -> Option<&[u8; PIN_SALT_BYTES]> {
+        self.salt.as_ref()
+    }
+
+    /// Decrypts and decodes the records with `key`.
+    pub fn decrypt(self, key: &PinKey) -> Result<Vec<SavedPin>, PinStoreError> {
+        let header_len = match self.format {
+            PinFileFormat::Native => HEADER_LEN,
+            PinFileFormat::Salted => SALTED_HEADER_LEN,
+        };
+        let (header, rest) = self.bytes.split_at(header_len);
+        let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
+        let nonce = <&XNonce>::try_from(nonce).map_err(|_| PinStoreError::Unreadable)?;
+        let cipher = XChaCha20Poly1305::new_from_slice(key.expose())
+            .map_err(|_| PinStoreError::Unreadable)?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: header,
+                    },
+                )
+                .map_err(|_| PinStoreError::Unreadable)?,
+        );
+        decode_records(&plaintext)
+    }
+}
+
+/// Reads saved pins and their header; a missing file is `None`.
+pub fn open_pins(path: &Path) -> Result<Option<OpenedPins>, PinStoreError> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -122,12 +182,20 @@ pub fn read_pins(path: &Path, key: &PinKey) -> Result<Option<Vec<SavedPin>>, Pin
         return Err(PinStoreError::Unreadable);
     }
     let bytes = fs::read(path).map_err(|_| PinStoreError::Io)?;
-    decode(key, &bytes).map(Some)
+    parse(bytes).map(Some)
 }
 
 /// Encrypts and atomically replaces the file; returns its byte length.
-pub fn write_pins(path: &Path, key: &PinKey, pins: &[SavedPin]) -> Result<usize, PinStoreError> {
-    let encoded = encode(key, pins)?;
+///
+/// `salt` selects the salted format; `None` keeps the native version-1
+/// format that earlier releases read.
+pub fn write_pins(
+    path: &Path,
+    key: &PinKey,
+    salt: Option<[u8; PIN_SALT_BYTES]>,
+    pins: &[SavedPin],
+) -> Result<usize, PinStoreError> {
+    let encoded = encode(key, salt, pins)?;
     write_private_atomic(path, &encoded).map_err(|_| PinStoreError::Io)?;
     Ok(encoded.len())
 }
@@ -156,7 +224,11 @@ pub fn pins_file_present(path: &Path) -> bool {
 }
 
 /// Encrypts `pins` into complete file contents.
-fn encode(key: &PinKey, pins: &[SavedPin]) -> Result<Zeroizing<Vec<u8>>, PinStoreError> {
+fn encode(
+    key: &PinKey,
+    salt: Option<[u8; PIN_SALT_BYTES]>,
+    pins: &[SavedPin],
+) -> Result<Zeroizing<Vec<u8>>, PinStoreError> {
     let count = u32::try_from(pins.len()).map_err(|_| PinStoreError::Unreadable)?;
     let capacity = pins.iter().try_fold(COUNT_LEN, |total, pin| {
         total
@@ -173,9 +245,19 @@ fn encode(key: &PinKey, pins: &[SavedPin]) -> Result<Zeroizing<Vec<u8>>, PinStor
         plaintext.extend_from_slice(&length.to_le_bytes());
         plaintext.extend_from_slice(pin.text().as_bytes());
     }
-    let mut header = [0u8; HEADER_LEN];
+    let header_len = match salt {
+        Some(_) => SALTED_HEADER_LEN,
+        None => HEADER_LEN,
+    };
+    let mut header = vec![0u8; header_len];
     header[..MAGIC.len()].copy_from_slice(MAGIC);
-    header[MAGIC.len()] = FORMAT_VERSION;
+    header[MAGIC.len()] = match salt {
+        Some(_) => SALTED_FORMAT_VERSION,
+        None => FORMAT_VERSION,
+    };
+    if let Some(salt) = salt {
+        header[HEADER_LEN..].copy_from_slice(&salt);
+    }
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| PinStoreError::Entropy)?;
     let cipher =
@@ -190,7 +272,7 @@ fn encode(key: &PinKey, pins: &[SavedPin]) -> Result<Zeroizing<Vec<u8>>, PinStor
         )
         .map_err(|_| PinStoreError::Entropy)?;
     let mut encoded = Zeroizing::new(Vec::with_capacity(
-        HEADER_LEN + NONCE_LEN + ciphertext.len(),
+        header_len + NONCE_LEN + ciphertext.len(),
     ));
     encoded.extend_from_slice(&header);
     encoded.extend_from_slice(&nonce);
@@ -198,34 +280,31 @@ fn encode(key: &PinKey, pins: &[SavedPin]) -> Result<Zeroizing<Vec<u8>>, PinStor
     Ok(encoded)
 }
 
-/// Decrypts and decodes complete file contents.
-fn decode(key: &PinKey, bytes: &[u8]) -> Result<Vec<SavedPin>, PinStoreError> {
+/// Reads the header of complete file contents.
+fn parse(bytes: Vec<u8>) -> Result<OpenedPins, PinStoreError> {
     if bytes.len() < HEADER_LEN + NONCE_LEN + TAG_LEN {
         return Err(PinStoreError::Unreadable);
     }
-    let (header, rest) = bytes.split_at(HEADER_LEN);
-    if &header[..MAGIC.len()] != MAGIC {
+    if bytes[..MAGIC.len()] != *MAGIC {
         return Err(PinStoreError::Unreadable);
     }
-    if header[MAGIC.len()] != FORMAT_VERSION {
-        return Err(PinStoreError::UnsupportedVersion);
-    }
-    let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
-    let nonce = <&XNonce>::try_from(nonce).map_err(|_| PinStoreError::Unreadable)?;
-    let cipher =
-        XChaCha20Poly1305::new_from_slice(key.expose()).map_err(|_| PinStoreError::Unreadable)?;
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: header,
-                },
-            )
-            .map_err(|_| PinStoreError::Unreadable)?,
-    );
-    decode_records(&plaintext)
+    let (format, salt) = match bytes[MAGIC.len()] {
+        FORMAT_VERSION => (PinFileFormat::Native, None),
+        SALTED_FORMAT_VERSION => {
+            if bytes.len() < SALTED_HEADER_LEN + NONCE_LEN + TAG_LEN {
+                return Err(PinStoreError::Unreadable);
+            }
+            let mut salt = [0u8; PIN_SALT_BYTES];
+            salt.copy_from_slice(&bytes[HEADER_LEN..SALTED_HEADER_LEN]);
+            (PinFileFormat::Salted, Some(salt))
+        }
+        _ => return Err(PinStoreError::UnsupportedVersion),
+    };
+    Ok(OpenedPins {
+        bytes,
+        format,
+        salt,
+    })
 }
 
 /// Parses the plaintext payload; any inconsistency is `Unreadable`.
@@ -319,13 +398,17 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     use super::{
-        PinStoreError, SavedPin, decode, decode_records, delete_pins, encode, pins_file_present,
-        read_pins, write_pins,
+        PIN_SALT_BYTES, PinFileFormat, PinStoreError, SavedPin, decode_records, delete_pins,
+        encode, open_pins, parse, pins_file_present, write_pins,
     };
     use crate::secret_service::{PIN_KEY_BYTES, PinKey};
 
     fn key(byte: u8) -> PinKey {
         PinKey::from_bytes(&[byte; PIN_KEY_BYTES]).expect("exact length")
+    }
+
+    fn decode(key: &PinKey, bytes: &[u8]) -> Result<Vec<SavedPin>, PinStoreError> {
+        parse(bytes.to_vec())?.decrypt(key)
     }
 
     fn pins() -> Vec<SavedPin> {
@@ -343,14 +426,18 @@ mod tests {
     #[test]
     fn encoded_pins_round_trip_and_leave_no_plaintext() {
         let key = key(3);
-        let encoded = encode(&key, &pins()).expect("encryption succeeds");
+        let encoded = encode(&key, None, &pins()).expect("encryption succeeds");
         assert!(encoded.starts_with(b"KSTRLPIN"));
+        assert_eq!(encoded[8], super::FORMAT_VERSION);
         assert!(
             !encoded
                 .windows(b"first secret".len())
                 .any(|window| window == b"first secret")
         );
-        let decoded = decode(&key, &encoded).expect("decryption succeeds");
+        let opened = parse(encoded.to_vec()).expect("header parses");
+        assert_eq!(opened.format(), PinFileFormat::Native);
+        assert!(opened.salt().is_none());
+        let decoded = opened.decrypt(&key).expect("decryption succeeds");
         let original = pins();
         assert_eq!(decoded.len(), original.len());
         for (decoded, original) in decoded.iter().zip(&original) {
@@ -358,6 +445,42 @@ mod tests {
             assert_eq!(decoded.pinned_at_unix(), original.pinned_at_unix());
         }
         assert_eq!(format!("{:?}", decoded[0]), "SavedPin(..)");
+    }
+
+    #[test]
+    fn salted_files_carry_and_authenticate_their_salt() {
+        let salt = [7u8; PIN_SALT_BYTES];
+        let encoded = encode(&key(3), Some(salt), &pins()).expect("encryption succeeds");
+        assert_eq!(encoded[super::MAGIC.len()], super::SALTED_FORMAT_VERSION);
+        assert_eq!(
+            &encoded[super::MAGIC.len() + 1..super::MAGIC.len() + 1 + PIN_SALT_BYTES],
+            &salt
+        );
+
+        let opened = parse(encoded.to_vec()).expect("header parses");
+        assert_eq!(opened.format(), PinFileFormat::Salted);
+        assert_eq!(opened.salt(), Some(&salt));
+        let decoded = opened.decrypt(&key(3)).expect("decryption succeeds");
+        assert_eq!(decoded.len(), pins().len());
+
+        let mut tampered = encoded.clone();
+        tampered[super::MAGIC.len() + 1] ^= 1;
+        assert_eq!(
+            parse(tampered.to_vec())
+                .expect("header parses")
+                .decrypt(&key(3))
+                .err(),
+            Some(PinStoreError::Unreadable),
+            "the salt is authenticated with the ciphertext"
+        );
+        assert_eq!(
+            parse(encoded.to_vec())
+                .expect("header parses")
+                .decrypt(&key(4))
+                .err(),
+            Some(PinStoreError::Unreadable),
+            "another key cannot open the file"
+        );
     }
 
     #[test]
@@ -383,7 +506,7 @@ mod tests {
 
     #[test]
     fn a_wrong_key_truncated_file_or_unknown_version_is_unreadable() {
-        let encoded = encode(&key(3), &pins()).expect("encryption succeeds");
+        let encoded = encode(&key(3), None, &pins()).expect("encryption succeeds");
         assert_eq!(
             decode(&key(4), &encoded).err(),
             Some(PinStoreError::Unreadable)
@@ -443,7 +566,7 @@ mod tests {
     fn writes_are_private_atomic_and_deletable() {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(super::PIN_FILE_NAME);
-        let written = write_pins(&path, &key(5), &pins()).expect("write succeeds");
+        let written = write_pins(&path, &key(5), None, &pins()).expect("write succeeds");
         assert!(written > 0);
         assert!(pins_file_present(&path));
         assert_eq!(
@@ -461,22 +584,24 @@ mod tests {
             & 0o777;
         assert_eq!(parent_mode, super::DIRECTORY_MODE);
 
-        let loaded = read_pins(&path, &key(5))
+        let loaded = open_pins(&path)
             .expect("read succeeds")
-            .expect("file exists");
+            .expect("file exists")
+            .decrypt(&key(5))
+            .expect("decrypt succeeds");
         assert_eq!(loaded[0].text(), "first secret");
 
         assert_eq!(delete_pins(&path), Ok(true));
         assert!(!pins_file_present(&path));
         assert_eq!(delete_pins(&path), Ok(false));
-        assert!(read_pins(&path, &key(5)).expect("read succeeds").is_none());
+        assert!(open_pins(&path).expect("read succeeds").is_none());
     }
 
     #[test]
     fn no_temporary_files_remain_after_a_write() {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(super::PIN_FILE_NAME);
-        write_pins(&path, &key(6), &pins()).expect("write succeeds");
+        write_pins(&path, &key(6), None, &pins()).expect("write succeeds");
         let names = fs::read_dir(directory.path())
             .expect("directory lists")
             .filter_map(Result::ok)

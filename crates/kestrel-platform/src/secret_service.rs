@@ -1,21 +1,39 @@
-//! Encryption-key storage in the desktop Secret Service.
+//! Encryption-key sources for the clipboard pin store.
 //!
-//! The key is a Secret Service item in the default collection, found by
-//! `application` and `purpose` attributes. The service is asked to unlock or
-//! create nothing: a missing or locked keyring is a typed state the caller
-//! turns into a memory-only fallback with a remedy.
+//! Native builds keep the key as a Secret Service item in the default
+//! collection, found by `application` and `purpose` attributes; the service is
+//! asked to unlock or create nothing, and a missing or locked keyring is a
+//! typed state the caller turns into a memory-only fallback with a remedy.
+//! Sandboxed builds derive a key per file salt from the Secret portal's
+//! per-application secret instead, because the sandbox has no keyring access.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use hkdf::Hkdf;
+use sha2::Sha256;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zeroize::Zeroizing;
+
+use crate::capture::portal::{Response as PortalResponse, send_request};
+use crate::capture::portal::{request_path, token_suffix};
+use crate::pin_store::{PIN_SALT_BYTES, PinFileFormat};
+use crate::portal_identity::{PORTAL_BUS, PORTAL_PATH};
 
 pub const PIN_KEY_BYTES: usize = 32;
 /// Secret Service attribute naming this application's items.
 pub const KEY_ATTRIBUTE_APPLICATION: &str = kestrel_core::APPLICATION_ID;
 /// Secret Service attribute naming what the item is for.
 pub const KEY_ATTRIBUTE_PURPOSE: &str = "clipboard-store";
+/// HKDF info label binding the derived key to this purpose.
+const PIN_KEY_INFO: &[u8] = b"kestrel clipboard pins v2";
+/// A portal secret is a few dozen bytes; anything larger is not one.
+const MAX_SECRET_BYTES: usize = 1024;
+const SECRET_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SERVICE: &str = "org.freedesktop.secrets";
 const SERVICE_PATH: &str = "/org/freedesktop/secrets";
@@ -86,13 +104,38 @@ impl fmt::Debug for PinKey {
     }
 }
 
+/// Derives a pin key from a source secret and a file salt with HKDF-SHA-256.
+///
+/// The secret is the portal's per-application secret in a sandbox. The label
+/// keeps the output bound to this purpose, so the same secret derives other
+/// keys for other uses.
+pub fn derive_key(secret: &[u8], salt: &[u8; PIN_SALT_BYTES]) -> Result<PinKey, PinKeyError> {
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), secret);
+    let mut key = Zeroizing::new([0u8; PIN_KEY_BYTES]);
+    hkdf.expand(PIN_KEY_INFO, &mut key[..])
+        .map_err(|_| PinKeyError::Failed)?;
+    PinKey::from_bytes(&key[..]).ok_or(PinKeyError::Failed)
+}
+
 /// Key storage the clipboard persistence layer depends on.
+///
+/// A store that derives its key from a per-file salt reports the salted file
+/// format; a store that keeps one key reports the native format.
 pub trait PinKeyStore: Send + Sync {
-    /// The stored key, or `None` when no item exists yet.
-    fn get(&self) -> Result<Option<PinKey>, PinKeyError>;
-    /// Stores a fresh key; replaces an existing item for this purpose.
-    fn create(&self) -> Result<PinKey, PinKeyError>;
-    /// Removes the item; `Ok(false)` when it was already absent.
+    /// The file format keys from this store belong to.
+    fn format(&self) -> PinFileFormat;
+
+    /// The key for an existing file with `salt`, or `None` when no key
+    /// exists yet.
+    fn key_for(&self, salt: Option<&[u8; PIN_SALT_BYTES]>) -> Result<Option<PinKey>, PinKeyError>;
+
+    /// A key for a new file and, in the salted format, its fresh header salt.
+    fn new_file_key(&self) -> Result<(PinKey, Option<[u8; PIN_SALT_BYTES]>), PinKeyError>;
+
+    /// Whether [`Self::delete`] can remove the store's key material.
+    fn key_deletable(&self) -> bool;
+
+    /// Removes the key material; `Ok(false)` when nothing was removed.
     fn delete(&self) -> Result<bool, PinKeyError>;
 }
 
@@ -232,8 +275,8 @@ impl SecretServiceKeyStore {
     }
 }
 
-impl PinKeyStore for SecretServiceKeyStore {
-    fn get(&self) -> Result<Option<PinKey>, PinKeyError> {
+impl SecretServiceKeyStore {
+    fn stored_key(&self) -> Result<Option<PinKey>, PinKeyError> {
         let (unlocked, locked) = self.search()?;
         if unlocked.is_empty() {
             return if locked.is_empty() {
@@ -268,7 +311,7 @@ impl PinKeyStore for SecretServiceKeyStore {
         })
     }
 
-    fn create(&self) -> Result<PinKey, PinKeyError> {
+    fn generate_key(&self) -> Result<PinKey, PinKeyError> {
         let key = PinKey::generate()?;
         let collection_path = self.default_collection()?;
         self.with_session(|session| {
@@ -305,7 +348,7 @@ impl PinKeyStore for SecretServiceKeyStore {
         })
     }
 
-    fn delete(&self) -> Result<bool, PinKeyError> {
+    fn remove_key(&self) -> Result<bool, PinKeyError> {
         let (unlocked, locked) = self.search()?;
         if unlocked.is_empty() {
             return if locked.is_empty() {
@@ -339,6 +382,214 @@ impl PinKeyStore for SecretServiceKeyStore {
     }
 }
 
+impl PinKeyStore for SecretServiceKeyStore {
+    fn format(&self) -> PinFileFormat {
+        PinFileFormat::Native
+    }
+
+    fn key_for(&self, _salt: Option<&[u8; PIN_SALT_BYTES]>) -> Result<Option<PinKey>, PinKeyError> {
+        self.stored_key()
+    }
+
+    fn new_file_key(&self) -> Result<(PinKey, Option<[u8; PIN_SALT_BYTES]>), PinKeyError> {
+        let key = match self.stored_key()? {
+            Some(key) => key,
+            None => self.generate_key()?,
+        };
+        Ok((key, None))
+    }
+
+    fn key_deletable(&self) -> bool {
+        true
+    }
+
+    fn delete(&self) -> Result<bool, PinKeyError> {
+        self.remove_key()
+    }
+}
+
+const SECRET_INTERFACE: &str = "org.freedesktop.portal.Secret";
+
+/// Whether the session exports the Secret portal.
+///
+/// Reads only the interface's `version` property; it never asks for the
+/// secret, so the probe is safe before saved pins are turned on.
+pub fn secret_portal_available() -> bool {
+    let Ok(connection) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    secret_portal_available_on(&connection)
+}
+
+fn secret_portal_available_on(connection: &zbus::blocking::Connection) -> bool {
+    crate::capture::portal::portal_property(connection, SECRET_INTERFACE, "version").is_some()
+}
+
+/// The Secret portal's per-application secret, reached through the session bus.
+///
+/// The portal secret is stable for the life of the installation and cannot be
+/// deleted or replaced by the application. Deriving a key per file salt is
+/// what lets Delete and Reset discard the only copy of the salt.
+pub struct SecretPortalKeyStore {
+    /// The private bus address in tests; `None` is the session bus.
+    address: Option<String>,
+    secret: Mutex<Option<Zeroizing<Vec<u8>>>>,
+}
+
+impl SecretPortalKeyStore {
+    /// Connects on the session bus and confirms the Secret portal is present.
+    pub fn connect() -> Result<Self, PinKeyError> {
+        Self::with_address(None)
+    }
+
+    /// [`Self::connect`] on the bus at `address` instead of the session bus.
+    pub fn connect_to(address: &str) -> Result<Self, PinKeyError> {
+        Self::with_address(Some(address.to_owned()))
+    }
+
+    fn with_address(address: Option<String>) -> Result<Self, PinKeyError> {
+        let connection = Self::bus(address.as_deref()).map_err(|_| PinKeyError::Unavailable)?;
+        if !secret_portal_available_on(&connection) {
+            return Err(PinKeyError::Unavailable);
+        }
+        Ok(Self {
+            address,
+            secret: Mutex::new(None),
+        })
+    }
+
+    fn bus(address: Option<&str>) -> zbus::Result<zbus::blocking::Connection> {
+        match address {
+            Some(address) => zbus::blocking::connection::Builder::address(address)
+                .and_then(|builder| builder.build()),
+            None => zbus::blocking::Connection::session(),
+        }
+    }
+
+    fn derive(&self, salt: &[u8; PIN_SALT_BYTES]) -> Result<PinKey, PinKeyError> {
+        let mut secret = self.secret.lock().map_err(|_| PinKeyError::Failed)?;
+        if secret.is_none() {
+            *secret = Some(self.retrieve_secret()?);
+        }
+        let secret = secret.as_ref().ok_or(PinKeyError::Failed)?;
+        derive_key(secret, salt)
+    }
+
+    fn retrieve_secret(&self) -> Result<Zeroizing<Vec<u8>>, PinKeyError> {
+        // A fresh connection per attempt: a timed-out request closes its own
+        // connection, and the store retries after the pin retry interval.
+        let connection =
+            Self::bus(self.address.as_deref()).map_err(|_| PinKeyError::Unavailable)?;
+        let (mut reader, writer) = std::io::pipe().map_err(|_| PinKeyError::Failed)?;
+        let sender = connection
+            .unique_name()
+            .ok_or(PinKeyError::Unavailable)?
+            .to_string();
+        let token = format!("kestrel_pin_secret_{}", token_suffix());
+        let request = request_path(&sender, &token);
+        let options: HashMap<String, OwnedValue> = HashMap::from([(
+            "handle_token".to_owned(),
+            OwnedValue::from(zbus::zvariant::Str::from(token.as_str())),
+        )]);
+        let deadline = Instant::now() + SECRET_TIMEOUT;
+        let fd = zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(writer));
+        let call_connection = connection.clone();
+        let response = send_request(
+            &connection,
+            &request,
+            deadline,
+            discard_secret_response,
+            move || {
+                let portal = zbus::blocking::Proxy::new(
+                    &call_connection,
+                    PORTAL_BUS,
+                    PORTAL_PATH,
+                    SECRET_INTERFACE,
+                )?;
+                portal.call("RetrieveSecret", &(fd, options))
+            },
+        );
+        let (code, _results) = response.map_err(|_| PinKeyError::Failed)?;
+        if code != 0 {
+            return Err(PinKeyError::Failed);
+        }
+        read_secret(&mut reader, deadline)
+    }
+}
+
+impl PinKeyStore for SecretPortalKeyStore {
+    fn format(&self) -> PinFileFormat {
+        PinFileFormat::Salted
+    }
+
+    fn key_for(&self, salt: Option<&[u8; PIN_SALT_BYTES]>) -> Result<Option<PinKey>, PinKeyError> {
+        let salt = salt.ok_or(PinKeyError::Failed)?;
+        self.derive(salt).map(Some)
+    }
+
+    fn new_file_key(&self) -> Result<(PinKey, Option<[u8; PIN_SALT_BYTES]>), PinKeyError> {
+        let mut salt = [0u8; PIN_SALT_BYTES];
+        getrandom::fill(&mut salt).map_err(|_| PinKeyError::Failed)?;
+        let key = self.derive(&salt)?;
+        Ok((key, Some(salt)))
+    }
+
+    fn key_deletable(&self) -> bool {
+        false
+    }
+
+    fn delete(&self) -> Result<bool, PinKeyError> {
+        Ok(false)
+    }
+}
+
+fn discard_secret_response(_: PortalResponse) {}
+
+/// Reads the secret the portal wrote to the pipe, bounded by size and time.
+fn read_secret(
+    reader: &mut std::io::PipeReader,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>, PinKeyError> {
+    let fd = reader.as_raw_fd();
+    let mut secret = Zeroizing::new(Vec::new());
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(PinKeyError::Failed);
+        }
+        let millis = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the array holds one valid descriptor that outlives the call.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready == 0 {
+            return Err(PinKeyError::Failed);
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(PinKeyError::Failed);
+        }
+        let mut buffer = [0u8; 256];
+        let read = reader.read(&mut buffer).map_err(|_| PinKeyError::Failed)?;
+        if read == 0 {
+            break;
+        }
+        if secret.len() + read > MAX_SECRET_BYTES {
+            return Err(PinKeyError::Failed);
+        }
+        secret.extend_from_slice(&buffer[..read]);
+    }
+    if secret.is_empty() {
+        return Err(PinKeyError::Failed);
+    }
+    Ok(secret)
+}
+
 fn attributes() -> HashMap<String, String> {
     HashMap::from([
         (
@@ -364,7 +615,17 @@ fn classify(error: zbus::Error) -> PinKeyError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+
     use super::{PIN_KEY_BYTES, PinKey, PinKeyError};
+
+    const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
+    const RESPONSE_MEMBER: &str = "Response";
 
     #[test]
     fn keys_require_the_exact_length_and_never_debug_their_bytes() {
@@ -395,10 +656,10 @@ mod tests {
             Err(error) => panic!("connect failed: {error:?}"),
         };
         assert!(
-            matches!(store.get(), Ok(None)),
+            matches!(store.key_for(None), Ok(None)),
             "a fresh keyring holds no key"
         );
-        let created = match store.create() {
+        let created = match store.new_file_key().map(|(key, _)| key) {
             Ok(key) => key,
             Err(error) => panic!("create failed: {error:?}"),
         };
@@ -406,7 +667,7 @@ mod tests {
             Ok(store) => store,
             Err(error) => panic!("second connect failed: {error:?}"),
         };
-        let loaded = match second.get() {
+        let loaded = match second.key_for(None) {
             Ok(Some(key)) => key,
             Ok(None) => panic!("the created item was not found"),
             Err(error) => panic!("get failed: {error:?}"),
@@ -415,7 +676,7 @@ mod tests {
         add_duplicate_item(&store);
         assert_eq!(second.delete(), Ok(true));
         assert!(
-            second.get().expect("get after delete").is_none(),
+            second.key_for(None).expect("get after delete").is_none(),
             "every matching item is deleted"
         );
     }
@@ -462,5 +723,224 @@ mod tests {
                 Ok(())
             })
             .expect("duplicate item created");
+    }
+
+    #[test]
+    fn a_portal_object_without_the_secret_interface_does_not_offer_the_capability() {
+        let without_secret = CountingSecretService::default();
+        let Some(bus) = crate::test_bus::PrivateBus::start(super::PORTAL_BUS, move |builder| {
+            builder.serve_at(super::PORTAL_PATH, without_secret)
+        }) else {
+            return;
+        };
+        let connection = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .and_then(|builder| builder.build())
+            .expect("connect to the private bus");
+        assert!(!super::secret_portal_available_on(&connection));
+        assert!(
+            super::SecretPortalKeyStore::connect_to(bus.address.as_str()).is_err(),
+            "the capability probe gates the portal key store"
+        );
+    }
+
+    #[test]
+    fn derived_keys_bind_the_secret_and_salt() {
+        let salt = [1u8; super::PIN_SALT_BYTES];
+        let other_salt = [2u8; super::PIN_SALT_BYTES];
+        let first = super::derive_key(b"portal secret", &salt).expect("derive");
+        let same = super::derive_key(b"portal secret", &salt).expect("derive");
+        let other_document = super::derive_key(b"portal secret", &other_salt).expect("derive");
+        let other_secret = super::derive_key(b"another secret", &salt).expect("derive");
+        assert_eq!(first.expose(), same.expose());
+        assert_ne!(first.expose(), other_document.expose());
+        assert_ne!(first.expose(), other_secret.expose());
+        assert_eq!(first.expose().len(), PIN_KEY_BYTES);
+    }
+
+    #[test]
+    fn the_pipe_reader_enforces_its_size_cap_and_deadline() {
+        use std::time::{Duration, Instant};
+
+        let (mut reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(b"the secret").expect("write");
+        drop(writer);
+        let secret = super::read_secret(&mut reader, Instant::now() + Duration::from_secs(1))
+            .expect("reads until the writer closes");
+        assert_eq!(&secret[..], b"the secret");
+
+        let (mut reader, mut writer) = std::io::pipe().expect("pipe");
+        writer
+            .write_all(&vec![0u8; super::MAX_SECRET_BYTES + 1])
+            .expect("write");
+        drop(writer);
+        assert!(
+            super::read_secret(&mut reader, Instant::now() + Duration::from_secs(1)).is_err(),
+            "a secret over the cap is refused"
+        );
+
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        let started = Instant::now();
+        assert!(
+            super::read_secret(&mut reader, Instant::now() + Duration::from_millis(50)).is_err(),
+            "no secret before the deadline is an error"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        drop(writer);
+
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        drop(writer);
+        assert!(
+            super::read_secret(&mut reader, Instant::now() + Duration::from_secs(1)).is_err(),
+            "an empty secret is refused"
+        );
+    }
+
+    #[derive(Clone)]
+    struct FakeSecretPortal {
+        secret: Vec<u8>,
+        retrievals: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Secret")]
+    impl FakeSecretPortal {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            1
+        }
+
+        async fn retrieve_secret(
+            &self,
+            fd: zbus::zvariant::OwnedFd,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            let token: String = options
+                .get("handle_token")
+                .ok_or_else(|| zbus::fdo::Error::Failed("missing handle token".into()))?
+                .clone()
+                .try_into()
+                .map_err(|error: zbus::zvariant::Error| {
+                    zbus::fdo::Error::Failed(error.to_string())
+                })?;
+            let sender = header
+                .sender()
+                .ok_or_else(|| zbus::fdo::Error::Failed("missing sender".into()))?;
+            let path = super::request_path(sender.as_str(), &token);
+            let request = OwnedObjectPath::try_from(path.as_str())
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            {
+                let fd: std::os::fd::OwnedFd = fd.into();
+                let mut file = std::fs::File::from(fd);
+                file.write_all(&self.secret)
+                    .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            }
+            self.retrievals.fetch_add(1, Ordering::Relaxed);
+            zbus::object_server::SignalEmitter::new(connection, path)
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?
+                .emit(
+                    REQUEST_INTERFACE,
+                    RESPONSE_MEMBER,
+                    &(0u32, HashMap::<String, OwnedValue>::new()),
+                )
+                .await
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            Ok(request)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingSecretService {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.Secret.Service")]
+    impl CountingSecretService {
+        fn open_session(
+            &self,
+            _algorithm: String,
+            _input: OwnedValue,
+        ) -> zbus::fdo::Result<(OwnedValue, OwnedObjectPath)> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Err(zbus::fdo::Error::Failed(
+                "the fake Secret Service is not used".into(),
+            ))
+        }
+    }
+
+    fn fake_portal_bus(
+        secret: &[u8],
+    ) -> Option<(
+        crate::test_bus::PrivateBus,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    )> {
+        let retrievals = Arc::new(AtomicUsize::new(0));
+        let secret_service_calls = Arc::new(AtomicUsize::new(0));
+        let portal = FakeSecretPortal {
+            secret: secret.to_vec(),
+            retrievals: Arc::clone(&retrievals),
+        };
+        let secrets = CountingSecretService {
+            calls: Arc::clone(&secret_service_calls),
+        };
+        let bus = crate::test_bus::PrivateBus::start(super::PORTAL_BUS, move |builder| {
+            builder
+                .name(super::SERVICE)?
+                .serve_at(super::PORTAL_PATH, portal)?
+                .serve_at("/org/freedesktop/secrets", secrets)
+        })?;
+        Some((bus, retrievals, secret_service_calls))
+    }
+
+    #[test]
+    fn the_portal_derives_fresh_keys_without_touching_the_secret_service() {
+        use super::{PinKeyStore, SecretPortalKeyStore, SecretServiceKeyStore};
+
+        let Some((bus, retrievals, secret_service_calls)) = fake_portal_bus(b"fixed portal secret")
+        else {
+            return;
+        };
+        let store =
+            SecretPortalKeyStore::connect_to(bus.address.as_str()).expect("portal connects");
+        assert_eq!(store.format(), super::PinFileFormat::Salted);
+
+        let (first, first_salt) = store.new_file_key().expect("first key");
+        let first_salt = first_salt.expect("the portal format is salted");
+        let (second, second_salt) = store.new_file_key().expect("second key");
+        let second_salt = second_salt.expect("the portal format is salted");
+        assert_ne!(first_salt, second_salt, "each new file gets a fresh salt");
+        assert_ne!(
+            first.expose(),
+            second.expose(),
+            "each salt derives a new key"
+        );
+        assert_eq!(
+            store
+                .key_for(Some(&first_salt))
+                .expect("reopen")
+                .expect("the fixed secret derives the same key")
+                .expose(),
+            first.expose()
+        );
+        assert!(
+            !store.key_deletable(),
+            "the portal secret cannot be deleted"
+        );
+        assert_eq!(store.delete(), Ok(false));
+        assert_eq!(
+            secret_service_calls.load(Ordering::Relaxed),
+            0,
+            "the portal path never opens the Secret Service"
+        );
+        assert_eq!(
+            retrievals.load(Ordering::Relaxed),
+            1,
+            "the secret is retrieved once and cached"
+        );
+
+        // The same fake service does count when the native path asks for it.
+        let _ = SecretServiceKeyStore::connect_to(bus.address.as_str());
+        assert!(secret_service_calls.load(Ordering::Relaxed) > 0);
     }
 }

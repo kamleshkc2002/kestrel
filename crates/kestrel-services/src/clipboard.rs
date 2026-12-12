@@ -36,7 +36,8 @@ use crate::paste::{
 };
 
 pub use crate::clipboard_pins::{
-    PIN_STORE_REMEDY, PinSaveState, PinStoreState, PinStoreStatus, PinWipeReport,
+    PIN_STORE_PORTAL_REMEDY, PIN_STORE_REMEDY, PinSaveState, PinStoreState, PinStoreStatus,
+    PinWipeReport,
 };
 
 pub const DEFAULT_MAX_ITEM_BYTES: usize = 1024 * 1024;
@@ -87,7 +88,7 @@ pub struct ClipboardPolicy {
     pub pinned_max_age: Duration,
     /// The encrypted store's file; present while saving pins is enabled.
     pub pin_file: Option<PathBuf>,
-    /// The environment withholds the keyring, so saved pins cannot be
+    /// The environment withholds the saved-pin key, so saved pins cannot be
     /// encrypted and the store never opens.
     pub pin_keyring_withheld: bool,
 }
@@ -1324,12 +1325,17 @@ impl ClipboardHistoryService {
                 saved_count: 0,
                 saved_bytes: 0,
                 key_removed: false,
+                key_deletable: false,
                 key_error: None,
             });
         }
         if let Some(path) = policy.pin_file.as_ref() {
             pin_store::delete_pins(path).map_err(ClipboardServiceError::PinStore)?;
         }
+        let key_deletable = self
+            .pin_key_store
+            .as_ref()
+            .is_none_or(|key_store| key_store.key_deletable());
         let key_error = self
             .pin_key_store
             .as_ref()
@@ -1343,7 +1349,8 @@ impl ClipboardHistoryService {
         Ok(PinWipeReport {
             saved_count: 0,
             saved_bytes: 0,
-            key_removed: key_error.is_none(),
+            key_removed: key_error.is_none() && key_deletable,
+            key_deletable,
             key_error,
         })
     }
@@ -3457,7 +3464,7 @@ mod tests {
         ClipboardWatchMode, OwnedSelection, PrivacyChangeWatch, PrivacyEventSource,
         SessionPrivacyEvent,
     };
-    use kestrel_platform::pin_store::{self, SavedPin};
+    use kestrel_platform::pin_store::{self, PIN_SALT_BYTES, PinFileFormat, SavedPin};
     use kestrel_platform::secret_service::{
         PIN_KEY_BYTES, PinKey, PinKeyError, PinKeyStore, SecretServiceKeyStore,
     };
@@ -6317,7 +6324,14 @@ mod tests {
     }
 
     impl PinKeyStore for FakeKeyStore {
-        fn get(&self) -> Result<Option<PinKey>, PinKeyError> {
+        fn format(&self) -> PinFileFormat {
+            PinFileFormat::Native
+        }
+
+        fn key_for(
+            &self,
+            _salt: Option<&[u8; PIN_SALT_BYTES]>,
+        ) -> Result<Option<PinKey>, PinKeyError> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             if *self.unavailable.lock().expect("fake key store") {
                 return Err(PinKeyError::Unavailable);
@@ -6328,17 +6342,21 @@ mod tests {
             Ok(self.key.lock().expect("fake key store").clone())
         }
 
-        fn create(&self) -> Result<PinKey, PinKeyError> {
-            self.creates.fetch_add(1, Ordering::Relaxed);
-            if *self.unavailable.lock().expect("fake key store") {
-                return Err(PinKeyError::Unavailable);
-            }
-            if *self.locked.lock().expect("fake key store") {
-                return Err(PinKeyError::Locked);
-            }
-            let key = PinKey::generate().map_err(|_| PinKeyError::Failed)?;
-            *self.key.lock().expect("fake key store") = Some(key.clone());
-            Ok(key)
+        fn new_file_key(&self) -> Result<(PinKey, Option<[u8; PIN_SALT_BYTES]>), PinKeyError> {
+            let key = match self.key_for(None)? {
+                Some(key) => key,
+                None => {
+                    self.creates.fetch_add(1, Ordering::Relaxed);
+                    let key = PinKey::generate().map_err(|_| PinKeyError::Failed)?;
+                    *self.key.lock().expect("fake key store") = Some(key.clone());
+                    key
+                }
+            };
+            Ok((key, None))
+        }
+
+        fn key_deletable(&self) -> bool {
+            true
         }
 
         fn delete(&self) -> Result<bool, PinKeyError> {
@@ -6350,6 +6368,60 @@ mod tests {
             }
             self.deletes.fetch_add(1, Ordering::Relaxed);
             Ok(self.key.lock().expect("fake key store").take().is_some())
+        }
+    }
+
+    /// A salted key store over a fixed portal secret, as the sandbox path.
+    struct FakePortalKeyStore {
+        secret: Vec<u8>,
+        keys: Mutex<std::collections::HashMap<[u8; PIN_SALT_BYTES], PinKey>>,
+    }
+
+    impl FakePortalKeyStore {
+        fn with_secret(secret: &[u8]) -> Self {
+            Self {
+                secret: secret.to_vec(),
+                keys: Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn key(&self, salt: &[u8; PIN_SALT_BYTES]) -> Result<PinKey, PinKeyError> {
+            let mut keys = self.keys.lock().expect("fake portal key store");
+            if let Some(key) = keys.get(salt) {
+                return Ok(key.clone());
+            }
+            let key = kestrel_platform::secret_service::derive_key(&self.secret, salt)?;
+            keys.insert(*salt, key.clone());
+            Ok(key)
+        }
+    }
+
+    impl PinKeyStore for FakePortalKeyStore {
+        fn format(&self) -> PinFileFormat {
+            PinFileFormat::Salted
+        }
+
+        fn key_for(
+            &self,
+            salt: Option<&[u8; PIN_SALT_BYTES]>,
+        ) -> Result<Option<PinKey>, PinKeyError> {
+            let salt = salt.ok_or(PinKeyError::Failed)?;
+            self.key(salt).map(Some)
+        }
+
+        fn new_file_key(&self) -> Result<(PinKey, Option<[u8; PIN_SALT_BYTES]>), PinKeyError> {
+            let key = PinKey::generate()?;
+            let mut salt = [0u8; PIN_SALT_BYTES];
+            salt.copy_from_slice(key.expose());
+            Ok((self.key(&salt)?, Some(salt)))
+        }
+
+        fn key_deletable(&self) -> bool {
+            false
+        }
+
+        fn delete(&self) -> Result<bool, PinKeyError> {
+            Ok(false)
         }
     }
 
@@ -6414,6 +6486,14 @@ mod tests {
             SavedPin::new("second saved", 1_700_000_100),
         ]);
         wait_until(|| first.status().state == PinStoreState::Saved && path.exists());
+        assert_eq!(
+            pin_store::open_pins(&path)
+                .expect("the file opens")
+                .expect("the file exists")
+                .format(),
+            PinFileFormat::Native,
+            "the native path keeps the version-1 format"
+        );
         assert_eq!(first.status().saved_count, 2);
         assert!(first.status().saved_bytes > 0, "bytes are reported");
         first.shutdown();
@@ -6456,11 +6536,78 @@ mod tests {
     }
 
     #[test]
+    fn portal_pins_round_trip_with_fresh_salts_and_report_the_key_limit() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let store = Arc::new(FakePortalKeyStore::with_secret(b"fixed portal secret"));
+        let shared: Arc<dyn PinKeyStore> = store.clone();
+        let salt = |path: &std::path::Path| {
+            pin_store::open_pins(path)
+                .expect("the file opens")
+                .and_then(|opened| opened.salt().copied())
+        };
+
+        let first = PinPersistence::start(path.clone(), shared.clone()).expect("pin worker starts");
+        wait_until(|| first.status().state == PinStoreState::Idle);
+        first.save(vec![SavedPin::new("portal pinned", 1_700_000_000)]);
+        wait_until(|| first.status().state == PinStoreState::Saved && path.exists());
+        let first_salt = salt(&path).expect("the sandbox format is salted");
+
+        first.save(vec![
+            SavedPin::new("portal pinned", 1_700_000_000),
+            SavedPin::new("second pinned", 1_700_000_100),
+        ]);
+        wait_until(|| salt(&path).is_some_and(|salt| salt != first_salt));
+        assert_ne!(
+            first_salt,
+            salt(&path).expect("a second salt"),
+            "each write starts a new salt"
+        );
+        first.shutdown();
+
+        let second = PinPersistence::start(path.clone(), shared).expect("pin worker restarts");
+        second.request_load();
+        let mut loaded = None;
+        wait_until(|| {
+            if let Some(pins) = second.take_loaded() {
+                loaded = Some(pins);
+                true
+            } else {
+                false
+            }
+        });
+        let loaded = loaded.expect("a load completed");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].text(), "portal pinned");
+
+        // A later file cannot be opened with the key derived for the first
+        // salt, even with the same portal secret.
+        let recovered_key = store
+            .key_for(Some(&first_salt))
+            .expect("the first key")
+            .expect("the portal always has a key");
+        let current = pin_store::open_pins(&path)
+            .expect("the file opens")
+            .expect("the file exists");
+        assert_eq!(
+            current.decrypt(&recovered_key).err(),
+            Some(pin_store::PinStoreError::Unreadable)
+        );
+
+        let report = second.wipe().expect("wipe succeeds");
+        assert!(!path.exists());
+        assert!(!report.key_removed, "the portal secret stays");
+        assert!(!report.key_deletable);
+        assert_eq!(report.key_error, None);
+        second.shutdown();
+    }
+
+    #[test]
     fn a_wrong_key_or_truncated_file_is_unreadable_and_exposes_no_content() {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(pin_store::PIN_FILE_NAME);
         let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
-        pin_store::write_pins(&path, &writer, &[SavedPin::new("never shown", 10)])
+        pin_store::write_pins(&path, &writer, None, &[SavedPin::new("never shown", 10)])
             .expect("encrypted write");
 
         let store = Arc::new(FakeKeyStore::with_key(2));
@@ -6488,7 +6635,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(pin_store::PIN_FILE_NAME);
         let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
-        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+        pin_store::write_pins(&path, &writer, None, &[SavedPin::new("hidden value", 10)])
             .expect("encrypted write");
 
         let store = Arc::new(FakeKeyStore::with_key(2));
@@ -6505,7 +6652,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(pin_store::PIN_FILE_NAME);
         let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
-        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+        pin_store::write_pins(&path, &writer, None, &[SavedPin::new("hidden value", 10)])
             .expect("encrypted write");
 
         let store = Arc::new(FakeKeyStore::with_key(2));
@@ -6542,7 +6689,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(pin_store::PIN_FILE_NAME);
         let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
-        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+        pin_store::write_pins(&path, &writer, None, &[SavedPin::new("hidden value", 10)])
             .expect("encrypted write");
 
         // No key store is connected yet, so the service has no pin thread.
@@ -6599,7 +6746,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join(pin_store::PIN_FILE_NAME);
         let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
-        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+        pin_store::write_pins(&path, &writer, None, &[SavedPin::new("hidden value", 10)])
             .expect("encrypted write");
 
         let store = Arc::new(FakeKeyStore::with_key(2));
@@ -6891,7 +7038,7 @@ mod tests {
         assert!(
             SecretServiceKeyStore::connect_to(keyring.address())
                 .expect("secret service reconnects")
-                .get()
+                .key_for(None)
                 .expect("get after wipe")
                 .is_none(),
             "SearchItems returns no item after the wipe"
@@ -7041,6 +7188,7 @@ mod tests {
         pin_store::write_pins(
             &path,
             &writer,
+            None,
             &[SavedPin::new("startup secret", super::unix_seconds())],
         )
         .expect("encrypted write");
@@ -7111,6 +7259,7 @@ mod tests {
         pin_store::write_pins(
             &path,
             &writer,
+            None,
             &[SavedPin::new("monitor secret", super::unix_seconds())],
         )
         .expect("encrypted write");
@@ -7226,6 +7375,7 @@ mod tests {
         pin_store::write_pins(
             &path,
             &writer,
+            None,
             &[SavedPin::new("queued secret", super::unix_seconds())],
         )
         .expect("encrypted write");

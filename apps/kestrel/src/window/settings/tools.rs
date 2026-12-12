@@ -193,12 +193,22 @@ pub(super) fn add_clipboard_limits_group(
     );
     clipboard_group.add(&pin_age);
 
+    let key_source = if clipboard.pin_store.key_from_portal {
+        "Pinned text entries are encrypted with a key derived from the sandbox's application \
+         secret and written to the data folder. Images and file pins stay in memory only."
+    } else {
+        "Pinned text entries are encrypted with a key in your desktop keyring and written to \
+         the data folder. Images and file pins stay in memory only."
+    };
     let keep = plain_row()
         .title("Keep pinned entries across restarts")
-        .subtitle(clipboard.pin_store.unavailable.as_deref().unwrap_or(
-            "Pinned text entries are encrypted with a key in your desktop keyring and written \
-             to the data folder. Images and file pins stay in memory only.",
-        ))
+        .subtitle(
+            clipboard
+                .pin_store
+                .unavailable
+                .as_deref()
+                .unwrap_or(key_source),
+        )
         .subtitle_lines(0)
         .build();
     let keep_switch = gtk::Switch::builder()
@@ -212,7 +222,8 @@ pub(super) fn add_clipboard_limits_group(
     keep_switch.update_property(&[
         Property::Label("Keep pinned clipboard entries across restarts"),
         Property::Description(
-            "Save pinned text entries in an encrypted file whose key is in the desktop keyring",
+            "Save pinned text entries in an encrypted file with a key from the desktop keyring \
+             or the sandbox's Secret portal",
         ),
     ]);
     let sender = commands.clone();
@@ -260,9 +271,11 @@ pub(super) fn add_clipboard_limits_group(
     let delete_pins = gtk::Button::with_label("Delete saved pins…");
     delete_pins.set_valign(Align::Center);
     delete_pins.set_sensitive(clipboard.pin_store.can_delete);
-    delete_pins.set_tooltip_text(Some(
-        "Remove the encrypted saved pins file and its key from the desktop keyring",
-    ));
+    delete_pins.set_tooltip_text(Some(if clipboard.pin_store.key_from_portal {
+        "Remove the encrypted saved pins file. The sandbox's application secret stays."
+    } else {
+        "Remove the encrypted saved pins file and its key from the desktop keyring"
+    }));
     delete_pins.update_property(&[Property::Label("Delete saved pins")]);
     let sender = commands.clone();
     let pin_store = clipboard.pin_store.clone();
@@ -270,15 +283,17 @@ pub(super) fn add_clipboard_limits_group(
         confirm_delete_saved_pins(button, &sender, &pin_store);
     });
     pin_actions.append(&delete_pins);
-    // Reset is always present and only shown for a store that needs it.
+    // Reset is always present and only shown for a store that needs it. The
+    // dialog reads only where the key comes from, which a running build keeps.
     let reset = gtk::Button::with_label("Reset saved pins…");
     reset.set_valign(Align::Center);
     reset.add_css_class("destructive-action");
     reset.set_visible(clipboard.pin_store.needs_reset);
     reset.update_property(&[Property::Label("Reset saved pins")]);
     let sender = commands.clone();
+    let pin_store = clipboard.pin_store.clone();
     reset.connect_clicked(move |button| {
-        ask_reset_saved_pins(button, &sender);
+        ask_reset_saved_pins(button, &sender, &pin_store);
     });
     pin_actions.append(&reset);
     let pin_actions_row = stacked_row(
@@ -539,11 +554,17 @@ fn confirm_delete_saved_pins(
         return;
     };
     let estimate = kestrel_core::format_bytes(pin_store.saved_bytes as f64);
+    let destination = if pin_store.key_from_portal {
+        "the encrypted file. The sandbox's application secret cannot be deleted, so a copy \
+         of the file recovered later stays readable"
+    } else {
+        "the encrypted file and the desktop keyring"
+    };
     let dialog = adw::MessageDialog::builder()
         .heading("Delete saved pins?")
         .body(format!(
-            "{}, about {estimate}, will be removed from the encrypted file and the desktop \
-             keyring. Pinned entries stay in this session, and this cannot be undone.",
+            "{}, about {estimate}, will be removed from {destination}. Pinned entries stay in \
+             this session, and this cannot be undone.",
             saved_pin_count(pin_store.saved_count)
         ))
         .build();
@@ -565,16 +586,24 @@ fn confirm_delete_saved_pins(
 }
 
 /// Offers Reset or Keep after an unreadable or re-keyed store.
-fn ask_reset_saved_pins(button: &gtk::Button, commands: &Sender<ApplicationCommand>) {
+fn ask_reset_saved_pins(
+    button: &gtk::Button,
+    commands: &Sender<ApplicationCommand>,
+    pin_store: &kestrel::ClipboardPinStoreViewModel,
+) {
     let Some(window) = button.root().and_downcast::<gtk::Window>() else {
         return;
     };
+    let body = if pin_store.key_from_portal {
+        "Reset deletes the unreadable file, so pinning starts fresh with a new salt. The \
+         sandbox's application secret stays. Keep leaves the file in place to try again later."
+    } else {
+        "Reset deletes the unreadable file and its keyring item, so pinning starts fresh. \
+         Keep leaves the file in place to try again later."
+    };
     let dialog = adw::MessageDialog::builder()
         .heading("Saved pins could not be read")
-        .body(
-            "Reset deletes the unreadable file and its keyring item, so pinning starts fresh. \
-             Keep leaves the file in place to try again later.",
-        )
+        .body(body)
         .build();
     dialog.set_transient_for(Some(&window));
     dialog.add_responses(&[("keep", "Keep"), ("reset", "Reset saved pins")]);

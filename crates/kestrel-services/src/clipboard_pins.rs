@@ -32,6 +32,9 @@ pub const PIN_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// The remedy shown while pins cannot be saved.
 pub const PIN_STORE_REMEDY: &str =
     "Unlock or install a keyring (Secret Service) to keep pinned entries";
+/// The remedy shown in a sandbox whose Secret portal cannot provide the key.
+pub const PIN_STORE_PORTAL_REMEDY: &str =
+    "Make sure the desktop's Secret portal and keyring are available to keep pinned entries";
 /// How long a wipe may take before it is reported as unfinished.
 const WIPE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -100,9 +103,11 @@ impl PinStoreStatus {
 pub struct PinWipeReport {
     pub saved_count: usize,
     pub saved_bytes: usize,
-    /// Whether the keyring item is gone as well.
+    /// Whether the key material is gone.
     pub key_removed: bool,
-    /// Why the keyring item could not be deleted, when it could not.
+    /// Whether the key source could remove its key material at all.
+    pub key_deletable: bool,
+    /// Why the key material could not be deleted, when it could not.
     pub key_error: Option<PinKeyError>,
 }
 
@@ -390,15 +395,27 @@ fn load(path: &std::path::Path, key_store: &dyn PinKeyStore) -> LoadOutcome {
     if !pin_store::pins_file_present(path) {
         return LoadOutcome::Empty;
     }
-    let key = match key_store.get() {
+    let opened = match pin_store::open_pins(path) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return LoadOutcome::Empty,
+        Err(PinStoreError::Unreadable | PinStoreError::UnsupportedVersion) => {
+            return LoadOutcome::Unavailable(PinStoreState::Unreadable);
+        }
+        Err(_) => return LoadOutcome::Unavailable(PinStoreState::ReadFailed),
+    };
+    // A key source cannot open the other format: the native key is not the
+    // portal's derived key, and the other way around.
+    if opened.format() != key_store.format() {
+        return LoadOutcome::Unavailable(PinStoreState::Unreadable);
+    }
+    let key = match key_store.key_for(opened.salt()) {
         Ok(Some(key)) => key,
         // A file without its key cannot be decrypted; treat it like key loss.
         Ok(None) => return LoadOutcome::Unavailable(PinStoreState::Unreadable),
         Err(error) => return LoadOutcome::Unavailable(read_key_state(error)),
     };
-    match pin_store::read_pins(path, &key) {
-        Ok(Some(pins)) => LoadOutcome::Loaded(pins),
-        Ok(None) => LoadOutcome::Empty,
+    match opened.decrypt(&key) {
+        Ok(pins) => LoadOutcome::Loaded(pins),
         Err(PinStoreError::Unreadable | PinStoreError::UnsupportedVersion) => {
             LoadOutcome::Unavailable(PinStoreState::Unreadable)
         }
@@ -419,22 +436,15 @@ fn write(
         }
         return;
     }
-    let key = match key_store.get() {
-        Ok(Some(key)) => key,
-        Ok(None) => match key_store.create() {
-            Ok(key) => key,
-            Err(error) => {
-                set_status(status, PinStoreStatus::new(key_state(error)));
-                return;
-            }
-        },
+    let (key, salt) = match key_store.new_file_key() {
+        Ok(key) => key,
         Err(error) => {
             set_status(status, PinStoreStatus::new(key_state(error)));
             return;
         }
     };
     let bytes = pins.iter().map(|pin| pin.text().len()).sum();
-    match pin_store::write_pins(path, &key, pins) {
+    match pin_store::write_pins(path, &key, salt, pins) {
         Ok(_) => set_status(
             status,
             PinStoreStatus::saved(PinStoreState::Saved, pins.len(), bytes),
@@ -459,13 +469,16 @@ fn wipe(
     if pin_store::pins_file_present(path) {
         return Err(PinStoreError::Io);
     }
+    let key_deletable = key_store.key_deletable();
     let key_result = key_store.delete();
     let key_error = key_result.err();
+    let key_removed = key_error.is_none() && key_deletable;
     set_status(status, PinStoreStatus::new(PinStoreState::Idle));
     Ok(PinWipeReport {
         saved_count: previous.saved_count,
         saved_bytes: previous.saved_bytes,
-        key_removed: key_error.is_none(),
+        key_removed,
+        key_deletable,
         key_error,
     })
 }

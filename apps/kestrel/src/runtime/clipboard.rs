@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::window_decision::active_external_app_id;
 use super::*;
-use kestrel_platform::secret_service::{PinKeyStore, SecretServiceKeyStore};
+use kestrel_platform::secret_service::{PinKeyStore, SecretPortalKeyStore, SecretServiceKeyStore};
 use kestrel_platform::windows::discover_active_app_id_provider;
 use kestrel_services::paste::PasteTargetSource;
 
@@ -71,7 +71,10 @@ pub enum CleanLinkOutcome {
 
 impl ApplicationRuntime {
     /// The runtime policy, with the store path only while saving is enabled.
-    pub(super) fn clipboard_policy(configuration: &ApplicationConfiguration) -> ClipboardPolicy {
+    pub(super) fn clipboard_policy(
+        configuration: &ApplicationConfiguration,
+        pin_key_from_portal: bool,
+    ) -> ClipboardPolicy {
         let mut policy = ClipboardPolicy::from_configuration(
             &configuration.clipboard,
             &configuration.url_cleanup,
@@ -82,18 +85,34 @@ impl ApplicationRuntime {
             .keep_pinned
             .then(crate::config::clipboard_pins_path)
             .flatten();
-        policy.pin_keyring_withheld = kestrel_platform::sandbox::flatpak();
+        policy.pin_keyring_withheld = kestrel_platform::sandbox::flatpak() && !pin_key_from_portal;
         policy
     }
 
-    /// Connects the Secret Service the first time saved pins are wanted.
+    /// Connects the pin key store the first time saved pins are wanted.
     pub(super) fn ensure_clipboard_pin_key_store(&mut self, wanted: bool) {
         if !wanted || self.clipboard_pin_store_ready {
             return;
         }
+        if self.clipboard_pin_portal {
+            match SecretPortalKeyStore::connect() {
+                Ok(store) => {
+                    let store: Arc<dyn PinKeyStore> = Arc::new(store);
+                    self.clipboard_history.set_pin_key_store(store);
+                    self.clipboard_pin_store_ready = true;
+                }
+                Err(error) => {
+                    log::debug!(
+                        target: CLIPBOARD_HISTORY_ID,
+                        "clipboard pin portal key store is unavailable: {error}"
+                    );
+                }
+            }
+            return;
+        }
         if kestrel_platform::sandbox::flatpak() {
-            // The sandbox does not reach the host keyring; the store reports
-            // that instead of asking for one.
+            // The sandbox does not reach the host keyring and has no Secret
+            // portal; the store reports that instead of asking for one.
             return;
         }
         match SecretServiceKeyStore::connect() {
@@ -144,6 +163,7 @@ impl ApplicationRuntime {
                 preview,
                 ocr_unavailable: clipboard_ocr_unavailable(),
                 paste_unavailable: self.clipboard_paste_unavailable(),
+                pin_key_from_portal: self.clipboard_pin_portal,
             },
         )
     }
