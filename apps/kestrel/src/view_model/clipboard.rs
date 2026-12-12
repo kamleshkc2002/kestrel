@@ -554,6 +554,28 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unreadable_pin_store_offers_the_reset_remedy() {
+        use kestrel_services::clipboard::{PinStoreState, PinStoreStatus};
+
+        let configuration = kestrel_core::ClipboardConfiguration {
+            keep_pinned: true,
+            ..kestrel_core::ClipboardConfiguration::default()
+        };
+        let unreadable = PinStoreStatus::new(PinStoreState::Unreadable);
+        let pin_store = clipboard_pin_store(&configuration, true, Some(&unreadable), false);
+        assert!(pin_store.needs_reset);
+        assert!(pin_store.can_delete);
+        assert!(pin_store.remedy.is_some());
+
+        // A reset leaves the store idle, so the warning and its button go.
+        let idle = PinStoreStatus::new(PinStoreState::Idle);
+        let pin_store = clipboard_pin_store(&configuration, true, Some(&idle), false);
+        assert!(!pin_store.needs_reset);
+        assert!(!pin_store.can_delete);
+        assert!(pin_store.remedy.is_none());
+    }
+
+    #[test]
     fn a_sandboxed_pin_store_cannot_be_enabled() {
         use kestrel_services::clipboard::{PinStoreState, PinStoreStatus};
 
