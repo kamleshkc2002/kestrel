@@ -2758,8 +2758,9 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
             } else if let Some(keys) = paste.take_pending_delivery() {
                 Action::DeliverPending(keys)
             } else {
-                let generation = paste.generation();
-                if paste.begin_target_lookup(now + self.policy.paste_target_timeout) {
+                let generation = self.paste_generation.wrapping_add(1);
+                if paste.begin_target_lookup(now + self.policy.paste_target_timeout, generation) {
+                    self.paste_generation = generation;
                     Action::StartLookup(generation)
                 } else {
                     Action::None
@@ -3365,6 +3366,7 @@ fn publish(snapshot: &Arc<Mutex<ClipboardSnapshot>>, value: ClipboardSnapshot) {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         fs,
         path::PathBuf,
         sync::{
@@ -5041,6 +5043,7 @@ mod tests {
     #[derive(Default)]
     struct FakeTargetSource {
         app_id: Option<String>,
+        answers: Arc<Mutex<VecDeque<Option<String>>>>,
         calls: Arc<AtomicUsize>,
         release: Arc<Mutex<Option<Receiver<()>>>>,
     }
@@ -5051,12 +5054,17 @@ mod tests {
             if let Some(receiver) = self.release.lock().expect("fake release").take() {
                 let _ = receiver.recv();
             }
-            self.app_id.clone()
+            self.answers
+                .lock()
+                .expect("fake answers")
+                .pop_front()
+                .unwrap_or_else(|| self.app_id.clone())
         }
 
         fn clone_source(&self) -> Box<dyn PasteTargetSource> {
             Box::new(Self {
                 app_id: self.app_id.clone(),
+                answers: Arc::clone(&self.answers),
                 calls: Arc::clone(&self.calls),
                 release: Arc::clone(&self.release),
             })
@@ -5073,6 +5081,44 @@ mod tests {
 
     /// Starts a chord paste whose target reply the test releases by hand.
     fn start_gated_paste(policy: ClipboardPolicy, app_id: Option<&str>) -> (GatedPaste, u64) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release, release_receiver) = std::sync::mpsc::channel();
+        let source = FakeTargetSource {
+            app_id: app_id.map(str::to_owned),
+            answers: Arc::default(),
+            calls: Arc::clone(&calls),
+            release: Arc::new(Mutex::new(Some(release_receiver))),
+        };
+        start_gated_with_source(policy, source, calls, release)
+    }
+
+    /// A gated paste whose successive lookups return these application IDs.
+    fn start_gated_answers(
+        policy: ClipboardPolicy,
+        answers: Vec<Option<&str>>,
+    ) -> (GatedPaste, u64) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release, release_receiver) = std::sync::mpsc::channel();
+        let source = FakeTargetSource {
+            app_id: None,
+            answers: Arc::new(Mutex::new(
+                answers
+                    .into_iter()
+                    .map(|answer| answer.map(str::to_owned))
+                    .collect(),
+            )),
+            calls: Arc::clone(&calls),
+            release: Arc::new(Mutex::new(Some(release_receiver))),
+        };
+        start_gated_with_source(policy, source, calls, release)
+    }
+
+    fn start_gated_with_source(
+        policy: ClipboardPolicy,
+        source: FakeTargetSource,
+        calls: Arc<AtomicUsize>,
+        release: Sender<()>,
+    ) -> (GatedPaste, u64) {
         let (service, _, events) =
             start_fake(policy, Some(FakeSelection::Text("to paste".to_string())));
         wait_for_items(&service, 1);
@@ -5087,14 +5133,8 @@ mod tests {
             None,
         );
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (release, release_receiver) = std::sync::mpsc::channel();
-        service.set_paste_target_source(Some(Box::new(FakeTargetSource {
-            app_id: app_id.map(str::to_owned),
-            calls: Arc::clone(&calls),
-            release: Arc::new(Mutex::new(Some(release_receiver))),
-        })));
-        // The source arrives from the support-probe thread; let it install.
+        service.set_paste_target_source(Some(Box::new(source)));
+        // The source arrives through the worker command channel; let it install.
         thread::sleep(Duration::from_millis(50));
 
         service
@@ -5349,7 +5389,8 @@ mod tests {
     fn a_reply_while_the_focus_is_back_waits_for_the_focus_again() {
         let mut paste_policy = long_lived();
         paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlV;
-        let (mut paste, _) = start_gated_paste(paste_policy, Some("kitty"));
+        let (mut paste, _) =
+            start_gated_answers(paste_policy, vec![Some("foot"), Some("org.example.Editor")]);
         paste.service.observe_paste(super::PasteObservation {
             focus_released: false,
             modifiers_released: true,
@@ -5358,8 +5399,14 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         assert!(
             paste.keys.lock().expect("fake keys").is_empty(),
-            "a focused window keeps the chord pending"
+            "the terminal keys are discarded when the focus comes back"
         );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            1,
+            "no second lookup starts while the focus is still back"
+        );
+
         paste.service.observe_paste(super::PasteObservation {
             focus_released: true,
             modifiers_released: true,
@@ -5373,13 +5420,19 @@ mod tests {
         assert_eq!(
             snapshot.paste,
             Some(super::PasteStage::Done(
-                kestrel_core::ClipboardPasteKeys::CtrlShiftV
+                kestrel_core::ClipboardPasteKeys::CtrlV
             )),
-            "the chosen terminal shortcut is sent once the focus leaves"
+            "the second lookup's editor shortcut is sent, not the terminal's"
         );
         assert_eq!(
             paste.keys.lock().expect("fake keys").as_slice(),
-            [kestrel_core::ClipboardPasteKeys::CtrlShiftV]
+            [kestrel_core::ClipboardPasteKeys::CtrlV],
+            "the chord is sent exactly once with the new target's keys"
+        );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            2,
+            "the focus release starts a new lookup"
         );
         paste.service.stop();
     }
@@ -5418,6 +5471,11 @@ mod tests {
         assert_eq!(
             paste.keys.lock().expect("fake keys").as_slice(),
             [kestrel_core::ClipboardPasteKeys::CtrlShiftV]
+        );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            1,
+            "a modifier-only hold keeps the first lookup's keys"
         );
         paste.service.stop();
     }

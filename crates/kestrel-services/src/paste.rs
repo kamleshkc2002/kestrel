@@ -449,11 +449,12 @@ impl PasteOperation {
     ///
     /// The worker starts the lookup thread and later calls [`Self::deliver_chord`]
     /// with the reply or the default at the deadline.
-    pub fn begin_target_lookup(&mut self, deadline: Instant) -> bool {
+    pub fn begin_target_lookup(&mut self, deadline: Instant, generation: u64) -> bool {
         if self.stage.is_terminal() || !self.is_chord() || self.target_deadline.is_some() {
             return false;
         }
         self.target_deadline = Some(deadline);
+        self.generation = generation;
         true
     }
 
@@ -527,6 +528,11 @@ impl PasteOperation {
         if self.stage.is_terminal() {
             return self.handoff.stage();
         }
+        if self.pending_delivery.is_some() && !observation.focus_released {
+            // The focus came back while the chosen keys waited; the next target
+            // may be a different application, so look it up again.
+            self.pending_delivery = None;
+        }
         if matches!(self.stage, PasteStage::Staged | PasteStage::Prepared) {
             self.stage = PasteStage::WaitingForModifiers;
         }
@@ -555,10 +561,10 @@ impl PasteOperation {
     ///
     /// Everything is re-checked against the state at this moment: the paste must
     /// still be pending, focus still elsewhere, modifiers released, and Kestrel
-    /// must still own the staged selection. If focus or modifiers changed while
-    /// the lookup was pending, the chosen keys wait for the original handoff
-    /// timeouts instead of sending stale; [`Self::take_pending_delivery`] returns
-    /// them once the handoff is ready again.
+    /// must still own the staged selection. If the focus came back while the
+    /// lookup was pending, the chosen keys are discarded, because the focus may
+    /// land in a different application next; the next ready handoff starts a new
+    /// lookup. A held modifier alone keeps the chosen keys and waits for release.
     pub fn deliver_chord<B: ClipboardBackend, I: InsertionBackend + ?Sized>(
         &mut self,
         now: Instant,
@@ -574,7 +580,20 @@ impl PasteOperation {
             return &self.stage;
         }
         self.target_deadline = None;
-        if !observation.modifiers_released || !observation.focus_released {
+        if !observation.focus_released {
+            // The focus can return to a different application, so this lookup's
+            // keys no longer describe the next target.
+            self.pending_delivery = None;
+            let stage = self.handoff.rearm(now, observation);
+            self.stage = match stage {
+                HandoffStage::WaitingForModifiers => PasteStage::WaitingForModifiers,
+                HandoffStage::WaitingForFocus => PasteStage::WaitingForFocus,
+                HandoffStage::Ready | HandoffStage::Abandoned(_) => self.stage.clone(),
+            };
+            return &self.stage;
+        }
+        if !observation.modifiers_released {
+            // The focus stayed elsewhere; the target application is unchanged.
             self.pending_delivery = Some(keys);
             let stage = self.handoff.rearm(now, observation);
             self.stage = match stage {
@@ -1009,7 +1028,7 @@ mod tests {
             "no lookup starts before the focus leaves"
         );
         let deadline = now + Duration::from_millis(500);
-        assert!(operation.begin_target_lookup(deadline));
+        assert!(operation.begin_target_lookup(deadline, 1));
         assert!(operation.awaiting_target());
         assert!(
             operation
