@@ -4,11 +4,12 @@
 //! One session runs at a time on the `kestrel-recording` worker. A take is
 //! written to a hidden `.partial` file and renamed only once the recorder
 //! completes it; cancelled and failed sessions remove the partial file, and
-//! leftovers from a crash are removed when the service starts.
+//! leftovers from a crash are removed when the service starts unless another
+//! running instance still holds the partial's lock.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -36,8 +37,6 @@ const POLL: Duration = Duration::from_millis(100);
 const SPACE_CHECK: Duration = Duration::from_secs(1);
 /// Minimum recording area side in pixels.
 pub const MIN_AREA_SIDE: u32 = 16;
-/// Age after which an untouched partial file is stale.
-const ABANDONED_PARTIAL_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingOptions {
@@ -216,7 +215,7 @@ pub struct RecordingService {
 }
 
 impl RecordingService {
-    /// Removes stale partial files and loads takes from `folder`.
+    /// Removes abandoned partial files and loads takes from `folder`.
     pub fn new(
         backend: Arc<dyn RecordingBackend>,
         editor: Arc<dyn TakeEditor>,
@@ -428,7 +427,7 @@ impl RecordingService {
             return Err("Export to a new file; the recording itself is kept.".to_owned());
         }
         self.join_export();
-        let partial = export_partial(&destination)
+        let (partial, partial_lock) = export_partial(&destination)
             .map_err(|error| format!("Creating the export file failed: {error}"))?;
         let unstarted = partial.clone();
         let name = destination
@@ -479,6 +478,7 @@ impl RecordingService {
                         }
                     }
                 };
+                drop(partial_lock);
                 shared.update(|snapshot| snapshot.export = export);
             });
         match worker {
@@ -618,7 +618,7 @@ impl Session<'_> {
         let (width, height) = crop.map_or((frame.width, frame.height), |crop| {
             (crop.width, crop.height)
         });
-        let partial = match create_partial(self.folder) {
+        let (partial, _partial_lock) = match create_partial(self.folder) {
             Ok(partial) => partial,
             Err(error) => {
                 return self.end_without_take(RecordingError::new(
@@ -857,8 +857,9 @@ fn take_stem() -> String {
     )
 }
 
-/// A fresh hidden partial file beside `destination`.
-fn export_partial(destination: &Path) -> io::Result<PathBuf> {
+/// A fresh hidden partial file beside `destination`, locked until the returned
+/// handle is dropped so startup cleanup can tell a live export.
+fn export_partial(destination: &Path) -> io::Result<(PathBuf, File)> {
     let folder = destination
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
@@ -868,46 +869,55 @@ fn export_partial(destination: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no destination name"))?
         .to_string_lossy()
         .into_owned();
-    for attempt in 0..100 {
-        let path = folder.join(if attempt == 0 {
+    create_locked_partial(folder, |attempt| {
+        if attempt == 0 {
             format!(".{name}{PARTIAL_SUFFIX}")
         } else {
             format!(".{name}-{attempt}{PARTIAL_SUFFIX}")
-        });
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
         }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no free file name",
-    ))
+    })
 }
 
-/// A fresh hidden partial file, private to the user.
-fn create_partial(folder: &Path) -> io::Result<PathBuf> {
+/// A fresh hidden recording partial, locked until the returned handle is
+/// dropped so startup cleanup can tell a live recording.
+fn create_partial(folder: &Path) -> io::Result<(PathBuf, File)> {
     let stem = take_stem();
-    for attempt in 0..100 {
-        let name = if attempt == 0 {
+    create_locked_partial(folder, |attempt| {
+        if attempt == 0 {
             format!(".{stem}.{TAKE_EXTENSION}{PARTIAL_SUFFIX}")
         } else {
             format!(".{stem}-{attempt}.{TAKE_EXTENSION}{PARTIAL_SUFFIX}")
-        };
-        let path = folder.join(name);
+        }
+    })
+}
+
+/// Creates a fresh hidden partial from `name(attempt)`, private to the user and
+/// locked until the returned handle is dropped so startup cleanup can tell a
+/// live writer.
+fn create_locked_partial(
+    folder: &Path,
+    name: impl Fn(usize) -> String,
+) -> io::Result<(PathBuf, File)> {
+    for attempt in 0..100 {
+        let path = folder.join(name(attempt));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)
         {
-            Ok(_) => return Ok(path),
+            Ok(file) => {
+                if let Err(error) = file.lock() {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                // Startup cleanup in another instance may have removed the
+                // file between its creation and this lock.
+                if !file.metadata().is_ok_and(|metadata| metadata.nlink() > 0) {
+                    continue;
+                }
+                return Ok((path, file));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -942,19 +952,20 @@ fn is_take(name: &str) -> bool {
     name.starts_with(TAKE_PREFIX) && name.ends_with(&format!(".{TAKE_EXTENSION}"))
 }
 
-/// Removes stale partial takes; active recordings keep files fresh.
+/// Removes partial takes whose writer is gone; another running instance holds
+/// its partial's lock while it writes, so its file is kept.
 fn remove_partials(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
-        let stale = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_none_or(|age| age >= ABANDONED_PARTIAL_AGE);
-        if stale && entry.file_name().to_str().is_some_and(is_partial) {
+        if !entry.file_name().to_str().is_some_and(is_partial) {
+            continue;
+        }
+        let Ok(file) = File::open(entry.path()) else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -1097,6 +1108,11 @@ mod tests {
                 plan.output.exists(),
                 "the partial file exists before recording"
             );
+            let probe = fs::File::open(&plan.output).expect("open the partial");
+            assert!(
+                matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "the recording holds the partial's lock"
+            );
             fs::write(&plan.output, b"media").expect("write partial");
             lock(&self.backend.log).plans.push(plan.clone());
             Ok(Box::new(FakeRecording {
@@ -1149,13 +1165,15 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Default)]
     enum Exporting {
         #[default]
         Succeeds,
         Fails,
         /// Writes part of the file, then waits for cancellation.
         Hangs,
+        /// Writes part of the file, then waits for the gate to open.
+        Gated(Arc<AtomicBool>),
     }
 
     #[derive(Default)]
@@ -1189,9 +1207,14 @@ mod tests {
             cancel: &AtomicBool,
             progress: &dyn Fn(f64),
         ) -> Result<(), RecordingError> {
+            let probe = fs::File::open(output).expect("open the export partial");
+            assert!(
+                matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                "the export holds the partial's lock"
+            );
             fs::write(output, b"partial").expect("write export");
             progress(0.5);
-            match self.exporting {
+            match &self.exporting {
                 Exporting::Succeeds => {
                     fs::write(output, b"trimmed").expect("write export");
                     Ok(())
@@ -1208,6 +1231,13 @@ mod tests {
                         RecordingErrorKind::Cancelled,
                         "cancelled",
                     ))
+                }
+                Exporting::Gated(gate) => {
+                    while !gate.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    fs::write(output, b"trimmed").expect("write export");
+                    Ok(())
                 }
             }
         }
@@ -1334,6 +1364,53 @@ mod tests {
         assert_eq!(hanging.snapshot().export, ExportPhase::Idle);
         assert!(files(exports.path()).is_empty());
         assert_eq!(fs::read(&take).expect("take"), b"take");
+    }
+
+    #[test]
+    fn an_export_in_progress_survives_another_start() {
+        let folder = TempDir::new().expect("temp dir");
+        let take = folder.path().join("Kestrel-recording-1.webm");
+        fs::write(&take, b"take").expect("take");
+        let destination = folder.path().join("Kestrel-recording-1-trimmed.webm");
+        let partial = folder
+            .path()
+            .join(".Kestrel-recording-1-trimmed.webm.partial");
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut exporting = exporting_service(Exporting::Gated(Arc::clone(&gate)), folder.path());
+        exporting
+            .export(
+                &take,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                destination.clone(),
+            )
+            .expect("export starts");
+        wait_for_export(&exporting, |export| {
+            matches!(export, ExportPhase::Exporting { percent: 50, .. })
+        });
+        assert!(partial.exists());
+        let restarted = new_service(FakeBackend::new(Script::default()), folder.path());
+        assert!(partial.exists(), "a startup keeps a live export's partial");
+        gate.store(true, Ordering::Release);
+        assert_eq!(
+            wait_for_export(&exporting, finished),
+            ExportPhase::Exported {
+                path: destination.clone()
+            }
+        );
+        assert_eq!(fs::read(&destination).expect("export"), b"trimmed");
+        assert!(
+            !partial.exists(),
+            "the partial is renamed into the finished export"
+        );
+        assert_eq!(
+            files(folder.path()),
+            [
+                "Kestrel-recording-1-trimmed.webm",
+                "Kestrel-recording-1.webm"
+            ]
+        );
+        drop(restarted);
     }
 
     fn options(source: RecordingSource, audio: Vec<AudioTrack>) -> RecordingOptions {
@@ -1639,13 +1716,28 @@ mod tests {
         let folder = TempDir::new().expect("temp dir");
         let abandoned = folder.path().join(".Kestrel-recording-a.webm.partial");
         fs::write(&abandoned, b"x").expect("partial");
-        fs::File::options()
-            .write(true)
-            .open(&abandoned)
-            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(120)))
-            .expect("backdate");
         let in_progress = folder.path().join(".Kestrel-recording-b.webm.partial");
-        fs::write(&in_progress, b"x").expect("fresh partial");
+        let live = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&in_progress)
+            .expect("fresh partial");
+        live.lock().expect("the live writer holds the partial");
+        let crashed_export = folder
+            .path()
+            .join(".Kestrel-recording-e-trimmed.webm.partial");
+        fs::write(&crashed_export, b"x").expect("crashed export partial");
+        let live_export = folder
+            .path()
+            .join(".Kestrel-recording-f-trimmed.webm.partial");
+        let export_writer = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&live_export)
+            .expect("fresh export partial");
+        export_writer
+            .lock()
+            .expect("the live export holds the partial");
         fs::write(folder.path().join("holiday.webm"), b"x").expect("unrelated");
         for name in ["Kestrel-recording-1.webm", "Kestrel-recording-2.webm"] {
             fs::write(folder.path().join(name), b"x").expect("take");
@@ -1662,11 +1754,16 @@ mod tests {
             names,
             ["Kestrel-recording-2.webm", "Kestrel-recording-1.webm"]
         );
-        assert!(!abandoned.exists());
         assert!(
-            in_progress.exists(),
-            "another instance may still be writing it"
+            !abandoned.exists(),
+            "an immediate restart removes a dead writer's partial"
         );
+        assert!(in_progress.exists(), "a live writer's partial is kept");
+        assert!(
+            !crashed_export.exists(),
+            "an immediate restart removes a crashed export's partial"
+        );
+        assert!(live_export.exists(), "a live export's partial is kept");
         assert!(folder.path().join("holiday.webm").exists());
         let unchanged = service.snapshot().generation;
         service.refresh();
