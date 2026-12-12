@@ -85,6 +85,7 @@ Entering commands from a terminal uses `flatpak run io.github.kamleshkc2002.Kest
 - A trigger is an optional unique code that starts with a symbol, such as `;addr`. Typing it in the command bar finds the snippet, and Enter inserts it. A trigger never expands while you type in another app.
 - Snippets are stored atomically in a mode-0600 file in a mode-0700 directory; files keep the literal `{{...}}` variables.
 - The library and editor work without an insertion provider. Insert needs `wtype` on Wayland or `xdotool` on X11; automatic selection uses the provider for the session you are in. Until one is found, the feature shows as limited and Insert stays greyed out with the reason.
+- On the Notes page, your saved snippets and their search come first. The editor opens from **New snippet** or **Edit** and closes after Save or Cancel.
 - Insert hides Kestrel and types into the app you were using. If modifier keys stay held or Kestrel keeps the focus, nothing is typed and the window returns with the reason.
 - Alt+Up and Alt+Down move the current line or selected lines in the snippet editor; Ctrl+Z undoes a move.
 
