@@ -2,10 +2,13 @@
 //! pause/resume, and failure-safe takes.
 //!
 //! One session runs at a time on the `kestrel-recording` worker. A take is
-//! written to a hidden `.partial` file and renamed only once the recorder
+//! written to a hidden `.partial.lock` file and renamed only once the recorder
 //! completes it; cancelled and failed sessions remove the partial file, and
 //! leftovers from a crash are removed when the service starts unless another
-//! running instance still holds the partial's lock.
+//! running instance still holds the partial's lock. Older versions wrote a
+//! plain `.partial` without a lock; treating one untouched for a minute as
+//! abandoned is only a heuristic, so a live older recording that stops writing
+//! for that long can still be swept.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -28,13 +31,21 @@ use crate::capture::image::{Rect, RgbaImage};
 
 const TAKE_PREFIX: &str = "Kestrel-recording-";
 const TAKE_EXTENSION: &str = "webm";
-const PARTIAL_SUFFIX: &str = ".partial";
+/// Suffix of partials from earlier versions, which never held a lock.
+const LEGACY_PARTIAL_SUFFIX: &str = ".partial";
+/// Suffix of partials written by this version, whose writer holds the lock.
+/// It deliberately does not end in `.partial`, which an older version's sweep
+/// matches by age alone.
+const LOCKED_PARTIAL_SUFFIX: &str = ".partial.lock";
 /// Maximum listed takes, newest first.
 pub const MAX_LISTED_TAKES: usize = 10;
 /// Recording does not start, and stops, below this many free bytes.
 pub const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 const SPACE_CHECK: Duration = Duration::from_secs(1);
+/// Age after which an untouched partial from an older version is treated as
+/// abandoned.
+const ABANDONED_PARTIAL_AGE: Duration = Duration::from_secs(60);
 /// Minimum recording area side in pixels.
 pub const MIN_AREA_SIDE: u32 = 16;
 
@@ -871,9 +882,9 @@ fn export_partial(destination: &Path) -> io::Result<(PathBuf, File)> {
         .into_owned();
     create_locked_partial(folder, |attempt| {
         if attempt == 0 {
-            format!(".{name}{PARTIAL_SUFFIX}")
+            format!(".{name}{LOCKED_PARTIAL_SUFFIX}")
         } else {
-            format!(".{name}-{attempt}{PARTIAL_SUFFIX}")
+            format!(".{name}-{attempt}{LOCKED_PARTIAL_SUFFIX}")
         }
     })
 }
@@ -884,9 +895,9 @@ fn create_partial(folder: &Path) -> io::Result<(PathBuf, File)> {
     let stem = take_stem();
     create_locked_partial(folder, |attempt| {
         if attempt == 0 {
-            format!(".{stem}.{TAKE_EXTENSION}{PARTIAL_SUFFIX}")
+            format!(".{stem}.{TAKE_EXTENSION}{LOCKED_PARTIAL_SUFFIX}")
         } else {
-            format!(".{stem}-{attempt}.{TAKE_EXTENSION}{PARTIAL_SUFFIX}")
+            format!(".{stem}-{attempt}.{TAKE_EXTENSION}{LOCKED_PARTIAL_SUFFIX}")
         }
     })
 }
@@ -944,28 +955,50 @@ fn final_path(folder: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
 }
 
-fn is_partial(name: &str) -> bool {
-    name.starts_with(&format!(".{TAKE_PREFIX}")) && name.ends_with(PARTIAL_SUFFIX)
+fn is_locked_partial(name: &str) -> bool {
+    name.starts_with(&format!(".{TAKE_PREFIX}")) && name.ends_with(LOCKED_PARTIAL_SUFFIX)
+}
+
+fn is_legacy_partial(name: &str) -> bool {
+    name.starts_with(&format!(".{TAKE_PREFIX}")) && name.ends_with(LEGACY_PARTIAL_SUFFIX)
 }
 
 fn is_take(name: &str) -> bool {
     name.starts_with(TAKE_PREFIX) && name.ends_with(&format!(".{TAKE_EXTENSION}"))
 }
 
-/// Removes partial takes whose writer is gone; another running instance holds
-/// its partial's lock while it writes, so its file is kept.
+/// Older versions wrote no lock, so age is only a heuristic: a live older
+/// recording that goes a minute without writing can still be swept.
+fn legacy_partial_is_abandoned(entry: &fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|age| age >= ABANDONED_PARTIAL_AGE)
+}
+
+/// Removes partial takes whose writer is gone. Two instances of the same build
+/// can share a folder (release and development builds default to separate
+/// ones), so this version's partials are kept while another running instance
+/// holds their lock. A legacy partial is swept once untouched for a minute;
+/// that heuristic lowers but cannot rule out removing a live older recording.
 fn remove_partials(folder: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_partial) {
-            continue;
-        }
-        let Ok(file) = File::open(entry.path()) else {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if file.try_lock().is_ok() {
+        if is_locked_partial(&name) {
+            let Ok(file) = File::open(entry.path()) else {
+                continue;
+            };
+            if file.try_lock().is_ok() {
+                let _ = fs::remove_file(entry.path());
+            }
+        } else if is_legacy_partial(&name) && legacy_partial_is_abandoned(&entry) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -1374,7 +1407,7 @@ mod tests {
         let destination = folder.path().join("Kestrel-recording-1-trimmed.webm");
         let partial = folder
             .path()
-            .join(".Kestrel-recording-1-trimmed.webm.partial");
+            .join(".Kestrel-recording-1-trimmed.webm.partial.lock");
         let gate = Arc::new(AtomicBool::new(false));
         let mut exporting = exporting_service(Exporting::Gated(Arc::clone(&gate)), folder.path());
         exporting
@@ -1712,11 +1745,37 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_partial_is_invisible_to_the_previous_sweep() {
+        let folder = TempDir::new().expect("temp dir");
+        let (recording, _recording_lock) =
+            create_partial(folder.path()).expect("recording partial");
+        let (export, _export_lock) =
+            export_partial(&folder.path().join("Kestrel-recording-1-trimmed.webm"))
+                .expect("export partial");
+        // 1.1.0's sweep removed hidden take-prefixed names ending in `.partial`.
+        let previous_sweep =
+            |name: &str| name.starts_with(".Kestrel-recording-") && name.ends_with(".partial");
+        for partial in [recording, export] {
+            let name = partial
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !previous_sweep(&name),
+                "{name} must not be swept by an older version"
+            );
+            assert!(is_locked_partial(&name), "{name}");
+            assert!(!is_legacy_partial(&name), "{name}");
+        }
+    }
+
+    #[test]
     fn crash_leftovers_are_removed_and_takes_listed_newest_first() {
         let folder = TempDir::new().expect("temp dir");
-        let abandoned = folder.path().join(".Kestrel-recording-a.webm.partial");
+        let abandoned = folder.path().join(".Kestrel-recording-a.webm.partial.lock");
         fs::write(&abandoned, b"x").expect("partial");
-        let in_progress = folder.path().join(".Kestrel-recording-b.webm.partial");
+        let in_progress = folder.path().join(".Kestrel-recording-b.webm.partial.lock");
         let live = fs::File::options()
             .write(true)
             .create_new(true)
@@ -1725,11 +1784,11 @@ mod tests {
         live.lock().expect("the live writer holds the partial");
         let crashed_export = folder
             .path()
-            .join(".Kestrel-recording-e-trimmed.webm.partial");
+            .join(".Kestrel-recording-e-trimmed.webm.partial.lock");
         fs::write(&crashed_export, b"x").expect("crashed export partial");
         let live_export = folder
             .path()
-            .join(".Kestrel-recording-f-trimmed.webm.partial");
+            .join(".Kestrel-recording-f-trimmed.webm.partial.lock");
         let export_writer = fs::File::options()
             .write(true)
             .create_new(true)
@@ -1738,6 +1797,15 @@ mod tests {
         export_writer
             .lock()
             .expect("the live export holds the partial");
+        let legacy_fresh = folder.path().join(".Kestrel-recording-g.webm.partial");
+        fs::write(&legacy_fresh, b"x").expect("legacy partial");
+        let legacy_old = folder.path().join(".Kestrel-recording-h.webm.partial");
+        fs::write(&legacy_old, b"x").expect("legacy partial");
+        fs::File::options()
+            .write(true)
+            .open(&legacy_old)
+            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(120)))
+            .expect("backdate");
         fs::write(folder.path().join("holiday.webm"), b"x").expect("unrelated");
         for name in ["Kestrel-recording-1.webm", "Kestrel-recording-2.webm"] {
             fs::write(folder.path().join(name), b"x").expect("take");
@@ -1764,6 +1832,14 @@ mod tests {
             "an immediate restart removes a crashed export's partial"
         );
         assert!(live_export.exists(), "a live export's partial is kept");
+        assert!(
+            legacy_fresh.exists(),
+            "a fresh partial from an older version may still be recording"
+        );
+        assert!(
+            !legacy_old.exists(),
+            "an old partial from an older version is removed"
+        );
         assert!(folder.path().join("holiday.webm").exists());
         let unchanged = service.snapshot().generation;
         service.refresh();
