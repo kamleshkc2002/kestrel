@@ -105,8 +105,8 @@ mod tests {
     use kestrel_services::microphone::MicrophoneCommand;
     #[test]
     fn disabled_audio_service_does_not_accept_commands() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
 
         assert_eq!(
@@ -124,8 +124,8 @@ mod tests {
     }
     #[test]
     fn disabled_microphone_service_reports_unknown_and_rejects_commands() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         assert_eq!(
             runtime.microphone_snapshot().mute,

@@ -283,8 +283,8 @@ mod tests {
 
     #[test]
     fn disabled_shelf_refuses_commands() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         let error = runtime
             .shelf_add(ShelfInput::Text("test".to_owned()))
@@ -297,8 +297,8 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("temporary directory");
         let path = directory.path().join("notes.txt");
         std::fs::write(&path, b"plain text\n").expect("fixture writes");
-        let runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         let error = runtime
             .shelf_install_prepare(&path)
             .expect_err("text is not a package");
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn enabled_shelf_adds_pins_and_clears_without_touching_disk() {
-        let mut runtime = ApplicationRuntime::new(&enabled()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&enabled(), None).expect("runtime builds");
         runtime.start();
         assert_eq!(
             runtime

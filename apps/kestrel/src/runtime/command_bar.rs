@@ -818,8 +818,8 @@ mod tests {
     use kestrel_services::command_bar::{CommandAction, CommandSource};
     #[test]
     fn a_disabled_command_bar_neither_searches_nor_acts() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         let now = SystemClock.local_time();
 
@@ -869,7 +869,7 @@ mod tests {
         configuration
             .set_feature_enabled(COMMAND_BAR_ID, true)
             .expect("feature ID is valid");
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
         let now = SystemClock.local_time();
         assert!(runtime.command_bar_running());
@@ -918,7 +918,7 @@ mod tests {
         configuration
             .set_feature_enabled(COMMAND_BAR_ID, true)
             .expect("feature ID is valid");
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
         // Entries need desktop files for GIO launching.
         runtime.command_applications = entries;

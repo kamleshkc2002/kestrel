@@ -187,7 +187,7 @@ mod tests {
                 .set_feature_enabled(feature, true)
                 .expect("valid feature ID");
         }
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
         assert!(runtime.process_inventory.is_running());
         let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback binds");

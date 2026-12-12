@@ -354,8 +354,8 @@ mod tests {
     use super::*;
     #[test]
     fn a_disabled_camera_never_opens() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         let error = runtime
             .start_camera(std::path::Path::new("/dev/video0"))

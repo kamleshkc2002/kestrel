@@ -465,7 +465,7 @@ mod tests {
         configuration.clipboard.paste_keys = kestrel_core::ClipboardPasteKeys::TypeText;
         configuration.clipboard.paste_plain_text = false;
         configuration.snippets.max_content_bytes = 64;
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
 
         let state = Arc::new(Mutex::new(FakeClipboardState {
             text: Some("42".to_owned()),
@@ -567,8 +567,8 @@ mod tests {
 
     #[test]
     fn clipboard_history_is_inert_until_explicitly_enabled() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
 
         assert_eq!(

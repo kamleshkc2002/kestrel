@@ -112,7 +112,7 @@ mod tests {
         configuration
             .set_feature_enabled(SYSTEM_MONITOR_ID, true)
             .expect("feature ID is valid");
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
 
         runtime.start();
 
@@ -125,7 +125,7 @@ mod tests {
             .set_feature_enabled(SYSTEM_MONITOR_ID, true)
             .expect("feature ID is valid");
         configuration.monitoring.refresh_interval_millis = 60_000;
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
 
         assert!(matches!(
@@ -142,7 +142,7 @@ mod tests {
         configuration
             .set_feature_enabled(SYSTEM_MONITOR_ID, true)
             .expect("feature ID is valid");
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
         let _ = runtime.sample_monitor(Duration::from_secs(1));
         let _ = runtime.sample_monitor(Duration::from_secs(2));
@@ -158,8 +158,8 @@ mod tests {
     }
     #[test]
     fn a_disabled_speed_test_never_starts_or_transfers() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
 
         let error = runtime

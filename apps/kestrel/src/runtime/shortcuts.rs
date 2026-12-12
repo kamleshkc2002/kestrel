@@ -132,8 +132,8 @@ mod tests {
     }
     #[test]
     fn disabled_global_shortcuts_never_register() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         let (sender, _receiver) = async_channel::unbounded();
         runtime.set_command_sender(sender);
         runtime.start();
@@ -156,7 +156,7 @@ mod tests {
         configuration
             .set_feature_enabled(COMMAND_BAR_ID, true)
             .expect("valid feature ID");
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
 
         assert_eq!(runtime.command_gate(CommandLineAction::ShowWindow), None);

@@ -233,6 +233,7 @@ fn main() -> glib::ExitCode {
             status_notifier: tray_capability,
             overlay: layer_shell::overlay_capability(&layer_shell::observed_placement()),
         },
+        kestrel::update_state::state_path(),
     )
     .expect("built-in features have valid IDs");
     runtime.set_command_sender(commands.clone());
