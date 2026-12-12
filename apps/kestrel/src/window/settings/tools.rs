@@ -353,9 +353,10 @@ pub(super) fn add_clipboard_limits_group(
     clipboard_group.add(&layout);
 
     let combinations = kestrel::ClipboardPasteKeys::ALL;
+    let subtitle = paste_keys_subtitle(clipboard.policy.paste_keys);
     let paste_keys = adw::ComboRow::builder()
-        .title("Paste method")
-        .subtitle(clipboard.policy.paste_keys.description())
+        .title("Default paste shortcut")
+        .subtitle(&subtitle)
         .model(&gtk::StringList::new(
             &combinations
                 .iter()
@@ -372,9 +373,9 @@ pub(super) fn add_clipboard_limits_group(
     let sender = commands.clone();
     paste_keys.connect_selected_notify(move |row| {
         if let Some(keys) = combinations.get(row.selected() as usize) {
-            // The subtitle explains the method in effect, including the
-            // typed method's terminal warning.
-            row.set_subtitle(keys.description());
+            // The subtitle keeps the default explanation and adds the method in
+            // effect, including the typed method's warning.
+            row.set_subtitle(&paste_keys_subtitle(*keys));
             let _ = sender.try_send(ApplicationCommand::Clipboard(
                 kestrel::ClipboardCommand::SetPasteKeys(*keys),
             ));
@@ -416,10 +417,26 @@ pub(super) fn add_clipboard_limits_group(
     ));
     filter_rows.push((
         paste_keys.upcast(),
-        "paste method type the text shortcut keystroke ctrl v shift insert previous application"
+        "default paste shortcut method type the text shortcut keystroke ctrl v shift insert \
+         previous application terminals rules"
             .to_owned(),
     ));
     group.add(&clipboard_group);
+}
+
+/// The default shortcut's subtitle, including the selected method's detail.
+fn paste_keys_subtitle(keys: kestrel::ClipboardPasteKeys) -> String {
+    let base = "Used for applications without their own shortcut. Where Kestrel can see the \
+                active application, terminals get Ctrl+Shift+V automatically, and rules in the \
+                configuration file choose others.";
+    if keys == kestrel::ClipboardPasteKeys::TypeText {
+        format!(
+            "{base} Type the text types into every application. {}",
+            keys.description()
+        )
+    } else {
+        format!("{base} {}", keys.description())
+    }
 }
 
 /// Turning the second opt-in off asks about the store; deleting is the default.

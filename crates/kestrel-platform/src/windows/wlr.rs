@@ -1,6 +1,6 @@
 use super::{
     WindowBackend, WindowError, WindowErrorKind, WindowHandle, WindowInfo, WindowProvider,
-    bounded_text,
+    WindowProviderMode, bounded_text,
     event_loop::{self, RequestSender},
 };
 use std::{
@@ -37,6 +37,7 @@ struct Data {
     seat: Option<wl_seat::WlSeat>,
     entries: Vec<Entry>,
     next: u64,
+    app_id_only: bool,
 }
 
 impl Default for Data {
@@ -46,12 +47,14 @@ impl Default for Data {
             seat: None,
             entries: Vec::new(),
             next: 1,
+            app_id_only: false,
         }
     }
 }
 
 enum Request {
     Snapshot(mpsc::Sender<Result<Vec<WindowInfo>, WindowError>>),
+    ActiveAppId(mpsc::Sender<Result<Option<String>, WindowError>>),
     Activate(WindowHandle, mpsc::Sender<Result<(), WindowError>>),
     Minimize(WindowHandle, mpsc::Sender<Result<(), WindowError>>),
     Stop,
@@ -64,8 +67,7 @@ pub struct WlrProvider {
 }
 
 impl WlrProvider {
-    /// Connect to the compositor and start the Wayland worker.
-    pub fn new() -> Result<Self, WindowError> {
+    pub(super) fn new_with_mode(mode: WindowProviderMode) -> Result<Self, WindowError> {
         let connection = Connection::connect_to_env().map_err(|error| {
             WindowError::new(
                 WindowErrorKind::Disconnected,
@@ -79,12 +81,16 @@ impl WlrProvider {
             )
         })?;
         let (ready_sender, ready_receiver) = mpsc::channel();
+        let app_id_only = mode == WindowProviderMode::AppIdOnly;
         let worker_thread = thread::Builder::new()
             .name("kestrel-windows".into())
             .spawn(move || {
                 let mut queue = connection.new_event_queue();
                 let queue_handle = queue.handle();
-                let mut data = Data::default();
+                let mut data = Data {
+                    app_id_only,
+                    ..Data::default()
+                };
                 connection.display().get_registry(&queue_handle, ());
                 let _ = queue.roundtrip(&mut data);
                 let ready = data.manager.is_some() && data.seat.is_some();
@@ -101,6 +107,18 @@ impl WlrProvider {
                         match request {
                             Request::Snapshot(reply) => {
                                 let _ = reply.send(Ok(snapshot(data)));
+                            }
+                            Request::ActiveAppId(reply) => {
+                                let result = queue
+                                    .roundtrip(data)
+                                    .map_err(|error| {
+                                        WindowError::new(
+                                            WindowErrorKind::Disconnected,
+                                            format!("Wayland roundtrip failed: {error}"),
+                                        )
+                                    })
+                                    .map(|_| active_app_id(data));
+                                let _ = reply.send(result);
                             }
                             Request::Activate(handle, reply) => {
                                 let _ = reply.send(request_action(data, handle, true));
@@ -166,6 +184,19 @@ fn snapshot(data: &Data) -> Vec<WindowInfo> {
         .collect()
 }
 
+fn store_title(entry: &mut Entry, app_id_only: bool, title: &str) {
+    if !app_id_only {
+        entry.title = bounded_text(title);
+    }
+}
+
+fn active_app_id(data: &Data) -> Option<String> {
+    data.entries
+        .iter()
+        .find(|entry| !entry.closed && entry.active)
+        .and_then(|entry| entry.app_id.clone())
+}
+
 fn request_action(data: &Data, handle: WindowHandle, activate: bool) -> Result<(), WindowError> {
     let entry = data
         .entries
@@ -223,6 +254,16 @@ impl WindowProvider for WlrProvider {
         let (sender, receiver) = mpsc::channel();
         self.requests
             .send(Request::Snapshot(sender))
+            .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?;
+        receiver
+            .recv()
+            .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?
+    }
+
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+        let (sender, receiver) = mpsc::channel();
+        self.requests
+            .send(Request::ActiveAppId(sender))
             .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?;
         receiver
             .recv()
@@ -331,10 +372,11 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
             });
             data.entries.len() - 1
         });
+        let app_id_only = data.app_id_only;
         let entry = &mut data.entries[entry_index];
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
-                entry.title = bounded_text(&title)
+                store_title(entry, app_id_only, &title)
             }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 entry.app_id = Some(bounded_text(&app_id))
@@ -372,6 +414,47 @@ mod tests {
             minimized,
             closed,
         }
+    }
+
+    #[test]
+    fn active_app_id_returns_only_the_activated_window() {
+        let mut inactive = test_entry(true, false);
+        inactive.app_id = Some("org.example.Inactive".to_owned());
+        let mut active = test_entry(false, false);
+        active.app_id = Some("org.example.Active".to_owned());
+        active.active = true;
+        let mut closed = test_entry(false, true);
+        closed.app_id = Some("org.example.Closed".to_owned());
+        closed.active = true;
+        let data = Data {
+            manager: None,
+            seat: None,
+            entries: vec![inactive, active, closed],
+            next: 4,
+            app_id_only: false,
+        };
+        assert_eq!(active_app_id(&data), Some("org.example.Active".to_owned()));
+        let data = Data {
+            entries: Vec::new(),
+            ..data
+        };
+        assert_eq!(active_app_id(&data), None, "no active window falls back");
+    }
+
+    #[test]
+    fn app_id_only_mode_never_stores_a_title() {
+        let mut entry = test_entry(false, false);
+        entry.app_id = Some("org.example.Active".to_owned());
+        entry.active = true;
+        store_title(&mut entry, true, "a private window title");
+        assert!(entry.title.is_empty(), "app-ID-only mode stores no titles");
+
+        let state = Data {
+            entries: vec![entry],
+            app_id_only: true,
+            ..Data::default()
+        };
+        assert_eq!(active_app_id(&state), Some("org.example.Active".to_owned()));
     }
 
     #[test]

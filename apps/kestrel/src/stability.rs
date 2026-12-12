@@ -131,6 +131,8 @@ mod tests {
         "clipboard.max_item_bytes",
         "clipboard.max_items",
         "clipboard.max_total_bytes",
+        "clipboard.paste_key_overrides[].app_id",
+        "clipboard.paste_key_overrides[].keys",
         "clipboard.paste_plain_text",
         "command_bar.enable_applications",
         "command_bar.enable_clipboard",
@@ -276,6 +278,10 @@ executable = "sample"
 
 [[url_cleanup.sites]]
 host = "example.com"
+
+[[clipboard.paste_key_overrides]]
+app_id = "kitty"
+keys = "ctrl_shift_v"
 "#;
         let configuration = config::import_string(sample)
             .expect("sample configuration imports")

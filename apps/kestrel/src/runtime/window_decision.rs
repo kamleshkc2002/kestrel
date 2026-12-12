@@ -13,9 +13,27 @@ pub enum ApplicationWindowDecision {
 /// Kestrel's own windows never appear as results or count as the front window.
 pub(super) fn is_kestrel_window(app_id: Option<&str>) -> bool {
     app_id.is_some_and(|app_id| {
-        app_id.eq_ignore_ascii_case(kestrel_core::APPLICATION_ID)
-            || app_id.eq_ignore_ascii_case("kestrel")
+        let app_id = app_id.trim();
+        [
+            kestrel_core::APPLICATION_ID,
+            "io.github.kamleshkc2002.Kestrel",
+            "io.github.kamleshkc2002.Kestrel.Devel",
+            // X11 reports the WM_CLASS instance, not the desktop app ID.
+            "kestrel",
+            "kestrel-devel",
+        ]
+        .iter()
+        .any(|candidate| app_id.eq_ignore_ascii_case(candidate))
     })
+}
+
+/// The active application to paste into, excluding Kestrel's own windows.
+///
+/// The window lookup returns only an app ID (never a title); an empty or
+/// missing ID, or Kestrel itself, falls back to the default shortcut.
+pub(super) fn active_external_app_id(app_id: Option<&str>) -> Option<String> {
+    let app_id = app_id.map(str::trim).filter(|app_id| !app_id.is_empty())?;
+    (!is_kestrel_window(Some(app_id))).then(|| app_id.to_owned())
 }
 
 fn normalized_window_id(value: &str) -> String {
@@ -83,6 +101,33 @@ mod tests {
         assert_eq!(
             decide_application_window_action(&[], None, &application),
             ApplicationWindowDecision::Launch
+        );
+    }
+
+    #[test]
+    fn active_external_app_id_excludes_kestrel_and_empty_ids() {
+        for kestrel in [
+            "io.github.kamleshkc2002.Kestrel",
+            "io.github.kamleshkc2002.Kestrel.Devel",
+            "kestrel",
+            "kestrel-devel",
+            "  KESTREL  ",
+        ] {
+            assert_eq!(active_external_app_id(Some(kestrel)), None, "{kestrel}");
+        }
+        assert_eq!(
+            active_external_app_id(Some("  kitty  ")),
+            Some("kitty".to_owned())
+        );
+        assert_eq!(
+            active_external_app_id(Some("org.example.Editor")),
+            Some("org.example.Editor".to_owned())
+        );
+        assert_eq!(active_external_app_id(None), None);
+        assert_eq!(
+            active_external_app_id(Some("   ")),
+            None,
+            "blank ids fall back"
         );
     }
 }

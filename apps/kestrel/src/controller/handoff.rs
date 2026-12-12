@@ -114,12 +114,12 @@ impl ApplicationController {
                                     stage,
                                     PasteStage::WaitingForFocus
                                         | PasteStage::Sending
-                                        | PasteStage::Done
+                                        | PasteStage::Done(_)
                                         | PasteStage::Typed
                                 ),
                                 false,
                                 stage.is_terminal(),
-                                matches!(stage, PasteStage::Done | PasteStage::Typed),
+                                matches!(stage, PasteStage::Done(_) | PasteStage::Typed),
                                 stage.message(),
                             )
                         })

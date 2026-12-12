@@ -140,6 +140,10 @@ pub const DEFAULT_CLIPBOARD_PINNED_MAX_AGE_DAYS: u32 = 90;
 /// `0` would be unlimited retention, which validation rejects.
 pub const MIN_CLIPBOARD_PINNED_MAX_AGE_DAYS: u32 = 1;
 pub const MAX_CLIPBOARD_PINNED_MAX_AGE_DAYS: u32 = 365;
+/// Applications that may have their own paste shortcut.
+pub const MAX_CLIPBOARD_PASTE_KEY_OVERRIDES: usize = 32;
+/// Longest application ID a per-application paste rule accepts.
+pub const MAX_CLIPBOARD_PASTE_APP_ID_CHARS: usize = 128;
 
 pub const MIN_SNIPPET_CONTENT_BYTES: u32 = 1;
 pub const DEFAULT_SNIPPET_CONTENT_BYTES: u32 = 64 * 1024;
@@ -1803,7 +1807,7 @@ pub enum ShortcutEditError {
 }
 
 /// User intent for the bounded, memory-only clipboard history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardConfiguration {
     #[serde(default = "default_clipboard_max_items")]
     pub max_items: u32,
@@ -1829,6 +1833,9 @@ pub struct ClipboardConfiguration {
     /// The keystroke sent to paste an entry into the previous application.
     #[serde(default)]
     pub paste_keys: ClipboardPasteKeys,
+    /// Per-application paste shortcuts; `type_text` is not allowed here.
+    #[serde(default)]
+    pub paste_key_overrides: Vec<PasteKeyOverride>,
     /// Keeps pinned text entries in an encrypted store across restarts.
     #[serde(default)]
     pub keep_pinned: bool,
@@ -1888,6 +1895,16 @@ impl ClipboardPasteKeys {
             }
         }
     }
+}
+
+/// One application's own paste shortcut.
+///
+/// `type_text` is deliberately allowed in storage for reuse of the shortcut
+/// type; the configuration reader rejects it per application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteKeyOverride {
+    pub app_id: String,
+    pub keys: ClipboardPasteKeys,
 }
 
 /// How the clipboard history panel lays out entries.
@@ -1958,6 +1975,7 @@ impl Default for ClipboardConfiguration {
             paste_plain_text: true,
             history_layout: ClipboardLayout::List,
             paste_keys: ClipboardPasteKeys::CtrlV,
+            paste_key_overrides: Vec::new(),
             keep_pinned: false,
             pinned_max_age_days: DEFAULT_CLIPBOARD_PINNED_MAX_AGE_DAYS,
         }

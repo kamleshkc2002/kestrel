@@ -31,6 +31,15 @@ pub enum WindowBackend {
     ExtForeignToplevelList,
 }
 
+/// What a provider is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowProviderMode {
+    /// The full command-bar window list, including titles.
+    Full,
+    /// Only the active window's application ID; title events are discarded.
+    AppIdOnly,
+}
+
 impl WindowBackend {
     /// Returns the human-readable backend label.
     pub fn label(self) -> &'static str {
@@ -130,6 +139,12 @@ pub trait WindowProvider: Send {
     fn backend(&self) -> WindowBackend;
     /// Lists currently tracked windows.
     fn windows(&mut self) -> Result<Vec<WindowInfo>, WindowError>;
+    /// Returns only the active window's application ID, never its title.
+    ///
+    /// Backends without an active-window state return `Ok(None)`. This path
+    /// exists so a caller that only needs the paste target does not enumerate
+    /// windows or read titles.
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError>;
     /// Requests activation of a window.
     fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError>;
     /// Requests minimization of a window.
@@ -195,13 +210,29 @@ fn wayland_globals() -> Result<Vec<String>, WindowProviderUnavailable> {
     Ok(globals.names)
 }
 
-/// Discovers the best window provider for the active graphical session.
+/// Discovers the best full window provider for the active graphical session.
 pub fn discover_window_provider() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> {
+    discover_window_provider_with(WindowProviderMode::Full)
+}
+
+/// Discovers a provider that reads only the active window's application ID.
+///
+/// On COSMIC and wlroots the provider ignores title events, so the paste path
+/// never holds window titles. The read-only ext list cannot report the active
+/// window and is rejected here.
+pub fn discover_active_app_id_provider()
+-> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> {
+    discover_window_provider_with(WindowProviderMode::AppIdOnly)
+}
+
+fn discover_window_provider_with(
+    mode: WindowProviderMode,
+) -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let globals = wayland_globals()?;
         let has_global = |name: &str| globals.iter().any(|global| global == name);
         if has_global("zcosmic_toplevel_info_v1") && has_global("zcosmic_toplevel_manager_v1") {
-            return cosmic::CosmicProvider::new()
+            return cosmic::CosmicProvider::new_with_mode(mode)
                 .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
                 .map_err(|error| WindowProviderUnavailable {
                     summary: format!(
@@ -212,7 +243,7 @@ pub fn discover_window_provider() -> Result<Box<dyn WindowProvider>, WindowProvi
                 });
         }
         if has_global("zwlr_foreign_toplevel_manager_v1") {
-            return wlr::WlrProvider::new()
+            return wlr::WlrProvider::new_with_mode(mode)
                 .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
                 .map_err(|error| WindowProviderUnavailable {
                     summary: format!(
@@ -223,6 +254,16 @@ pub fn discover_window_provider() -> Result<Box<dyn WindowProvider>, WindowProvi
                 });
         }
         if has_global("ext_foreign_toplevel_list_v1") {
+            if mode == WindowProviderMode::AppIdOnly {
+                return Err(WindowProviderUnavailable {
+                    summary: "This compositor offers only the read-only foreign-toplevel list, \
+                              which does not report the active window."
+                        .into(),
+                    remediation: "Use COSMIC, a wlroots compositor, or an X11 session for \
+                                  per-application paste shortcuts."
+                        .into(),
+                });
+            }
             return ext::ExtProvider::new()
                 .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
                 .map_err(|error| WindowProviderUnavailable {
@@ -296,6 +337,15 @@ mod x11 {
             .reply()
             .map(|reply| reply.atom)
             .map_err(|error| WindowError::new(WindowErrorKind::Backend, error.to_string()))
+    }
+
+    /// The instance part of `WM_CLASS`, which is the app ID paste rules match.
+    pub(super) fn wm_class_app_id(value: &[u8]) -> Option<String> {
+        value
+            .split(|byte| *byte == 0)
+            .next()
+            .map(|class_name| String::from_utf8_lossy(class_name).into_owned())
+            .filter(|class_name| !class_name.is_empty())
     }
 
     impl X11Provider {
@@ -391,16 +441,13 @@ mod x11 {
                 .unwrap_or_default()
         }
 
+        fn app_id(&self, window: Window) -> Option<String> {
+            self.property(window, self.atoms.wm_class, AtomEnum::STRING.into())
+                .and_then(|value| wm_class_app_id(&value))
+        }
+
         fn info(&self, window: Window, active_window: Window) -> WindowInfo {
-            let app_id = self
-                .property(window, self.atoms.wm_class, AtomEnum::STRING.into())
-                .and_then(|value| {
-                    value
-                        .split(|byte| *byte == 0)
-                        .next()
-                        .map(|class_name| String::from_utf8_lossy(class_name).into_owned())
-                })
-                .filter(|class_name| !class_name.is_empty());
+            let app_id = self.app_id(window);
             let minimized = self
                 .property(window, self.atoms.state, AtomEnum::ATOM.into())
                 .map(|value| {
@@ -441,6 +488,21 @@ mod x11 {
                 .take(MAX_WINDOWS)
                 .map(|window| self.info(window, active_window))
                 .collect())
+        }
+
+        fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+            let active_window = self
+                .property(self.root, self.atoms.active, AtomEnum::WINDOW.into())
+                .and_then(|value| {
+                    value
+                        .get(..X11_WORD_BYTES)
+                        .map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                })
+                .unwrap_or(0);
+            if active_window == 0 {
+                return Ok(None);
+            }
+            Ok(self.app_id(active_window))
         }
 
         fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError> {
@@ -496,5 +558,19 @@ mod tests {
     #[test]
     fn titles_are_bounded_on_char_boundaries() {
         assert_eq!(bounded_text(&"é".repeat(300)).chars().count(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn x11_reads_only_the_wm_class_instance_for_the_app_id() {
+        assert_eq!(
+            x11::wm_class_app_id(b"kitty\0Kitty\0"),
+            Some("kitty".to_owned())
+        );
+        assert_eq!(
+            x11::wm_class_app_id(b"kestrel\0Kestrel\0"),
+            Some("kestrel".to_owned())
+        );
+        assert_eq!(x11::wm_class_app_id(b"\0Kitty\0"), None);
+        assert_eq!(x11::wm_class_app_id(b""), None);
     }
 }

@@ -138,6 +138,11 @@ impl WindowProvider for ExtProvider {
             .map_err(|_| WindowError::disconnected("Wayland worker stopped"))?
     }
 
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+        // The read-only list protocol has no active-window state.
+        Ok(None)
+    }
+
     fn activate(&mut self, _handle: WindowHandle) -> Result<(), WindowError> {
         Err(WindowError::unsupported(
             "ext_foreign_toplevel_list_v1 has no activation request",

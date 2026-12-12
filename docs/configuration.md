@@ -37,6 +37,23 @@ is 1–365 (default 90) and unlimited retention is rejected. Without a usable ke
 stay in memory and the Clipboard page shows the remedy. The switch, the saved count and bytes,
 Delete saved pins, and Reset appear on the Clipboard page.
 
+`[clipboard] paste_keys` is the default paste shortcut: `ctrl_v` (the default), `ctrl_shift_v`,
+`shift_insert`, or `type_text`. When a clipboard entry is pasted by shortcut, Kestrel reads only
+the active window's application ID and may choose a different shortcut. Each
+`[[clipboard.paste_key_overrides]]` entry gives one application its own shortcut:
+
+```toml
+[[clipboard.paste_key_overrides]]
+app_id = "org.example.Editor"
+keys = "shift_insert"
+```
+
+`app_id` is trimmed and matched case-insensitively; `keys` is `ctrl_v`, `ctrl_shift_v`, or
+`shift_insert` (`type_text` is global only). Up to 32 entries are kept, app IDs must be unique,
+and an empty, overlong, repeated, or otherwise invalid entry is reported and skipped while the
+rest still apply. Where the desktop cannot report the active window, the default shortcut is
+used.
+
 `[url_cleanup] automatic` is `false` by default and turns on automatic
 cleaning of a single copied link. `extra_global` adds parameter names that
 apply to every site, and each `[[url_cleanup.sites]]` entry has `host`,

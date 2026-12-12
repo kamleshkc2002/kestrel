@@ -1,7 +1,59 @@
 //! Clipboard history runtime features.
 
+use std::sync::Arc;
+
+use super::window_decision::active_external_app_id;
 use super::*;
 use kestrel_platform::secret_service::{PinKeyStore, SecretServiceKeyStore};
+use kestrel_platform::windows::discover_active_app_id_provider;
+use kestrel_services::paste::PasteTargetSource;
+
+/// Names the active application at paste time without reading window titles.
+///
+/// The clipboard worker asks a clone on a disposable lookup thread. On COSMIC
+/// and wlroots the provider runs in app-ID-only mode, so title events are never
+/// stored. Discovery is retried for each paste; an unsupported or transiently
+/// unavailable session simply falls back for that paste, so no state is carried
+/// between clones.
+#[derive(Clone)]
+struct WindowPasteTargetSource;
+
+impl WindowPasteTargetSource {
+    fn new() -> Self {
+        Self
+    }
+}
+
+impl PasteTargetSource for WindowPasteTargetSource {
+    fn active_app_id(&mut self) -> Option<String> {
+        let mut provider = match discover_active_app_id_provider() {
+            Ok(provider) => provider,
+            Err(error) => {
+                log::debug!(
+                    target: CLIPBOARD_HISTORY_ID,
+                    "paste target lookup is unavailable: {error}"
+                );
+                return None;
+            }
+        };
+        let app_id = provider.active_app_id();
+        drop(provider);
+        match app_id {
+            Ok(app_id) => active_external_app_id(app_id.as_deref()),
+            Err(error) => {
+                log::debug!(
+                    target: CLIPBOARD_HISTORY_ID,
+                    "paste target lookup failed: {error}"
+                );
+                None
+            }
+        }
+    }
+
+    fn clone_source(&self) -> Box<dyn PasteTargetSource> {
+        Box::new(self.clone())
+    }
+}
 
 /// What a manual clean of the clipboard's single link did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +311,8 @@ impl ApplicationRuntime {
         self.clipboard_paste_unavailable = unavailable.clone();
         self.clipboard_history
             .set_paste_provider(provider, unavailable);
+        self.clipboard_history
+            .set_paste_target_source(Some(Box::new(WindowPasteTargetSource::new())));
     }
 
     /// Why pasting an entry cannot send a keystroke, with a remedy.
