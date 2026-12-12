@@ -9,7 +9,7 @@ title: Features
 
 - Not yet tried on real hardware: keyboard lights, Bluetooth accessory batteries, and the Edit and Copy buttons in screenshot notifications.
 - The status overlay needs layer-shell (COSMIC, KDE Plasma, Sway, Hyprland, and other wlroots compositors), so it is unavailable on GNOME.
-- Keyboard shortcuts need the desktop's shortcuts portal (KDE Plasma, GNOME 48+, Hyprland) or X11; elsewhere, bind `kestrel --command` in your desktop's shortcut settings.
+- Keyboard shortcuts need the desktop's shortcuts portal (KDE Plasma, GNOME 48+, Hyprland) or X11; elsewhere, bind the command from Copy command in your desktop's shortcut settings.
 - Downloads and installs are never automatic: the AppImage can update itself only after **Get update** and **Install and restart** (see [Update check](#update-check)); otherwise download each preview by hand.
 
 ## Flatpak
@@ -268,7 +268,7 @@ Entering commands from a terminal uses `flatpak run io.github.kamleshkc2002.Kest
 
 The Shortcuts page sets keys up without editing files: **Add shortcut** picks an action and records a key combination, and each binding has Change key, Copy command, and Remove. Keys are registered where the desktop allows it (see [Keyboard shortcuts](#keyboard-shortcuts--globalshortcuts)); elsewhere the page explains how to add each one as a custom shortcut.
 
-`kestrel --command <id>` sends one action to the running instance; when none is running, the app starts, opens its window, and runs the action. Bind it in your desktop's custom-shortcut settings (GNOME Settings → Keyboard → Custom Shortcuts, KDE System Settings → Shortcuts → Add Command, COSMIC Settings → Input devices → Keyboard → Keyboard shortcuts → Custom shortcuts, or your compositor config); Copy command on the Shortcuts page copies the line for a binding:
+`kestrel --command <id>` sends one action to the running instance; when none is running, the app starts, opens its window, and runs the action. Bind it in your desktop's custom-shortcut settings (GNOME Settings → Keyboard → Custom Shortcuts, KDE System Settings → Shortcuts → Add Command, COSMIC Settings → Input devices → Keyboard → Keyboard shortcuts → Custom shortcuts, or your compositor config). Copy command on the Shortcuts page copies a line that starts this installation — the AppImage's absolute path, `flatpak run <app id>` inside the Flatpak, or the running executable's path for a development build — followed by `--command <id>`. From a terminal, the same IDs work as:
 
 ```bash
 kestrel --command command-bar.open        # floating command bar
@@ -293,7 +293,7 @@ IDs cover the window, command bar, quick panel (`quick-panel.open`), clipboard q
 ### Keyboard shortcuts — `global.shortcuts`
 
 - **Default:** disabled; enabling it in the Feature Hub registers the configured bindings.
-- **Providers:** the `GlobalShortcuts` portal where the desktop exports it (KDE Plasma, GNOME 48+, Hyprland), which may ask you to confirm or change each key; `XGrabKey` on real X11 sessions, which reports a combination another client already holds. Other sessions show the feature as unsupported and point to `kestrel --command`.
+- **Providers:** the `GlobalShortcuts` portal where the desktop exports it (KDE Plasma, GNOME 48+, Hyprland), which may ask you to confirm or change each key; `XGrabKey` on real X11 sessions, which reports a combination another client already holds. Other sessions show the feature as unsupported and point to Copy command.
 - **Configuration:** up to 32 bindings, edited on the Shortcuts page or in the configuration file; each `trigger` needs at least one modifier (`CTRL`, `ALT`, `SHIFT`, `LOGO`) plus an XKB key name, and a key or action already bound is refused. Defaults:
 
 ```toml

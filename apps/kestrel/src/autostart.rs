@@ -217,15 +217,22 @@ pub fn autostart_path_in(config_home: &Path) -> Result<PathBuf, AutostartError> 
 
 /// Resolves the executable, preferring an absolute `APPIMAGE`.
 pub fn executable_path() -> Result<PathBuf, AutostartError> {
-    if let Some(appimage) = non_empty_var("APPIMAGE") {
+    executable_path_from(non_empty_var("APPIMAGE"), env::current_exe())
+}
+
+/// Resolves the executable from explicit inputs, preferring an absolute `APPIMAGE`.
+pub(crate) fn executable_path_from(
+    appimage: Option<PathBuf>,
+    current_exe: Result<PathBuf, io::Error>,
+) -> Result<PathBuf, AutostartError> {
+    if let Some(appimage) = appimage {
         if appimage.is_absolute() {
             validate_executable_path(&appimage)?;
             return Ok(appimage);
         }
     }
 
-    let executable =
-        env::current_exe().map_err(|source| AutostartError::CurrentExecutable { source })?;
+    let executable = current_exe.map_err(|source| AutostartError::CurrentExecutable { source })?;
     validate_executable_path(&executable)?;
     Ok(executable)
 }

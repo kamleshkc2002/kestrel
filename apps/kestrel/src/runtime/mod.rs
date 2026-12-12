@@ -214,6 +214,8 @@ pub struct ApplicationRuntime {
     /// Known configured bindings.
     shortcut_requests: Vec<ShortcutRequest>,
     shortcut_bindings: Vec<kestrel_core::ShortcutBinding>,
+    /// The program that starts this installation, quoted for desktop shortcuts.
+    shortcut_command_program: String,
     /// Unknown configured commands.
     shortcut_skipped: Vec<String>,
     /// One registration attempt per running period, so a declined portal
@@ -661,6 +663,7 @@ impl ApplicationRuntime {
             global_shortcuts: GlobalShortcutService::new(),
             shortcut_requests,
             shortcut_bindings: configuration.shortcuts.bindings.clone(),
+            shortcut_command_program: shortcuts::shortcut_command_program(),
             shortcut_skipped,
             shortcut_attempted: false,
             command_sender: None,
@@ -1064,6 +1067,7 @@ impl ApplicationRuntime {
                 running: self.global_shortcuts_is_running(),
                 configured: &self.shortcut_bindings,
                 skipped: &self.shortcut_skipped,
+                command_program: &self.shortcut_command_program,
             },
             self.capture_presentation(),
             ClipboardPresentation {

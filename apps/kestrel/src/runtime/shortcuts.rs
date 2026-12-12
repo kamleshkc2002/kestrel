@@ -2,6 +2,47 @@
 
 use super::*;
 
+/// The program that starts this installation, quoted for a shell command line.
+///
+/// Resolved once at startup: desktop shortcut settings take a command line.
+pub(super) fn shortcut_command_program() -> String {
+    let appimage = std::env::var_os("APPIMAGE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    shortcut_command_program_for(
+        kestrel_platform::sandbox::flatpak(),
+        appimage,
+        std::env::current_exe(),
+    )
+}
+
+fn shortcut_command_program_for(
+    flatpak: bool,
+    appimage: Option<PathBuf>,
+    current_exe: Result<PathBuf, std::io::Error>,
+) -> String {
+    if flatpak {
+        return format!("flatpak run {}", kestrel_core::APPLICATION_ID);
+    }
+    crate::autostart::executable_path_from(appimage, current_exe)
+        .ok()
+        .and_then(|path| shell_quote(&path))
+        .unwrap_or_else(|| "kestrel".to_owned())
+}
+
+/// Quote one shell word only when it contains characters the shell would split or expand.
+fn shell_quote(path: &Path) -> Option<String> {
+    let value = path.to_str()?;
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&byte))
+    {
+        return Some(value.to_owned());
+    }
+    Some(format!("'{}'", value.replace('\'', "'\\''")))
+}
+
 impl ApplicationRuntime {
     /// Why `action` cannot run now, judged from its feature's registration.
     pub fn command_gate(&self, action: CommandLineAction) -> Option<CommandGate> {
@@ -55,6 +96,7 @@ impl ApplicationRuntime {
             running: self.global_shortcuts_is_running(),
             configured: &self.shortcut_bindings,
             skipped: &self.shortcut_skipped,
+            command_program: &self.shortcut_command_program,
         })
     }
 
@@ -130,6 +172,59 @@ mod tests {
         );
         assert_eq!(skipped, vec!["window.explode".to_owned()]);
     }
+    #[test]
+    fn shortcut_commands_start_this_installation() {
+        let current_exe = || Ok(PathBuf::from("/usr/bin/kestrel"));
+        assert_eq!(
+            shortcut_command_program_for(
+                false,
+                Some(PathBuf::from("/home/kamlesh/Applications/Kestrel.AppImage")),
+                current_exe(),
+            ),
+            "/home/kamlesh/Applications/Kestrel.AppImage",
+            "the AppImage path wins over the mounted executable"
+        );
+        assert_eq!(
+            shortcut_command_program_for(
+                false,
+                None,
+                Ok(PathBuf::from("/home/kamlesh/kestrel/target/debug/kestrel")),
+            ),
+            "/home/kamlesh/kestrel/target/debug/kestrel"
+        );
+        assert_eq!(
+            shortcut_command_program_for(true, None, current_exe()),
+            format!("flatpak run {}", kestrel_core::APPLICATION_ID)
+        );
+        assert_eq!(
+            shortcut_command_program_for(false, None, Err(std::io::Error::other("gone"))),
+            "kestrel"
+        );
+    }
+
+    #[test]
+    fn shortcut_command_paths_are_shell_quoted() {
+        let current_exe = || Ok(PathBuf::from("/usr/bin/kestrel"));
+        assert_eq!(
+            shortcut_command_program_for(
+                false,
+                Some(PathBuf::from("/home/kamlesh/My Apps/Kestrel.AppImage")),
+                current_exe(),
+            ),
+            "'/home/kamlesh/My Apps/Kestrel.AppImage'"
+        );
+        assert_eq!(
+            shortcut_command_program_for(
+                false,
+                Some(PathBuf::from(
+                    "/home/kamlesh/Kestrel's builds/Kestrel.AppImage"
+                )),
+                current_exe(),
+            ),
+            "'/home/kamlesh/Kestrel'\\''s builds/Kestrel.AppImage'"
+        );
+    }
+
     #[test]
     fn disabled_global_shortcuts_never_register() {
         let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
