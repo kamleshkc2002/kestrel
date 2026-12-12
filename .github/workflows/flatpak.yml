@@ -14,7 +14,8 @@ on:
       - "scripts/flatpak-*.sh"
   push:
     # A main push runs the same filtered build to fill the builder cache that
-    # pull requests restore; it uploads nothing else.
+    # pull requests restore; it uploads nothing else. GitHub does not apply
+    # the path filter to a tag push, so every release tag builds the bundle.
     branches:
       - main
     tags:
@@ -124,3 +125,27 @@ jobs:
           path: dist/*.flatpak
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Attach to the GitHub release
+    needs: bundle
+    # Only a tag writes to a release. The AppImage workflow creates it from the
+    # signed AppImage, so the upload waits for it to appear.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Download the bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: Kestrel-x86_64-Flatpak
+          path: dist
+
+      - name: Attach the bundle to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/attach-flatpak-release.sh "$GITHUB_REF_NAME" dist/*.flatpak

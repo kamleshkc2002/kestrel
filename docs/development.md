@@ -173,9 +173,11 @@ inside the tag builds its own tree. Regenerate `cargo-sources.json` in the same
 change if `Cargo.lock` moved, and bump the release version and the screenshot
 in the metainfo.
 
-The Flatpak workflow builds the bundle from the tagged checkout and uploads it
-as an artifact; attach it to the release with
-`gh release upload vX.Y.Z Kestrel-X.Y.Z-x86_64.flatpak`.
+The Flatpak workflow builds the bundle from the tagged checkout, waits for the
+AppImage workflow to create the release, and attaches
+`Kestrel-X.Y.Z-x86_64.flatpak` with its `.sha256`; no manual upload is needed.
+A bundle whose name does not match the tag fails the attach step rather than
+publishing a mislabeled release asset.
 
 ### Flathub submission
 
