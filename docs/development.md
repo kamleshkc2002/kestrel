@@ -357,8 +357,8 @@ Each scenario prints PASS or FAIL with its expected outcome:
 2. **SIGKILL and restart.** A kept-awake instance is killed with `SIGKILL` and
    restarted. The fake logind sees the inhibitor descriptor close, no
    temporary files remain under Kestrel's directories, no selection is still
-   served, and a stale partial recording is removed without appearing as a
-   completed take.
+   served, and a partial recording left by the killed process is removed
+   without appearing as a completed take.
 3. **Dependency appears and disappears.** `grim` and `slurp` are added to a
    directory on `PATH` after startup. Refresh reports the screenshot provider
    as limited, then supported; removing `grim` returns it to unsupported.
@@ -385,7 +385,8 @@ Scenarios that need a real desktop session stay manual:
 - Revoke Logind, NetworkManager, or BlueZ access with polkit while the feature
   is open.
 - Kill Kestrel during a real recording and restart it: the hidden `.partial`
-  file is removed on a later start and no incomplete take is listed.
+  file is removed on the next start, even immediately after the crash, and no
+  incomplete take is listed.
 
 ## Compatibility table
 

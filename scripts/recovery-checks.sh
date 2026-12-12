@@ -460,8 +460,7 @@ scenario_kill_and_restart() {
   fi
   local recordings="$HOME/Videos/$(profile_directory_name)"
   mkdir -p "$recordings"
-  touch -d '5 minutes ago' \
-    "$recordings/.Kestrel-recording-2026-01-01-00-00-00.webm.partial"
+  : > "$recordings/.Kestrel-recording-2026-01-01-00-00-00.webm.partial.lock"
 
   if [ "$(inhibitor_count)" != "1" ]; then
     printf '  the fake logind did not see the inhibitor (count %s)\n' \
@@ -495,8 +494,8 @@ scenario_kill_and_restart() {
   fi
 
   start_kestrel || return 1
-  if [ -e "$recordings/.Kestrel-recording-2026-01-01-00-00-00.webm.partial" ]; then
-    printf '  a stale partial recording survived the restart\n'
+  if [ -e "$recordings/.Kestrel-recording-2026-01-01-00-00-00.webm.partial.lock" ]; then
+    printf '  a leftover partial recording survived the restart\n'
     return 1
   fi
   if [ -n "$(find "$recordings" -maxdepth 1 -name 'Kestrel-recording-*.webm' \
