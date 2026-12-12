@@ -249,6 +249,12 @@ fn snapshot(state: &State) -> Vec<WindowInfo> {
         .collect()
 }
 
+fn store_title(entry: &mut Entry, app_id_only: bool, title: &str) {
+    if !app_id_only {
+        entry.title = bounded_text(title);
+    }
+}
+
 fn active_app_id(state: &State) -> Option<String> {
     state
         .entries
@@ -391,9 +397,7 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
         let entry = &mut state.entries[entry_index];
         match event {
             ext_foreign_toplevel_handle_v1::Event::Title { title } => {
-                if !app_id_only {
-                    entry.title = bounded_text(&title);
-                }
+                store_title(entry, app_id_only, &title)
             }
             ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 entry.app_id = Some(bounded_text(&app_id))
@@ -516,6 +520,22 @@ mod tests {
             ..state
         };
         assert_eq!(active_app_id(&state), None, "no active window falls back");
+    }
+
+    #[test]
+    fn app_id_only_mode_never_stores_a_title() {
+        let mut entry = test_entry(false, false);
+        entry.app_id = Some("org.example.Active".to_owned());
+        entry.active = true;
+        store_title(&mut entry, true, "a private window title");
+        assert!(entry.title.is_empty(), "app-ID-only mode stores no titles");
+
+        let state = State {
+            entries: vec![entry],
+            app_id_only: true,
+            ..State::default()
+        };
+        assert_eq!(active_app_id(&state), Some("org.example.Active".to_owned()));
     }
 
     #[test]

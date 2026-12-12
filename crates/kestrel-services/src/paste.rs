@@ -83,9 +83,11 @@ pub fn paste_keys_for_app(
 }
 
 /// How long the operation waits and what it sends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteSettings {
     pub keys: ClipboardPasteKeys,
+    /// Per-application rules captured when the paste started.
+    pub paste_key_overrides: Vec<PasteKeyOverride>,
     pub focus_timeout: Duration,
     pub modifier_timeout: Duration,
     pub max_image_bytes: usize,
@@ -98,6 +100,7 @@ impl Default for PasteSettings {
     fn default() -> Self {
         Self {
             keys: ClipboardPasteKeys::CtrlV,
+            paste_key_overrides: Vec::new(),
             focus_timeout: DEFAULT_FOCUS_TIMEOUT,
             modifier_timeout: DEFAULT_MODIFIER_TIMEOUT,
             max_image_bytes: super::clipboard::DEFAULT_MAX_IMAGE_BYTES,
@@ -359,6 +362,8 @@ pub struct PasteOperation {
     payload: PastePayload,
     stage: PasteStage,
     settings: PasteSettings,
+    /// The chord chosen when the paste started; never rewritten by delivery.
+    default_keys: ClipboardPasteKeys,
     handoff: FocusHandoff,
     /// Worker-assigned revision used to drop a stale target reply.
     generation: u64,
@@ -378,12 +383,15 @@ impl PasteOperation {
         settings: PasteSettings,
         now: Instant,
     ) -> Self {
+        let default_keys = settings.keys;
+        let handoff = FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout);
         Self {
             item_id,
             payload: PastePayload::Staged(staged),
             stage: PasteStage::Staged,
             settings,
-            handoff: FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout),
+            default_keys,
+            handoff,
             generation: 0,
             target_deadline: None,
             pending_delivery: None,
@@ -397,12 +405,15 @@ impl PasteOperation {
         settings: PasteSettings,
         now: Instant,
     ) -> Self {
+        let default_keys = settings.keys;
+        let handoff = FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout);
         Self {
             item_id,
             payload: PastePayload::Typed(text),
             stage: PasteStage::Prepared,
             settings,
-            handoff: FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout),
+            default_keys,
+            handoff,
             generation: 0,
             target_deadline: None,
             pending_delivery: None,
@@ -424,6 +435,20 @@ impl PasteOperation {
     /// Whether this operation sends a chord rather than typing.
     pub fn is_chord(&self) -> bool {
         matches!(self.payload, PastePayload::Staged(_))
+    }
+
+    /// The chord chosen when this paste started.
+    pub fn default_keys(&self) -> ClipboardPasteKeys {
+        self.default_keys
+    }
+
+    /// Rules and default captured when this paste started.
+    pub fn target_keys(&self, app_id: Option<&str>) -> ClipboardPasteKeys {
+        paste_keys_for_app(
+            app_id,
+            &self.settings.paste_key_overrides,
+            self.default_keys,
+        )
     }
 
     /// The worker revision that tags a target lookup for this paste.
@@ -579,6 +604,7 @@ impl PasteOperation {
             self.pending_delivery = None;
             return &self.stage;
         }
+        let keys = self.chord_keys(keys);
         self.target_deadline = None;
         if !observation.focus_released {
             // The focus can return to a different application, so this lookup's
@@ -607,6 +633,21 @@ impl PasteOperation {
         self.settings.keys = keys;
         self.send(still_owned, backend, provider);
         &self.stage
+    }
+
+    /// A chord is never `type_text`; a stale policy choice falls back to the
+    /// chord captured when the paste started.
+    fn chord_keys(&self, keys: ClipboardPasteKeys) -> ClipboardPasteKeys {
+        debug_assert_ne!(
+            keys,
+            ClipboardPasteKeys::TypeText,
+            "a chord paste cannot send type_text"
+        );
+        if keys == ClipboardPasteKeys::TypeText {
+            self.default_keys
+        } else {
+            keys
+        }
     }
 
     /// Takes the chosen keys once a re-armed handoff is ready again.
@@ -675,11 +716,12 @@ impl PasteOperation {
                 return;
             }
         }
+        let keys = self.chord_keys(self.settings.keys);
         match holds_staged(backend, staged, &self.settings) {
             Ok(true) => {
                 self.stage = PasteStage::Sending;
-                self.stage = match provider.press_keys(self.settings.keys) {
-                    Ok(()) => PasteStage::Done(self.settings.keys),
+                self.stage = match provider.press_keys(keys) {
+                    Ok(()) => PasteStage::Done(keys),
                     Err(error) => PasteStage::Failed(PasteFailure::new(
                         Some(provider.provider()),
                         error.message,
@@ -829,6 +871,7 @@ mod tests {
     fn settings(keys: ClipboardPasteKeys) -> PasteSettings {
         PasteSettings {
             keys,
+            paste_key_overrides: Vec::new(),
             focus_timeout: Duration::from_secs(1),
             modifier_timeout: Duration::from_millis(500),
             max_image_bytes: 1024,

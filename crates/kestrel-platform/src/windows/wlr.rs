@@ -184,6 +184,12 @@ fn snapshot(data: &Data) -> Vec<WindowInfo> {
         .collect()
 }
 
+fn store_title(entry: &mut Entry, app_id_only: bool, title: &str) {
+    if !app_id_only {
+        entry.title = bounded_text(title);
+    }
+}
+
 fn active_app_id(data: &Data) -> Option<String> {
     data.entries
         .iter()
@@ -370,9 +376,7 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
         let entry = &mut data.entries[entry_index];
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
-                if !app_id_only {
-                    entry.title = bounded_text(&title);
-                }
+                store_title(entry, app_id_only, &title)
             }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 entry.app_id = Some(bounded_text(&app_id))
@@ -435,6 +439,22 @@ mod tests {
             ..data
         };
         assert_eq!(active_app_id(&data), None, "no active window falls back");
+    }
+
+    #[test]
+    fn app_id_only_mode_never_stores_a_title() {
+        let mut entry = test_entry(false, false);
+        entry.app_id = Some("org.example.Active".to_owned());
+        entry.active = true;
+        store_title(&mut entry, true, "a private window title");
+        assert!(entry.title.is_empty(), "app-ID-only mode stores no titles");
+
+        let state = Data {
+            entries: vec![entry],
+            app_id_only: true,
+            ..Data::default()
+        };
+        assert_eq!(active_app_id(&state), Some("org.example.Active".to_owned()));
     }
 
     #[test]

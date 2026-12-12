@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::clipboard_pins::{PIN_RETRY_INTERVAL, PinPersistence};
 use crate::paste::{
     PasteAbandonReason, PasteObservation, PasteOperation, PasteSettings, PasteStage,
-    PasteTargetSource, paste_keys_for_app,
+    PasteTargetSource,
 };
 
 pub use crate::clipboard_pins::{
@@ -2715,7 +2715,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         enum Action {
             None,
             StartLookup(u64),
-            DeliverDefault,
+            DeliverDefault(ClipboardPasteKeys),
             DeliverPending(ClipboardPasteKeys),
         }
         let observation = self.paste_observation;
@@ -2751,7 +2751,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
                     .target_deadline()
                     .is_some_and(|deadline| now >= deadline)
                 {
-                    Action::DeliverDefault
+                    Action::DeliverDefault(paste.default_keys())
                 } else {
                     Action::None
                 }
@@ -2770,8 +2770,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         match action {
             Action::None => {}
             Action::StartLookup(generation) => self.start_paste_target_lookup(generation, now),
-            Action::DeliverDefault => {
-                let keys = self.policy.paste_keys;
+            Action::DeliverDefault(keys) => {
                 self.deliver_pending_paste(now, keys);
             }
             Action::DeliverPending(keys) => {
@@ -2786,9 +2785,11 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
     /// deadline keeps the slot, so later pastes use the default immediately
     /// instead of piling up threads and compositor connections.
     fn start_paste_target_lookup(&mut self, generation: u64, now: Instant) {
+        let Some(default_keys) = self.paste.as_ref().map(PasteOperation::default_keys) else {
+            return;
+        };
         let Some(source) = self.paste_target_source.as_ref() else {
-            let keys = self.policy.paste_keys;
-            self.deliver_pending_paste(now, keys);
+            self.deliver_pending_paste(now, default_keys);
             return;
         };
         if self
@@ -2796,8 +2797,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            let keys = self.policy.paste_keys;
-            self.deliver_pending_paste(now, keys);
+            self.deliver_pending_paste(now, default_keys);
             return;
         }
         let mut source = source.clone_source();
@@ -2816,8 +2816,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
                     target: "clipboard.history",
                     "paste target lookup thread failed to start: {error}"
                 );
-                let keys = self.policy.paste_keys;
-                self.deliver_pending_paste(now, keys);
+                self.deliver_pending_paste(now, default_keys);
             }
         }
     }
@@ -2856,17 +2855,14 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         if paste.is_terminal() || !paste.awaiting_target() || paste.generation() != generation {
             return;
         }
-        let keys = paste_keys_for_app(
-            app_id.as_deref(),
-            &self.policy.paste_key_overrides,
-            self.policy.paste_keys,
-        );
+        let keys = paste.target_keys(app_id.as_deref());
         self.deliver_pending_paste(now, keys);
     }
 
     fn paste_settings(&self) -> PasteSettings {
         PasteSettings {
             keys: self.policy.paste_keys,
+            paste_key_overrides: self.policy.paste_key_overrides.clone(),
             focus_timeout: crate::paste::DEFAULT_FOCUS_TIMEOUT,
             modifier_timeout: crate::paste::DEFAULT_MODIFIER_TIMEOUT,
             max_image_bytes: self.policy.max_image_bytes,
@@ -3641,7 +3637,7 @@ mod tests {
             paste_keys: kestrel_core::ClipboardPasteKeys::CtrlV,
             paste_key_overrides: Vec::new(),
             type_text_max_bytes: 16,
-            paste_target_timeout: Duration::from_millis(10),
+            paste_target_timeout: Duration::from_secs(30),
             clean_links: false,
             url_rules: UrlRules::default(),
             keep_pinned: false,
@@ -5215,6 +5211,7 @@ mod tests {
     fn a_stuck_lookup_keeps_later_pastes_on_the_default_until_it_finishes() {
         let mut paste_policy = long_lived();
         paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlV;
+        paste_policy.paste_target_timeout = Duration::from_millis(100);
         let (mut paste, item_id) = start_gated_paste(paste_policy, Some("kitty"));
         let first = wait_for(&paste.service, |snapshot| {
             snapshot
@@ -5507,6 +5504,90 @@ mod tests {
     }
 
     #[test]
+    fn a_chord_paste_keeps_the_staged_rule_when_the_policy_changes() {
+        let mut paste_policy = long_lived();
+        paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlV;
+        paste_policy.paste_key_overrides = vec![kestrel_core::PasteKeyOverride {
+            app_id: "org.example.Editor".to_owned(),
+            keys: kestrel_core::ClipboardPasteKeys::ShiftInsert,
+        }];
+        let (mut paste, _) = start_gated_paste(paste_policy.clone(), Some("org.example.Editor"));
+
+        let mut changed = paste_policy.clone();
+        changed.paste_keys = kestrel_core::ClipboardPasteKeys::TypeText;
+        changed.paste_key_overrides = vec![kestrel_core::PasteKeyOverride {
+            app_id: "org.example.Editor".to_owned(),
+            keys: kestrel_core::ClipboardPasteKeys::CtrlV,
+        }];
+        paste
+            .service
+            .set_policy(changed)
+            .expect("the policy changes while the lookup waits");
+
+        let _ = paste.release.send(());
+        let snapshot = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            snapshot.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::ShiftInsert
+            )),
+            "the rule captured at staging still applies"
+        );
+        assert_eq!(
+            paste.keys.lock().expect("fake keys").as_slice(),
+            [kestrel_core::ClipboardPasteKeys::ShiftInsert]
+        );
+        paste.service.stop();
+    }
+
+    #[test]
+    fn a_chord_paste_deadline_uses_the_staged_default_after_type_text() {
+        let mut paste_policy = long_lived();
+        paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlV;
+        paste_policy.paste_target_timeout = Duration::from_millis(50);
+        let (mut paste, _) = start_gated_paste(paste_policy.clone(), Some("kitty"));
+
+        let mut changed = paste_policy.clone();
+        changed.paste_keys = kestrel_core::ClipboardPasteKeys::TypeText;
+        changed.paste_key_overrides = Vec::new();
+        paste
+            .service
+            .set_policy(changed)
+            .expect("the policy changes while the lookup waits");
+
+        let snapshot = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            snapshot.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::CtrlV
+            )),
+            "the deadline falls back to the chord captured at staging"
+        );
+        assert_eq!(
+            paste.keys.lock().expect("fake keys").as_slice(),
+            [kestrel_core::ClipboardPasteKeys::CtrlV]
+        );
+        let _ = paste.release.send(());
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            paste.keys.lock().expect("fake keys").as_slice(),
+            [kestrel_core::ClipboardPasteKeys::CtrlV],
+            "the late reply sends nothing"
+        );
+        paste.service.stop();
+    }
+
+    #[test]
     fn pasting_stages_waits_for_the_window_and_sends_one_chord() {
         let mut paste_policy = long_lived();
         paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlShiftV;
@@ -5607,7 +5688,7 @@ mod tests {
     }
 
     #[test]
-    fn pasting_uses_the_active_applications_shortcut_once_and_records_it() {
+    fn pasting_uses_the_active_applications_shortcut_once() {
         use kestrel_core::{ClipboardPasteKeys, PasteKeyOverride};
 
         struct Case {
