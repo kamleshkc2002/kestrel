@@ -24,6 +24,18 @@ pub struct CleanedUrl {
     pub removed: Vec<RemovedParam>,
 }
 
+impl CleanedUrl {
+    /// The removed parameter names in link order, each name once.
+    pub fn removed_names(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.removed
+            .iter()
+            .filter(|param| seen.insert(param.key.as_str()))
+            .map(|param| param.key.clone())
+            .collect()
+    }
+}
+
 /// Why a link cannot be cleaned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlCleanupErrorKind {
@@ -488,6 +500,17 @@ mod tests {
             .expect("valid link");
         assert_eq!(ordered.cleaned, "https://example.com/?b=2&a=1");
         assert_eq!(removed(&ordered), [("utm_source", "x"), ("fbclid", "y")]);
+
+        let repeated = clean_url(
+            "https://example.com/?b=1&utm_source=x&fbclid=y&utm_source=z&utm_medium=m",
+            &rules,
+        )
+        .expect("valid link");
+        assert_eq!(
+            repeated.removed_names(),
+            ["utm_source", "fbclid", "utm_medium"],
+            "names keep link order and a repeated parameter is listed once"
+        );
     }
 
     #[test]

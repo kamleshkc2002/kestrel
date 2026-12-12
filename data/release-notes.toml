@@ -10,6 +10,10 @@ text = "Copy command on the Shortcuts page starts this installation itself — t
 
 [[change]]
 feature = "clipboard.history"
+text = "Clean link on clipboard now says the clean link is ready to paste and names the tracking parameters it removed."
+
+[[change]]
+feature = "clipboard.history"
 text = "Resetting saved pins that could not be read clears the warning and saves new pins again."
 
 [[change]]
