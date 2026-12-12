@@ -375,8 +375,8 @@ mod tests {
 
     #[test]
     fn disabled_screenshots_refuse_every_capture_action() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
 
         assert!(!runtime.capture_is_running());
@@ -394,8 +394,8 @@ mod tests {
     #[test]
     fn disabled_screen_tools_refuse_jobs_and_keep_no_worker() {
         use kestrel_platform::screen_tools::{ALL_SCREEN_TOOLS, ScreenTool};
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
 
         let error = runtime

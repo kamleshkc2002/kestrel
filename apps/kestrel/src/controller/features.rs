@@ -220,8 +220,8 @@ mod tests {
         configuration
             .set_feature_enabled(snippets::FEATURE_ID, true)
             .expect("the snippets feature ID is valid");
-        let mut runtime =
-            ApplicationRuntime::new(&configuration).expect("built-in features have valid IDs");
+        let mut runtime = ApplicationRuntime::new(&configuration, None)
+            .expect("built-in features have valid IDs");
         runtime.start();
 
         let (commands, _receiver) = async_channel::unbounded();

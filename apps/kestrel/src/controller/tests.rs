@@ -29,8 +29,8 @@ fn controller_for(
     std::rc::Rc<ApplicationController>,
     async_channel::Receiver<TickUpdate>,
 ) {
-    let mut runtime =
-        kestrel::ApplicationRuntime::new(configuration).expect("built-in features have valid IDs");
+    let mut runtime = kestrel::ApplicationRuntime::new(configuration, None)
+        .expect("built-in features have valid IDs");
     runtime.start();
     let (commands, _command_receiver) = async_channel::unbounded();
     let (tick_results, tick_receiver) = async_channel::unbounded();
@@ -356,7 +356,7 @@ fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
         .chain([kestrel::STATUS_NOTIFIER_ID])
         .collect();
 
-    let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default())
+    let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
         .expect("built-in features have valid IDs");
     let mut seen = Vec::new();
     for registration in runtime

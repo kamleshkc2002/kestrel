@@ -214,10 +214,12 @@ mod tests {
     use super::ApplicationRuntime;
 
     fn enabled_runtime(state_path: &Path) -> ApplicationRuntime {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(
+            &ApplicationConfiguration::default(),
+            Some(state_path.to_path_buf()),
+        )
+        .expect("runtime builds");
         runtime.set_update_check(UpdateCheck::Enabled);
-        runtime.update_state_path = Some(state_path.to_path_buf());
         runtime
     }
 
@@ -235,6 +237,35 @@ mod tests {
             crate::update_state::read(Some(&path)),
             StoredUpdateState {
                 last_attempt: Some(now),
+                ..StoredUpdateState::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_given_state_path_is_loaded_before_any_attempt() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join("update-check");
+        let checked = UNIX_EPOCH + Duration::from_secs(1_699_999_000);
+        crate::update_state::write(
+            Some(&path),
+            &StoredUpdateState {
+                last_checked: Some(checked),
+                ..StoredUpdateState::default()
+            },
+        )
+        .expect("the stored state writes");
+        let mut runtime = enabled_runtime(&path);
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert!(runtime.begin_update_check(now));
+        runtime
+            .record_update_attempt()
+            .expect("the attempt is recorded");
+        assert_eq!(
+            crate::update_state::read(Some(&path)),
+            StoredUpdateState {
+                last_attempt: Some(now),
+                last_checked: Some(checked),
                 ..StoredUpdateState::default()
             }
         );

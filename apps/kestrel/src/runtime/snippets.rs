@@ -255,8 +255,8 @@ mod tests {
     use tempfile::TempDir;
     #[test]
     fn snippet_insertion_requires_the_running_feature() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         runtime
             .snippet_library
@@ -307,7 +307,7 @@ mod tests {
         configuration
             .set_feature_enabled(SNIPPETS_ID, true)
             .expect("feature ID is valid");
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
         runtime.start();
         assert!(runtime.snippets_running());
         runtime.snippet_service =
@@ -381,8 +381,8 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "a regular file").expect("blocker is written");
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.snippet_library = SnippetLibrary::default();
         runtime
             .snippet_library

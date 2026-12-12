@@ -1451,7 +1451,7 @@ mod tests {
 
     #[test]
     fn every_registered_feature_has_a_hub_section() {
-        let runtime = crate::ApplicationRuntime::new(&ApplicationConfiguration::default())
+        let runtime = crate::ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
             .expect("runtime builds");
         for registration in runtime.registrations() {
             assert!(

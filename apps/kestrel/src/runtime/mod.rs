@@ -301,7 +301,12 @@ pub struct MonitorTick {
 }
 
 impl ApplicationRuntime {
-    pub fn new(configuration: &ApplicationConfiguration) -> Result<Self, RegistryError> {
+    /// Builds the runtime; the update check reads and records its state in
+    /// `update_state_path`, or keeps it in memory when that is absent.
+    pub fn new(
+        configuration: &ApplicationConfiguration,
+        update_state_path: Option<PathBuf>,
+    ) -> Result<Self, RegistryError> {
         Self::new_with_host(
             configuration,
             HostCapabilities {
@@ -317,13 +322,16 @@ impl ApplicationRuntime {
                 )
                 .with_remediation("The window, tray, and shortcuts work without it."),
             },
+            update_state_path,
         )
     }
 
     /// Builds the runtime with what the host observed about the tray and overlay.
+    /// The update check reads and records its state in `update_state_path`.
     pub fn new_with_host(
         configuration: &ApplicationConfiguration,
         host: HostCapabilities,
+        update_state_path: Option<PathBuf>,
     ) -> Result<Self, RegistryError> {
         let HostCapabilities {
             status_notifier: status_notifier_capability,
@@ -607,7 +615,6 @@ impl ApplicationRuntime {
         let capture_directory = capture_directory();
         let (shortcut_requests, shortcut_skipped) =
             Self::shortcut_requests(&configuration.shortcuts);
-        let update_state_path = crate::update_state::state_path();
         let stored_updates = crate::update_state::read(update_state_path.as_deref());
         let setup_done = crate::setup::state(crate::setup::state_path().as_deref())
             == crate::setup::SetupState::Done;
@@ -1426,8 +1433,8 @@ mod tests {
     };
     #[test]
     fn diagnostics_cover_every_feature_without_user_content() {
-        let runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         let state = runtime.diagnostics_state();
         let registrations = runtime.registrations().collect::<Vec<_>>();
         let lines = state.lines().collect::<Vec<_>>();
@@ -1471,8 +1478,8 @@ mod tests {
 
     #[test]
     fn startup_keeps_unavailable_features_visible() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         runtime
             .refresh_capabilities()
@@ -1604,6 +1611,7 @@ mod tests {
                     "Layer-shell overlays are available.",
                 ),
             },
+            None,
         )
         .expect("runtime builds");
 
@@ -1632,7 +1640,7 @@ mod tests {
             .set_feature_enabled("feature.preserved", false)
             .expect("feature ID is valid");
         let original_features = configuration.features.clone();
-        let mut runtime = ApplicationRuntime::new(&configuration).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&configuration, None).expect("runtime builds");
 
         let snapshot = runtime
             .apply_preset(&mut configuration, FeaturePreset::Essentials)

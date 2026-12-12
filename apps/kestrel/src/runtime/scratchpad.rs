@@ -87,8 +87,8 @@ mod tests {
     use super::*;
     #[test]
     fn disabled_scratchpad_refuses_commands() {
-        let mut runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let mut runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         runtime.start();
         let error = runtime
             .scratchpad_create("test".to_owned())

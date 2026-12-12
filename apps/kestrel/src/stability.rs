@@ -230,8 +230,8 @@ mod tests {
 
     #[test]
     fn released_feature_ids_stay_available() {
-        let runtime =
-            ApplicationRuntime::new(&ApplicationConfiguration::default()).expect("runtime builds");
+        let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
+            .expect("runtime builds");
         let live = runtime
             .registrations()
             .map(|registration| registration.feature.id.to_owned())
