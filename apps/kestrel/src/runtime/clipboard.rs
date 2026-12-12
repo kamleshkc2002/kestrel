@@ -56,10 +56,13 @@ impl PasteTargetSource for WindowPasteTargetSource {
 }
 
 /// What a manual clean of the clipboard's single link did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanLinkOutcome {
     /// Tracking parameters were removed and the cleaned link replaced it.
-    Removed(usize),
+    ///
+    /// The names are in link order with each name listed once, never their
+    /// values. There is always at least one.
+    Removed(Vec<String>),
     /// The link had nothing to remove.
     Nothing,
     /// The clipboard holds no single http(s) link, or it changed during the read.
@@ -267,10 +270,11 @@ impl ApplicationRuntime {
             Ok(Some(current)) if current == text => {}
             _ => return Ok(CleanLinkOutcome::NotSingleLink),
         }
+        let removed = cleaned.removed_names();
         backend
             .write_text(&cleaned.cleaned)
             .map_err(|error| error.to_string())?;
-        Ok(CleanLinkOutcome::Removed(cleaned.removed.len()))
+        Ok(CleanLinkOutcome::Removed(removed))
     }
 
     pub(super) fn start_clipboard_history(&mut self) -> Result<(), ClipboardServiceError> {

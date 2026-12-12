@@ -3,7 +3,7 @@
 
 use std::{path::Path, rc::Rc};
 
-use kestrel::UrlCleanupCommand;
+use kestrel::{CleanLinkOutcome, UrlCleanupCommand};
 
 use super::{ApplicationController, ControllerOperation, ControllerState};
 
@@ -89,18 +89,44 @@ impl ControllerState {
                 let rules =
                     kestrel_core::UrlRules::from_configuration(&self.configuration.url_cleanup);
                 Ok(match self.runtime.clean_clipboard_link(&rules) {
-                    Ok(kestrel::CleanLinkOutcome::Removed(count)) => match count {
-                        1 => "Removed 1 tracking parameter".to_owned(),
-                        count => format!("Removed {count} tracking parameters"),
-                    },
-                    Ok(kestrel::CleanLinkOutcome::Nothing) => "Nothing to remove".to_owned(),
-                    Ok(kestrel::CleanLinkOutcome::NotSingleLink) => {
-                        "The clipboard does not hold a single link".to_owned()
-                    }
+                    Ok(outcome) => clean_link_message(&outcome),
                     Err(error) => format!("The clipboard could not be read: {error}"),
                 })
             }
         }
+    }
+}
+
+/// The most parameter names the status line lists before summarizing the rest.
+const CLEAN_LINK_NAME_LIMIT: usize = 3;
+
+/// Describes one manual clean: what was removed, and that the clean link is
+/// ready to paste. Parameter names are shown, never their values.
+fn clean_link_message(outcome: &CleanLinkOutcome) -> String {
+    match outcome {
+        CleanLinkOutcome::Removed(names) => match names.as_slice() {
+            [name] => format!("Clean link copied: removed {name}"),
+            names => {
+                let shown = names
+                    .iter()
+                    .take(CLEAN_LINK_NAME_LIMIT)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let hidden = names.len().saturating_sub(CLEAN_LINK_NAME_LIMIT);
+                let listed = if hidden == 0 {
+                    shown
+                } else {
+                    format!("{shown}, and {hidden} more")
+                };
+                format!(
+                    "Clean link copied: removed {} tracking parameters ({listed})",
+                    names.len()
+                )
+            }
+        },
+        CleanLinkOutcome::Nothing => "Nothing to remove".to_owned(),
+        CleanLinkOutcome::NotSingleLink => "The clipboard does not hold a single link".to_owned(),
     }
 }
 
@@ -113,4 +139,51 @@ fn cleanup_params(params: Vec<String>) -> Vec<String> {
             (!param.is_empty()).then(|| param.to_owned())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn removed(names: &[&str]) -> String {
+        clean_link_message(&CleanLinkOutcome::Removed(
+            names.iter().map(|name| (*name).to_owned()).collect(),
+        ))
+    }
+
+    #[test]
+    fn a_clean_names_what_it_removed_and_says_the_link_is_ready() {
+        assert_eq!(
+            removed(&["utm_source"]),
+            "Clean link copied: removed utm_source"
+        );
+        assert_eq!(
+            removed(&["utm_source", "utm_medium", "fbclid"]),
+            "Clean link copied: removed 3 tracking parameters (utm_source, utm_medium, fbclid)"
+        );
+    }
+
+    #[test]
+    fn a_long_name_list_is_capped_and_the_rest_summarized() {
+        assert_eq!(
+            removed(&["utm_source", "utm_medium", "fbclid", "gclid"]),
+            "Clean link copied: removed 4 tracking parameters (utm_source, utm_medium, fbclid, and 1 more)"
+        );
+        assert_eq!(
+            removed(&["a", "b", "c", "d", "e"]),
+            "Clean link copied: removed 5 tracking parameters (a, b, c, and 2 more)"
+        );
+    }
+
+    #[test]
+    fn nothing_and_not_a_single_link_keep_their_existing_messages() {
+        assert_eq!(
+            clean_link_message(&CleanLinkOutcome::Nothing),
+            "Nothing to remove"
+        );
+        assert_eq!(
+            clean_link_message(&CleanLinkOutcome::NotSingleLink),
+            "The clipboard does not hold a single link"
+        );
+    }
 }
