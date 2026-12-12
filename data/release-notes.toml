@@ -3,3 +3,7 @@
 #
 # One [[change]] per user-visible change: `feature` is a registered feature ID
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
+
+[[change]]
+feature = "commands.bar"
+text = "Command bar conversions accept spelled-out unit names, British spellings, two-word units such as fluid ounces, and accented spellings."

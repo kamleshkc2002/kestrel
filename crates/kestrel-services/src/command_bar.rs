@@ -650,6 +650,22 @@ const UNIT_TABLE: &[(&str, &str, f64, &[&str])] = &[
     ),
     ("l", "volume", 1.0, &["liter", "liters", "litre", "litres"]),
     ("gal", "volume", 3.785411784, &["gallon", "gallons"]),
+    // The US fluid ounce; the copyable answer says so (see `unit_display_name`).
+    (
+        "floz",
+        "volume",
+        0.0295735295625,
+        &[
+            "fluid ounce",
+            "fluid ounces",
+            "fluid oz",
+            "fl oz",
+            "fl ounces",
+            "us fluid ounce",
+            "us fluid ounces",
+            "us fl oz",
+        ],
+    ),
     // Decimal and binary byte units are distinct.
     ("b", "data", 1.0, &["byte", "bytes"]),
     ("kb", "data", 1000.0, &["kilobyte", "kilobytes"]),
@@ -676,46 +692,252 @@ const TEMPERATURE_UNITS: &[(&str, &[&str])] = &[
 
 /// Converts a quantity to another unit of its family, written as
 /// `<number> <unit> <to|in|as> <unit>` with the first unit optionally right
-/// after the number (`5kg in lb`). Units go by abbreviation, name, or plural;
-/// the word before the last one is always the connector, so `12 in in cm`
-/// converts inches.
+/// after the number (`5kg in lb`). Units go by abbreviation, full name, or
+/// plural, in American or British spelling, and may be two words
+/// (`8 fl oz to ml`, `8 fluid ounces to ml`). Accented spellings are folded
+/// to plain letters first (`kilomètres`). Every connector position is tried,
+/// so `12 in in cm` converts inches; a query with no valid parse, or with
+/// more than one distinct parse, produces no answer, and conversions
+/// between different families are refused by `convert_value`.
 pub fn convert_units(query: &str) -> Option<UnitConversion> {
-    let lowered = query.trim().to_lowercase();
-    let mut words = lowered.split_whitespace();
-    let to_unit = canonical_unit(words.next_back()?)?;
-    if !matches!(words.next_back()?, "to" | "in" | "as") {
+    let folded = fold_accents(&query.trim().to_lowercase());
+    let tokens: Vec<&str> = folded.split_whitespace().collect();
+    if tokens.len() < 3 {
         return None;
     }
-    let quantity = words.next()?;
-    let (number, from_word) = match words.next() {
-        Some(unit) => (quantity, unit),
-        None => quantity.split_at(quantity.find(|c: char| c.is_alphabetic() || c == '°')?),
-    };
-    if words.next().is_some() {
-        return None;
+    let mut conversions: Vec<UnitConversion> = Vec::new();
+    for connector in 1..tokens.len() - 1 {
+        if !matches!(tokens[connector], "to" | "in" | "as") {
+            continue;
+        }
+        let right = &tokens[connector + 1..];
+        if right.len() > 3 {
+            continue;
+        }
+        let Some(to_unit) = canonical_unit(&right.join(" ")) else {
+            continue;
+        };
+        for (value, from_phrase) in left_quantities(&tokens[..connector]) {
+            let Some(from_unit) = canonical_unit(&from_phrase) else {
+                continue;
+            };
+            let Some(converted) = convert_value(value, from_unit, to_unit) else {
+                continue;
+            };
+            let conversion = UnitConversion {
+                value,
+                from_unit: from_unit.to_string(),
+                converted,
+                to_unit: to_unit.to_string(),
+            };
+            if !conversions.contains(&conversion) {
+                conversions.push(conversion);
+            }
+        }
     }
-    let value: f64 = number.replace(',', "").parse().ok()?;
-    let from_unit = canonical_unit(from_word)?;
-    let converted = convert_value(value, from_unit, to_unit)?;
-    Some(UnitConversion {
-        value,
-        from_unit: from_unit.to_string(),
-        converted,
-        to_unit: to_unit.to_string(),
-    })
+    // Distinct parses mean the words were ambiguous; offer no answer.
+    if conversions.len() == 1 {
+        conversions.pop()
+    } else {
+        None
+    }
 }
 
-/// The abbreviation for a lowercase unit word, or `None` for unknown words.
-fn canonical_unit(word: &str) -> Option<&'static str> {
+/// Folds accented letters to plain ones (`kilomètres` to `kilometres`) and
+/// drops combining marks, so decomposed spellings fold the same way.
+fn fold_accents(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '\u{0300}'..='\u{036f}' => {}
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả'
+            | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
+                output.push('a')
+            }
+            'æ' => output.push_str("ae"),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => output.push('c'),
+            'ď' | 'đ' | 'ð' => output.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ' | 'ẽ'
+            | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => output.push('e'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => output.push('g'),
+            'ĥ' | 'ħ' => output.push('h'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ị' | 'ỉ' => {
+                output.push('i')
+            }
+            'ĵ' => output.push('j'),
+            'ķ' => output.push('k'),
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => output.push('l'),
+            'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => output.push('n'),
+            'œ' => output.push_str("oe"),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ'
+            | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
+                output.push('o')
+            }
+            'ŕ' | 'ŗ' | 'ř' => output.push('r'),
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => output.push('s'),
+            'ß' => output.push_str("ss"),
+            'ť' | 'ŧ' => output.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ȕ' | 'ȗ' | 'ụ'
+            | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => output.push('u'),
+            'ŵ' => output.push('w'),
+            'ý' | 'ÿ' | 'ŷ' => output.push('y'),
+            'ź' | 'ż' | 'ž' => output.push('z'),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+fn parse_unit_number(text: &str) -> Option<f64> {
+    if text.is_empty() {
+        return None;
+    }
+    let value: f64 = text.replace(',', "").parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+/// The `(value, unit phrase)` readings of the tokens before the connector:
+/// a plain or attached number (`12 inches`, `12in`, `8fl oz`, `8 fluid
+/// ounces`) plus, for amounts grouped with a space (`1 000 km`), the grouped
+/// reading. Readings whose phrase names no unit are filtered by the caller.
+fn left_quantities(tokens: &[&str]) -> Vec<(f64, String)> {
+    let mut readings = Vec::new();
+    let first = tokens[0];
+    match first.find(|c: char| c.is_alphabetic() || c == '°') {
+        Some(index) => {
+            let (number, suffix) = first.split_at(index);
+            if let Some(value) = parse_unit_number(number) {
+                let mut phrase = suffix.to_string();
+                for word in &tokens[1..] {
+                    phrase.push(' ');
+                    phrase.push_str(word);
+                }
+                readings.push((value, phrase));
+            }
+        }
+        None => {
+            if tokens.len() > 1 {
+                if let Some(value) = parse_unit_number(first) {
+                    readings.push((value, tokens[1..].join(" ")));
+                }
+            }
+        }
+    }
+    // A space-grouped amount: a 1-3 digit first group, then 3-digit groups,
+    // with an optional decimal part on the last group.
+    for split in 2..tokens.len() {
+        if tokens.len() - split > 3 {
+            continue;
+        }
+        let mut digits = String::new();
+        let mut fraction: Option<String> = None;
+        let mut negative = false;
+        let mut valid = true;
+        for (index, group) in tokens[..split].iter().enumerate() {
+            let body = if index == 0 {
+                match group.strip_prefix('-') {
+                    Some(rest) => {
+                        negative = true;
+                        rest
+                    }
+                    None => group,
+                }
+            } else {
+                group
+            };
+            let last = index + 1 == split;
+            let separator = if last && index > 0 {
+                body.rfind([',', '.'])
+            } else {
+                None
+            };
+            if let Some(separator) = separator {
+                let (integer, rest) = body.split_at(separator);
+                let fraction_part = &rest[1..];
+                if integer.len() != 3
+                    || !integer.bytes().all(|byte| byte.is_ascii_digit())
+                    || fraction_part.is_empty()
+                    || !fraction_part.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    valid = false;
+                    break;
+                }
+                digits.push_str(integer);
+                fraction = Some(fraction_part.to_string());
+                continue;
+            }
+            let expected = if index == 0 { None } else { Some(3) };
+            if !body.bytes().all(|byte| byte.is_ascii_digit())
+                || body.is_empty()
+                || expected.is_some_and(|length| body.len() != length)
+                || (index == 0 && body.len() > 3)
+            {
+                valid = false;
+                break;
+            }
+            digits.push_str(body);
+        }
+        if !valid {
+            continue;
+        }
+        let mut number = String::new();
+        if negative {
+            number.push('-');
+        }
+        number.push_str(&digits);
+        if let Some(fraction) = &fraction {
+            number.push('.');
+            number.push_str(fraction);
+        }
+        if let Ok(value) = number.parse::<f64>() {
+            if value.is_finite() {
+                readings.push((value, tokens[split..].join(" ")));
+            }
+        }
+    }
+    readings
+}
+
+/// The abbreviation for a lowercase unit phrase, or `None` for unknown or
+/// ambiguous phrases. Periods are ignored and hyphens read as spaces, so
+/// `u.s. fluid ounces` and `fluid-ounce` name the same unit.
+fn canonical_unit(phrase: &str) -> Option<&'static str> {
+    let mut variants = vec![phrase.to_string()];
+    let without_periods = phrase.replace('.', "");
+    if without_periods != phrase {
+        variants.push(without_periods);
+    }
+    let hyphen_spaced = phrase.replace('-', " ");
+    if hyphen_spaced != phrase {
+        variants.push(hyphen_spaced);
+    }
     let units = UNIT_TABLE
         .iter()
-        .map(|(name, _, _, aliases)| (*name, *aliases));
-    TEMPERATURE_UNITS
-        .iter()
-        .copied()
-        .chain(units)
-        .find(|(name, aliases)| *name == word || aliases.contains(&word))
-        .map(|(name, _)| name)
+        .map(|(name, _, _, aliases)| (*name, *aliases))
+        .chain(TEMPERATURE_UNITS.iter().copied());
+    let mut found: Option<&'static str> = None;
+    for (name, aliases) in units {
+        if variants
+            .iter()
+            .any(|variant| variant == name || aliases.contains(&variant.as_str()))
+        {
+            if found.is_some_and(|previous| previous != name) {
+                return None;
+            }
+            found = Some(name);
+        }
+    }
+    found
+}
+
+/// How a unit is written in a copyable answer. The fluid ounce is the US
+/// fluid ounce, and the answer says so wherever it appears.
+fn unit_display_name(unit: &str) -> String {
+    if unit == "floz" {
+        "floz (US fluid ounce)".to_string()
+    } else {
+        unit.to_string()
+    }
 }
 
 fn convert_value(value: f64, from: &str, to: &str) -> Option<f64> {
@@ -1332,19 +1554,25 @@ impl CommandIndex {
             });
         }
         if let Some(conversion) = convert_units(query) {
+            let fluid_ounces = conversion.from_unit == "floz" || conversion.to_unit == "floz";
             let display = format!(
                 "{} {} = {} {}",
                 format_number(conversion.value),
-                conversion.from_unit,
+                unit_display_name(&conversion.from_unit),
                 format_number(conversion.converted),
-                conversion.to_unit
+                unit_display_name(&conversion.to_unit)
             );
+            let subtitle = if fluid_ounces {
+                "Copy the conversion to the clipboard (US fluid ounces)"
+            } else {
+                "Copy the conversion to the clipboard"
+            };
             results.push(CommandResult {
                 item: CommandItem::new(
                     "units:convert",
                     CommandSource::Units,
                     display.clone(),
-                    "Copy the conversion to the clipboard",
+                    subtitle,
                     CommandAction::InsertText(display),
                 ),
                 score: 55,
@@ -1797,6 +2025,27 @@ mod tests {
             ("90 minutes in hours", "min", 1.5, "h"),
             ("3 days to hrs", "day", 72.0, "h"),
             ("-40°C in fahrenheit", "c", -40.0, "f"),
+            ("1 kilometre to metres", "km", 1000.0, "m"),
+            ("1 kilometers to meters", "km", 1000.0, "m"),
+            ("100 centimetres to metres", "cm", 1.0, "m"),
+            ("100 centimeters to meters", "cm", 1.0, "m"),
+            ("1,000 millimetres to metres", "mm", 1.0, "m"),
+            ("1000 millimeters to meters", "mm", 1.0, "m"),
+            ("1,000 millilitres to litres", "ml", 1.0, "l"),
+            ("1000 milliliters to liters", "ml", 1.0, "l"),
+            ("2 litres in liters", "l", 2.0, "l"),
+            ("8 floz to ml", "floz", 236.5882365, "ml"),
+            ("8 fl oz to ml", "floz", 236.5882365, "ml"),
+            ("8 fluid ounces to ml", "floz", 236.5882365, "ml"),
+            ("8 fluid ounce to millilitres", "floz", 236.5882365, "ml"),
+            ("8fl oz to ml", "floz", 236.5882365, "ml"),
+            ("8 floz to fluid ounces", "floz", 8.0, "floz"),
+            ("8 ml to fl oz", "ml", 0.270512181614744, "floz"),
+            ("1 kilomètre to metres", "km", 1000.0, "m"),
+            ("2 kilomètres to metres", "km", 2000.0, "m"),
+            ("100 centimètres to mètres", "cm", 1.0, "m"),
+            ("1 kilome\u{302}tre to m", "km", 1000.0, "m"),
+            ("1 000 km to m", "km", 1_000_000.0, "m"),
         ] {
             let conversion = convert_units(query).unwrap_or_else(|| panic!("{query} converts"));
             assert_eq!(
@@ -1814,6 +2063,25 @@ mod tests {
         assert_eq!(convert_units("12 inch for cm"), None);
         assert_eq!(convert_units("12 big inches to cm"), None);
         assert_eq!(convert_units("in to cm"), None, "a number is required");
+        assert_eq!(
+            convert_units("10 kilometres to litres"),
+            None,
+            "families never mix, spelled out"
+        );
+        assert_eq!(convert_units("8 fl oz to km"), None, "families never mix");
+        assert_eq!(convert_units("8 fluid ounces to grams"), None);
+        assert_eq!(convert_units("10 parsecs to km"), None, "unknown unit");
+        assert_eq!(convert_units("10 km to parsecs"), None, "unknown unit");
+        assert_eq!(
+            convert_units("8 fluid to ml"),
+            None,
+            "an incomplete two-word unit is not a unit"
+        );
+        assert_eq!(
+            convert_units("8 oz to ml"),
+            None,
+            "mass ounces are not volume"
+        );
     }
 
     #[test]
@@ -2015,6 +2283,36 @@ mod tests {
             configured_scripts: &[],
         });
         assert_eq!(units[0].item.source, CommandSource::Units);
+
+        let fluid = index.search(SearchInput {
+            query: "8 fluid ounces to ml",
+            max_results: 10,
+            providers: EnabledProviders::default(),
+            applications: &[],
+            files: &[],
+            windows: &[],
+            clipboard: &[],
+            features: &[],
+            now: Some(&NOW),
+            ranking: &empty_ranking(),
+            configured_scripts: &[],
+        });
+        let fluid = fluid
+            .iter()
+            .find(|result| result.item.id == "units:convert")
+            .expect("fluid ounces convert");
+        assert!(
+            fluid.item.title.contains("US"),
+            "the answer names the US fluid ounce: {}",
+            fluid.item.title
+        );
+        match &fluid.item.action {
+            CommandAction::InsertText(copied) => assert!(
+                copied.contains("US"),
+                "the copy names the US fluid ounce: {copied}"
+            ),
+            other => panic!("conversions copy their answer, got {other:?}"),
+        }
 
         let date = index.search(SearchInput {
             query: "tomorrow",
