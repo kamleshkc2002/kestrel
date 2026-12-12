@@ -908,6 +908,8 @@ pub struct ClipboardHistoryService {
     worker: Option<JoinHandle<()>>,
     watches: Vec<WatchJoin>,
     snapshot: Arc<Mutex<ClipboardSnapshot>>,
+    /// One target lookup across worker restarts; a stalled lookup keeps it.
+    paste_target_lookup_slot: Arc<AtomicBool>,
     pin_key_store: Option<Arc<dyn PinKeyStore>>,
     pins: PinSession,
 }
@@ -941,6 +943,7 @@ impl ClipboardHistoryService {
             worker: None,
             watches: Vec::new(),
             snapshot: Arc::new(Mutex::new(snapshot)),
+            paste_target_lookup_slot: Arc::new(AtomicBool::new(false)),
             pin_key_store: None,
             pins,
         })
@@ -1039,6 +1042,7 @@ impl ClipboardHistoryService {
         let pins = self.pins.clone();
         let worker_policy = policy.clone();
         let worker_commands = sender.clone();
+        let paste_target_lookup_slot = Arc::clone(&self.paste_target_lookup_slot);
         let worker = match thread::Builder::new()
             .name("kestrel-clipboard-history".to_string())
             .spawn(move || {
@@ -1055,6 +1059,7 @@ impl ClipboardHistoryService {
                         commands: worker_commands,
                         snapshot,
                         pins,
+                        paste_target_lookup_slot,
                     },
                 );
             }) {
@@ -2128,6 +2133,7 @@ struct WorkerHandles {
     commands: Sender<WorkerCommand>,
     snapshot: Arc<Mutex<ClipboardSnapshot>>,
     pins: PinSession,
+    paste_target_lookup_slot: Arc<AtomicBool>,
 }
 
 fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
@@ -2142,6 +2148,7 @@ fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
         commands,
         snapshot,
         pins,
+        paste_target_lookup_slot,
     } = handles;
     let provider = backend.provider();
     let support = backend.kind_support();
@@ -2170,7 +2177,7 @@ fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
         paste_observation: PasteObservation::default(),
         paste_target_source: None,
         paste_generation: 0,
-        paste_target_lookup_slot: Arc::new(AtomicBool::new(false)),
+        paste_target_lookup_slot,
         commands,
         paste: None,
         returned: None,
@@ -5285,6 +5292,107 @@ mod tests {
             paste.keys.lock().expect("fake keys").as_slice(),
             [
                 kestrel_core::ClipboardPasteKeys::CtrlV,
+                kestrel_core::ClipboardPasteKeys::CtrlV,
+                kestrel_core::ClipboardPasteKeys::CtrlShiftV
+            ]
+        );
+        paste.service.stop();
+    }
+
+    #[test]
+    fn a_stuck_lookup_keeps_the_next_worker_run_on_the_default() {
+        let mut paste_policy = long_lived();
+        paste_policy.paste_keys = kestrel_core::ClipboardPasteKeys::CtrlV;
+        let (mut paste, _) = start_gated_paste(paste_policy, Some("kitty"));
+        assert_eq!(paste.calls.load(Ordering::SeqCst), 1);
+        paste.service.stop();
+
+        let state = Arc::new(Mutex::new(FakeState {
+            current: Some(FakeSelection::Text("to paste".to_string())),
+            ..FakeState::default()
+        }));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        paste
+            .service
+            .start(
+                FakeBackend {
+                    state: Arc::clone(&state),
+                    watch: None,
+                },
+                FakePrivacy {
+                    events: Arc::clone(&events),
+                },
+            )
+            .expect("the service restarts");
+        wait_for_items(&paste.service, 1);
+        let item_id = paste.service.latest().items[0].id;
+
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        paste.service.set_paste_provider(
+            Some(Box::new(FakeProvider {
+                keys: Arc::clone(&keys),
+                ..FakeProvider::default()
+            })),
+            None,
+        );
+        paste
+            .service
+            .set_paste_target_source(Some(Box::new(FakeTargetSource {
+                app_id: Some("kitty".to_owned()),
+                answers: Arc::default(),
+                calls: Arc::clone(&paste.calls),
+                release: Arc::default(),
+            })));
+        thread::sleep(Duration::from_millis(50));
+
+        start_paste(&paste.service, item_id);
+        let second = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            second.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::CtrlV
+            )),
+            "the old stuck lookup keeps the new worker on the default"
+        );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            1,
+            "the restarted worker starts no second lookup"
+        );
+        assert_eq!(
+            keys.lock().expect("fake keys").as_slice(),
+            [kestrel_core::ClipboardPasteKeys::CtrlV]
+        );
+
+        let _ = paste.release.send(());
+        thread::sleep(Duration::from_millis(80));
+        start_paste(&paste.service, item_id);
+        let third = wait_for(&paste.service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            third.paste,
+            Some(super::PasteStage::Done(
+                kestrel_core::ClipboardPasteKeys::CtrlShiftV
+            )),
+            "a freed slot lets the restarted worker look up again"
+        );
+        assert_eq!(
+            paste.calls.load(Ordering::SeqCst),
+            2,
+            "the third paste starts the next lookup"
+        );
+        assert_eq!(
+            keys.lock().expect("fake keys").as_slice(),
+            [
                 kestrel_core::ClipboardPasteKeys::CtrlV,
                 kestrel_core::ClipboardPasteKeys::CtrlShiftV
             ]
