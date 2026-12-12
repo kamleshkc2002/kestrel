@@ -46,7 +46,7 @@ The AppImage is the main channel. Set `VERSION` to the latest release on
 [GitHub Releases](https://github.com/kamleshkc2002/kestrel/releases), then:
 
 ```bash
-VERSION="1.0.0"
+VERSION="1.1.0"
 FILE="Kestrel-$VERSION-x86_64.AppImage"
 URL="https://github.com/kamleshkc2002/kestrel/releases/download/v$VERSION"
 curl -LO "$URL/$FILE"
