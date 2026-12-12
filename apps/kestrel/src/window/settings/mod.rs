@@ -5,6 +5,8 @@ mod panels;
 mod tools;
 mod url_cleanup;
 
+pub(super) use tools::SavedPinRows;
+
 use crate::window::widgets::{
     FilterRows, choose_path, configure_wrapping_label, icon_button, on_spin_row_settled, plain_row,
     stacked_row,
@@ -38,6 +40,8 @@ pub(super) struct SettingsBuild {
     pub accessory_row: Option<adw::ActionRow>,
     pub update_status_row: Option<adw::ActionRow>,
     pub update_actions_row: Option<super::UpdateActionsRow>,
+    /// The Clipboard page's saved-pins rows, refreshed from clipboard ticks.
+    pub saved_pin_rows: Option<SavedPinRows>,
 }
 
 /// Builds a page's settings group and returns its rows with their lowercase
@@ -58,6 +62,7 @@ pub(super) fn build_settings_group(
     let mut accessory_row = None;
     let mut update_status_row = None;
     let mut update_actions_row = None;
+    let mut saved_pin_rows = None;
     let mut extra_groups = Vec::<adw::PreferencesGroup>::new();
 
     match page {
@@ -69,7 +74,12 @@ pub(super) fn build_settings_group(
             media::add_audio_policy_group(&group, view_model, commands, &mut filter_rows);
         }
         SettingsPage::Clipboard => {
-            tools::add_clipboard_limits_group(&group, view_model, commands, &mut filter_rows);
+            saved_pin_rows = Some(tools::add_clipboard_limits_group(
+                &group,
+                view_model,
+                commands,
+                &mut filter_rows,
+            ));
             extra_groups.extend(url_cleanup::url_cleanup_groups(
                 view_model,
                 commands,
@@ -133,6 +143,7 @@ pub(super) fn build_settings_group(
         accessory_row,
         update_status_row,
         update_actions_row,
+        saved_pin_rows,
     }
 }
 

@@ -52,7 +52,7 @@ use processes::{ProcessesPanel, build_processes_panel};
 use recording::build_recording_group;
 use scratchpad::{ScratchpadPanel, build_scratchpad_panel};
 use screen_tools::build_screen_tools_group;
-use settings::{SettingsPage, build_settings_group};
+use settings::{SavedPinRows, SettingsPage, build_settings_group};
 use shelf::build_shelf_page;
 use snippets::{SnippetPanel, build_snippet_panel, fill_snippet_panel};
 use std::{
@@ -182,6 +182,8 @@ pub struct WindowView {
     recording_container: std::cell::RefCell<Option<gtk::Box>>,
     shortcuts_container: std::cell::RefCell<Option<gtk::Box>>,
     clipboard_panel: std::cell::RefCell<Option<ClipboardPanel>>,
+    /// The Clipboard settings saved-pins rows, refreshed from clipboard ticks.
+    saved_pin_rows: std::cell::RefCell<Option<SavedPinRows>>,
     snippet_panel: std::cell::RefCell<Option<SnippetPanel>>,
     command_panel: std::cell::RefCell<Option<CommandPanel>>,
     processes_panel: std::cell::RefCell<Option<ProcessesPanel>>,
@@ -375,6 +377,7 @@ impl WindowView {
             recording_container: std::cell::RefCell::new(build.recording_container),
             shortcuts_container: std::cell::RefCell::new(Some(build.shortcuts_container)),
             clipboard_panel: std::cell::RefCell::new(build.clipboard_panel),
+            saved_pin_rows: std::cell::RefCell::new(build.saved_pin_rows),
             snippet_panel: std::cell::RefCell::new(build.snippet_panel),
             processes_panel: std::cell::RefCell::new(build.processes_panel),
             scratchpad_panel: std::cell::RefCell::new(build.scratchpad_panel),
@@ -471,7 +474,10 @@ impl WindowView {
             SidebarPage::Shortcuts => {
                 *self.shortcuts_container.borrow_mut() = Some(build.shortcuts_container);
             }
-            SidebarPage::Clipboard => *self.clipboard_panel.borrow_mut() = build.clipboard_panel,
+            SidebarPage::Clipboard => {
+                *self.clipboard_panel.borrow_mut() = build.clipboard_panel;
+                *self.saved_pin_rows.borrow_mut() = build.saved_pin_rows;
+            }
             SidebarPage::Shelf => {}
             SidebarPage::Notes => {
                 *self.snippet_panel.borrow_mut() = build.snippet_panel;
@@ -644,6 +650,9 @@ impl WindowView {
     }
 
     pub fn set_clipboard(&self, clipboard: &kestrel::ClipboardViewModel) {
+        if let Some(rows) = self.saved_pin_rows.borrow().as_ref() {
+            rows.update(&clipboard.pin_store);
+        }
         let panel = self.clipboard_panel.borrow();
         let Some(panel) = panel.as_ref() else { return };
         panel.status.set_text(&clipboard.status);
@@ -944,6 +953,8 @@ struct PageBuild {
     recording_container: Option<gtk::Box>,
     shortcuts_container: gtk::Box,
     clipboard_panel: Option<ClipboardPanel>,
+    /// The Clipboard settings saved-pins rows, updated from clipboard ticks.
+    saved_pin_rows: Option<SavedPinRows>,
     snippet_panel: Option<SnippetPanel>,
     processes_panel: Option<ProcessesPanel>,
     command_panel: Option<CommandPanel>,
@@ -1054,6 +1065,7 @@ impl Default for PageBuild {
             recording_container: None,
             shortcuts_container: gtk::Box::new(Orientation::Vertical, 0),
             clipboard_panel: None,
+            saved_pin_rows: None,
             snippet_panel: None,
             processes_panel: None,
             command_panel: None,
@@ -1107,6 +1119,7 @@ impl PageBuild {
             other.shortcuts_container
         };
         self.clipboard_panel = self.clipboard_panel.take().or(other.clipboard_panel);
+        self.saved_pin_rows = self.saved_pin_rows.take().or(other.saved_pin_rows);
         self.snippet_panel = self.snippet_panel.take().or(other.snippet_panel);
         self.processes_panel = self.processes_panel.take().or(other.processes_panel);
         self.command_panel = self.command_panel.take().or(other.command_panel);
@@ -1736,6 +1749,7 @@ fn append_settings(
     build.accessory_row = settings.accessory_row;
     build.update_status_row = settings.update_status_row;
     build.update_actions_row = settings.update_actions_row;
+    build.saved_pin_rows = settings.saved_pin_rows;
 }
 
 /// Names a query can use for the whole page; row keywords match single rows.
