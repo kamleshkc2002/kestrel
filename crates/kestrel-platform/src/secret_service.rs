@@ -9,8 +9,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs;
 use std::io::Read;
 use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,8 @@ pub const KEY_ATTRIBUTE_PURPOSE: &str = "clipboard-store";
 const PIN_KEY_INFO: &[u8] = b"kestrel clipboard pins v2";
 /// A portal secret is a few dozen bytes; anything larger is not one.
 const MAX_SECRET_BYTES: usize = 1024;
+/// An opaque backend token is short; anything larger is not one.
+const MAX_PORTAL_TOKEN_BYTES: u64 = 4096;
 const SECRET_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SERVICE: &str = "org.freedesktop.secrets";
@@ -433,27 +437,30 @@ fn secret_portal_available_on(connection: &zbus::blocking::Connection) -> bool {
 pub struct SecretPortalKeyStore {
     /// The private bus address in tests; `None` is the session bus.
     address: Option<String>,
+    /// The opaque backend token file beside the saved pins.
+    token_path: PathBuf,
     secret: Mutex<Option<Zeroizing<Vec<u8>>>>,
 }
 
 impl SecretPortalKeyStore {
     /// Connects on the session bus and confirms the Secret portal is present.
-    pub fn connect() -> Result<Self, PinKeyError> {
-        Self::with_address(None)
+    pub fn connect(token_path: PathBuf) -> Result<Self, PinKeyError> {
+        Self::with_address(None, token_path)
     }
 
     /// [`Self::connect`] on the bus at `address` instead of the session bus.
-    pub fn connect_to(address: &str) -> Result<Self, PinKeyError> {
-        Self::with_address(Some(address.to_owned()))
+    pub fn connect_to(address: &str, token_path: PathBuf) -> Result<Self, PinKeyError> {
+        Self::with_address(Some(address.to_owned()), token_path)
     }
 
-    fn with_address(address: Option<String>) -> Result<Self, PinKeyError> {
+    fn with_address(address: Option<String>, token_path: PathBuf) -> Result<Self, PinKeyError> {
         let connection = Self::bus(address.as_deref()).map_err(|_| PinKeyError::Unavailable)?;
         if !secret_portal_available_on(&connection) {
             return Err(PinKeyError::Unavailable);
         }
         Ok(Self {
             address,
+            token_path,
             secret: Mutex::new(None),
         })
     }
@@ -485,12 +492,18 @@ impl SecretPortalKeyStore {
             .unique_name()
             .ok_or(PinKeyError::Unavailable)?
             .to_string();
-        let token = format!("kestrel_pin_secret_{}", token_suffix());
-        let request = request_path(&sender, &token);
-        let options: HashMap<String, OwnedValue> = HashMap::from([(
+        let handle_token = format!("kestrel_pin_secret_{}", token_suffix());
+        let request = request_path(&sender, &handle_token);
+        let mut options: HashMap<String, OwnedValue> = HashMap::from([(
             "handle_token".to_owned(),
-            OwnedValue::from(zbus::zvariant::Str::from(token.as_str())),
+            OwnedValue::from(zbus::zvariant::Str::from(handle_token.as_str())),
         )]);
+        if let Some(token) = read_portal_token(&self.token_path) {
+            options.insert(
+                "token".to_owned(),
+                OwnedValue::from(zbus::zvariant::Str::from(token.as_str())),
+            );
+        }
         let deadline = Instant::now() + SECRET_TIMEOUT;
         let fd = zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(writer));
         let call_connection = connection.clone();
@@ -509,11 +522,25 @@ impl SecretPortalKeyStore {
                 portal.call("RetrieveSecret", &(fd, options))
             },
         );
-        let (code, _results) = response.map_err(|_| PinKeyError::Failed)?;
+        let (code, results) = response.map_err(|_| PinKeyError::Failed)?;
         if code != 0 {
             return Err(PinKeyError::Failed);
         }
-        read_secret(&mut reader, deadline)
+        let secret = read_secret(&mut reader, deadline)?;
+        if let Some(token) = results
+            .get("token")
+            .and_then(|value| String::try_from(value.clone()).ok())
+        {
+            let token = Zeroizing::new(token);
+            if read_portal_token(&self.token_path)
+                .as_ref()
+                .map(|stored| stored.as_str())
+                != Some(token.as_str())
+            {
+                write_portal_token(&self.token_path, &token)?;
+            }
+        }
+        Ok(secret)
     }
 }
 
@@ -539,8 +566,30 @@ impl PinKeyStore for SecretPortalKeyStore {
     }
 
     fn delete(&self) -> Result<bool, PinKeyError> {
+        // The token belongs to the installation's secret, not to one pins
+        // file. Delete and Reset must keep it: a token-dependent backend could
+        // issue a different secret without it, which would make every saved
+        // file unreadable, and losing the secret is worse than keeping a token.
         Ok(false)
     }
+}
+
+/// Reads the backend's opaque token; missing or unreadable means first run.
+fn read_portal_token(path: &Path) -> Option<Zeroizing<String>> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_PORTAL_TOKEN_BYTES {
+        return None;
+    }
+    let bytes = Zeroizing::new(fs::read(path).ok()?);
+    let token = std::str::from_utf8(&bytes).ok()?;
+    if token.is_empty() || token.contains('\0') {
+        return None;
+    }
+    Some(Zeroizing::new(token.to_owned()))
+}
+
+fn write_portal_token(path: &Path, token: &str) -> Result<(), PinKeyError> {
+    crate::pin_store::write_private_atomic(path, token.as_bytes()).map_err(|_| PinKeyError::Failed)
 }
 
 fn discard_secret_response(_: PortalResponse) {}
@@ -618,7 +667,7 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Write;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
@@ -737,8 +786,12 @@ mod tests {
             .and_then(|builder| builder.build())
             .expect("connect to the private bus");
         assert!(!super::secret_portal_available_on(&connection));
+        let token_path = tempfile::TempDir::new()
+            .expect("temporary directory")
+            .path()
+            .join("clipboard-pins.portal-token");
         assert!(
-            super::SecretPortalKeyStore::connect_to(bus.address.as_str()).is_err(),
+            super::SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path).is_err(),
             "the capability probe gates the portal key store"
         );
     }
@@ -798,6 +851,11 @@ mod tests {
     #[derive(Clone)]
     struct FakeSecretPortal {
         secret: Vec<u8>,
+        /// When set, the backend wants this token back and answers with
+        /// `other_secret` when it is missing.
+        token: Option<String>,
+        other_secret: Vec<u8>,
+        issued: Arc<AtomicBool>,
         retrievals: Arc<AtomicUsize>,
     }
 
@@ -829,20 +887,37 @@ mod tests {
             let path = super::request_path(sender.as_str(), &token);
             let request = OwnedObjectPath::try_from(path.as_str())
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            let supplied = options
+                .get("token")
+                .and_then(|value| String::try_from(value.clone()).ok());
+            let (secret, response_token) = match &self.token {
+                Some(required) => {
+                    let first = !self.issued.swap(true, Ordering::SeqCst);
+                    if first || supplied.as_deref() == Some(required.as_str()) {
+                        (&self.secret, Some(required.as_str()))
+                    } else {
+                        (&self.other_secret, Some(required.as_str()))
+                    }
+                }
+                None => (&self.secret, None),
+            };
             {
                 let fd: std::os::fd::OwnedFd = fd.into();
                 let mut file = std::fs::File::from(fd);
-                file.write_all(&self.secret)
+                file.write_all(secret)
                     .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             }
             self.retrievals.fetch_add(1, Ordering::Relaxed);
+            let mut results = HashMap::<String, OwnedValue>::new();
+            if let Some(token) = response_token {
+                results.insert(
+                    "token".to_owned(),
+                    OwnedValue::from(zbus::zvariant::Str::from(token)),
+                );
+            }
             zbus::object_server::SignalEmitter::new(connection, path)
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?
-                .emit(
-                    REQUEST_INTERFACE,
-                    RESPONSE_MEMBER,
-                    &(0u32, HashMap::<String, OwnedValue>::new()),
-                )
+                .emit(REQUEST_INTERFACE, RESPONSE_MEMBER, &(0u32, results))
                 .await
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             Ok(request)
@@ -875,10 +950,25 @@ mod tests {
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
     )> {
+        fake_portal_bus_with(secret, None, b"unused")
+    }
+
+    fn fake_portal_bus_with(
+        secret: &[u8],
+        token: Option<&str>,
+        other_secret: &[u8],
+    ) -> Option<(
+        crate::test_bus::PrivateBus,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    )> {
         let retrievals = Arc::new(AtomicUsize::new(0));
         let secret_service_calls = Arc::new(AtomicUsize::new(0));
         let portal = FakeSecretPortal {
             secret: secret.to_vec(),
+            token: token.map(str::to_owned),
+            other_secret: other_secret.to_vec(),
+            issued: Arc::new(AtomicBool::new(false)),
             retrievals: Arc::clone(&retrievals),
         };
         let secrets = CountingSecretService {
@@ -901,8 +991,10 @@ mod tests {
         else {
             return;
         };
-        let store =
-            SecretPortalKeyStore::connect_to(bus.address.as_str()).expect("portal connects");
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let token_path = directory.path().join("clipboard-pins.portal-token");
+        let store = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path.clone())
+            .expect("portal connects");
         assert_eq!(store.format(), super::PinFileFormat::Salted);
 
         let (first, first_salt) = store.new_file_key().expect("first key");
@@ -928,6 +1020,10 @@ mod tests {
             "the portal secret cannot be deleted"
         );
         assert_eq!(store.delete(), Ok(false));
+        assert!(
+            !token_path.exists(),
+            "a backend with no token leaves no token file"
+        );
         assert_eq!(
             secret_service_calls.load(Ordering::Relaxed),
             0,
@@ -942,5 +1038,132 @@ mod tests {
         // The same fake service does count when the native path asks for it.
         let _ = SecretServiceKeyStore::connect_to(bus.address.as_str());
         assert!(secret_service_calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_portal_without_a_token_works_without_a_token_file() {
+        use super::{PinKeyStore, SecretPortalKeyStore};
+
+        let Some((bus, _retrievals, _calls)) = fake_portal_bus(b"fixed portal secret") else {
+            return;
+        };
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let token_path = directory.path().join("clipboard-pins.portal-token");
+        let store = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path.clone())
+            .expect("portal connects");
+        let (key, salt) = store.new_file_key().expect("key");
+        assert!(salt.is_some());
+        assert_eq!(key.expose().len(), PIN_KEY_BYTES);
+        assert!(
+            !token_path.exists(),
+            "a backend that never returns a token stores none"
+        );
+    }
+
+    #[test]
+    fn a_stored_token_survives_a_restart_and_keeps_the_same_secret() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::{PinKeyStore, SecretPortalKeyStore};
+        use crate::pin_store::{self, SavedPin};
+
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let token_path = directory.path().join("clipboard-pins.portal-token");
+        let pins_path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let Some((bus, retrievals, _calls)) = fake_portal_bus_with(
+            b"base portal secret",
+            Some("opaque-backend-token"),
+            b"other secret",
+        ) else {
+            return;
+        };
+
+        let first = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path.clone())
+            .expect("portal connects");
+        let (key, salt) = first.new_file_key().expect("key");
+        let salt = salt.expect("the portal format is salted");
+        pin_store::write_pins(
+            &pins_path,
+            &key,
+            Some(salt),
+            &[SavedPin::new("survives a restart", 1_700_000_000)],
+        )
+        .expect("encrypted write");
+        assert_eq!(
+            std::fs::read_to_string(&token_path).expect("the token file is written"),
+            "opaque-backend-token"
+        );
+        assert_eq!(
+            std::fs::metadata(&token_path)
+                .expect("token metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the token file is private"
+        );
+        drop(first);
+
+        // A new store starts with an empty in-memory cache, as after a restart.
+        let second = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path.clone())
+            .expect("portal reconnects");
+        let key = second
+            .key_for(Some(&salt))
+            .expect("the stored token derives the key")
+            .expect("the portal always has a key");
+        let pins = pin_store::open_pins(&pins_path)
+            .expect("the file opens")
+            .expect("the file exists")
+            .decrypt(&key)
+            .expect("the earlier pins still decrypt");
+        assert_eq!(pins[0].text(), "survives a restart");
+        assert_eq!(
+            retrievals.load(Ordering::Relaxed),
+            2,
+            "the secret is retrieved once per store"
+        );
+        assert!(token_path.exists(), "reading never removes the token");
+
+        // Without the stored token the same backend answers with another
+        // secret, so the earlier pins would not decrypt.
+        let other_tokens = directory.path().join("unused.portal-token");
+        let without = SecretPortalKeyStore::connect_to(bus.address.as_str(), other_tokens)
+            .expect("portal connects");
+        let wrong = without
+            .key_for(Some(&salt))
+            .expect("key")
+            .expect("the portal always has a key");
+        assert!(
+            pin_store::open_pins(&pins_path)
+                .expect("the file opens")
+                .expect("the file exists")
+                .decrypt(&wrong)
+                .is_err(),
+            "a different secret cannot open the earlier file"
+        );
+    }
+
+    #[test]
+    fn a_newer_response_replaces_the_stored_token() {
+        use super::{PinKeyStore, SecretPortalKeyStore};
+
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let token_path = directory.path().join("clipboard-pins.portal-token");
+        std::fs::write(&token_path, b"stale-token").expect("stale token");
+        let Some((bus, _retrievals, _calls)) = fake_portal_bus_with(
+            b"base portal secret",
+            Some("current-token"),
+            b"other secret",
+        ) else {
+            return;
+        };
+        let store = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path.clone())
+            .expect("portal connects");
+        store.new_file_key().expect("first retrieval");
+        assert_eq!(
+            std::fs::read_to_string(&token_path).expect("the token file"),
+            "current-token",
+            "a newer response replaces the stored token"
+        );
     }
 }

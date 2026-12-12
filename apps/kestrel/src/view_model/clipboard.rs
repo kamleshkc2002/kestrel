@@ -604,11 +604,13 @@ mod tests {
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Saving, 3, 4096)),
             false,
+            false,
         );
         let saved = clipboard_pin_store(
             &configuration,
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Saved, 3, 4096)),
+            false,
             false,
         );
         assert!(!saved.saved_pin_rows_changed(&saving));
@@ -618,12 +620,14 @@ mod tests {
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Saved, 0, 0)),
             false,
+            false,
         );
         assert!(saved.saved_pin_rows_changed(&empty));
         let failed = clipboard_pin_store(
             &configuration,
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Failed, 3, 4096)),
+            false,
             false,
         );
         assert!(failed.saved_pin_rows_changed(&saved));

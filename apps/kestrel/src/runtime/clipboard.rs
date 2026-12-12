@@ -95,7 +95,14 @@ impl ApplicationRuntime {
             return;
         }
         if self.clipboard_pin_portal {
-            match SecretPortalKeyStore::connect() {
+            let Some(token_path) = crate::config::clipboard_pins_token_path() else {
+                log::debug!(
+                    target: CLIPBOARD_HISTORY_ID,
+                    "clipboard pin portal token path is unavailable"
+                );
+                return;
+            };
+            match SecretPortalKeyStore::connect(token_path) {
                 Ok(store) => {
                     let store: Arc<dyn PinKeyStore> = Arc::new(store);
                     self.clipboard_history.set_pin_key_store(store);

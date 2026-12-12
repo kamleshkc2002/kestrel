@@ -121,10 +121,13 @@ created on first save and kept as an item in the desktop Secret Service
 key is instead derived with HKDF-SHA-256 from the Secret portal's per-application master secret
 (`org.freedesktop.portal.Secret`) and the random 32-byte salt in the file header, with the fixed
 info label `kestrel clipboard pins v2`. The portal secret stays the same for the life of the
-installation and the application can neither delete nor replace it. There is no key file and no
-plaintext fallback. Plaintext buffers are zeroized after use. If the Secret Service is absent or
-locked, or the sandbox's Secret portal cannot provide its secret, saving is unavailable with a
-remedy and history keeps working in memory.
+installation and the application can neither delete nor replace it. When the backend returns an
+opaque token with the response, Kestrel treats it as sensitive, stores it next to the saved-pins
+file (`clipboard-pins.portal-token`, 0600, replaced atomically), and passes it back on later
+requests; it is never logged, and Delete saved pins and Reset never remove it. There is no key
+file and no plaintext fallback. Plaintext buffers are zeroized after use. If the Secret Service
+is absent or locked, or the sandbox's Secret portal cannot provide its secret, saving is
+unavailable with a remedy and history keeps working in memory.
 
 **Storage and bounds.** The file is `$XDG_DATA_HOME/kestrel/clipboard-pins.bin`
 (`kestrel-devel` for debug builds), written through the app's private atomic writer (0600 file,

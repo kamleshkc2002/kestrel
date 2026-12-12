@@ -345,7 +345,11 @@ fn decode_records(plaintext: &[u8]) -> Result<Vec<SavedPin>, PinStoreError> {
     Ok(pins)
 }
 
-fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Writes `contents` through a private temporary beside `path`, then renames.
+///
+/// The file is 0600 and its parent 0700. The pins file and the portal token
+/// both use this writer.
+pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no parent"))?;

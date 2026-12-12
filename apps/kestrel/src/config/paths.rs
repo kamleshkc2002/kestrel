@@ -34,6 +34,11 @@ pub(crate) fn clipboard_pins_path() -> Option<PathBuf> {
     Some(data_directory()?.join(kestrel_platform::pin_store::PIN_FILE_NAME))
 }
 
+/// The opaque Secret portal token that accompanies saved-pin key requests.
+pub(crate) fn clipboard_pins_token_path() -> Option<PathBuf> {
+    Some(data_directory()?.join("clipboard-pins.portal-token"))
+}
+
 /// `$XDG_VIDEOS_DIR/Kestrel` from `user-dirs.dirs`, else `~/Videos/Kestrel`.
 pub fn recordings_path() -> Option<PathBuf> {
     Some(
