@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "snippets.text"
+text = "The Notes page lists your saved snippets and their search first, and opens the snippet editor only for New snippet or Edit."
+
+[[change]]
 feature = "global.shortcuts"
 text = "Copy command on the Shortcuts page starts this installation itself — the AppImage, the Flatpak app, or the running development build — with the path quoted for a desktop shortcut."
 

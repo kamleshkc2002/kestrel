@@ -273,7 +273,8 @@ impl WindowView {
         let mut build = PageBuild::default();
         let mut filters = Vec::with_capacity(SidebarPage::ALL.len());
         for page in SidebarPage::ALL {
-            let mut page_box = build_page(page, view_model, &window, &commands, &camera_frames);
+            let mut page_box =
+                build_page(page, view_model, &window, &commands, &camera_frames, None);
             content_stack.add_named(&page_box.scrolled, Some(page.name()));
             filters.push(page_box.take_filter(page));
             build.absorb(page_box);
@@ -399,13 +400,22 @@ impl WindowView {
             .copied()
             .unwrap_or(SidebarPage::Overview);
         let mut filters = Vec::with_capacity(SidebarPage::ALL.len());
+        // The snippet editor keeps its widgets, so an open draft and any text
+        // typed into it survive a full page rebuild; a closed one stays shut.
+        let mut snippet_panel = self.snippet_panel.borrow_mut().take();
         for page in SidebarPage::ALL {
+            let previous_snippets = if page == SidebarPage::Notes {
+                snippet_panel.take()
+            } else {
+                None
+            };
             let mut built = build_page(
                 page,
                 view_model,
                 &self.window,
                 &self.commands,
                 &self.camera_frames,
+                previous_snippets,
             );
             // A stack child must leave through the stack, or its page lingers.
             let mut offset = 0.0;
@@ -647,9 +657,6 @@ impl WindowView {
         panel.status.set_text(&snippets.status);
         panel.insertion.set_text(&snippets.insertion_status);
         while let Some(child) = panel.results.first_child() {
-            child.unparent();
-        }
-        while let Some(child) = panel.editor.first_child() {
             child.unparent();
         }
         fill_snippet_panel(panel, snippets, &self.commands);
@@ -1433,6 +1440,7 @@ fn build_page(
     window: &adw::ApplicationWindow,
     commands: &Sender<ApplicationCommand>,
     camera_frames: &CameraFrameSlot,
+    snippet_panel: Option<SnippetPanel>,
 ) -> PageBuild {
     let body = gtk::Box::new(Orientation::Vertical, 24);
     body.set_margin_top(24);
@@ -1594,7 +1602,7 @@ fn build_page(
             );
         }
         SidebarPage::Notes => {
-            let snippets = build_snippet_panel(&view_model.snippets, commands);
+            let snippets = build_snippet_panel(&view_model.snippets, commands, snippet_panel);
             body.append(&snippets.container);
             build.snippet_panel = Some(snippets);
             let scratchpad = build_scratchpad_panel(&view_model.scratchpad, window, commands);

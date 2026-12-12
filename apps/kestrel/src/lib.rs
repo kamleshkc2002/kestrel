@@ -137,6 +137,8 @@ pub enum SnippetsCommand {
     Edit(String),
     /// Opens an empty editor for a new snippet.
     New,
+    /// Closes the editor without saving.
+    Cancel,
     SetLimit(SnippetLimit),
     SetProvider(SnippetProviderPreference),
 }

@@ -26,6 +26,7 @@ pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: Snippets
         SnippetsCommand::Search(_) => ("kestrel-snippet-search", false),
         SnippetsCommand::Edit(_) => ("kestrel-snippet-edit", false),
         SnippetsCommand::New => ("kestrel-snippet-new", false),
+        SnippetsCommand::Cancel => ("kestrel-snippet-cancel", false),
         SnippetsCommand::SetLimit(_) => ("kestrel-snippet-limit", true),
         SnippetsCommand::SetProvider(_) => ("kestrel-snippet-provider", true),
     };
@@ -106,6 +107,7 @@ impl ControllerState {
                 let label = snippet.name.clone();
                 match self.runtime.save_snippet(snippet) {
                     Ok(()) => {
+                        self.snippet_draft = None;
                         self.snippet_draft_error = None;
                         self.refresh_snippet_matches();
                         format!("Snippet \"{label}\" saved")
@@ -164,6 +166,11 @@ impl ControllerState {
                 self.snippet_draft = Some(SnippetDraft::default());
                 self.snippet_draft_error = None;
                 "New snippet editor opened".to_owned()
+            }
+            SnippetsCommand::Cancel => {
+                self.snippet_draft = None;
+                self.snippet_draft_error = None;
+                String::new()
             }
             SnippetsCommand::SetLimit(limit) => {
                 let mut candidate = self.configuration.clone();

@@ -1,25 +1,73 @@
 //! Snippet library panel and editor.
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+
 use super::widgets::{
     SearchGuard, connect_line_movement, plain_row, stacked_row, stacked_row_error, turn_on_row,
 };
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Orientation, PolicyType, accessible::Property};
-use kestrel::{ApplicationCommand, SnippetsCommand};
+use kestrel::{ApplicationCommand, SnippetDraftError, SnippetDraftViewModel, SnippetsCommand};
 
 pub(super) struct SnippetPanel {
     pub(super) container: gtk::Box,
     pub(super) status: gtk::Label,
     pub(super) insertion: gtk::Label,
-    draft_label: gtk::Label,
-    pub(super) editor: gtk::Box,
     pub(super) results: gtk::Box,
+    editor: EditorHandle,
+}
+
+/// The draft last rendered into the editor, so an update with the same draft
+/// leaves the text the user typed alone.
+type EditorSignature = (SnippetDraftViewModel, Option<SnippetDraftError>, bool);
+
+/// The editor's open state and its widgets, cloned into button handlers so a
+/// click opens or closes the editor before the controller's update arrives.
+#[derive(Clone)]
+struct EditorHandle {
+    container: gtk::Box,
+    draft_label: gtk::Label,
+    new_button: gtk::Button,
+    is_open: Rc<Cell<bool>>,
+    loaded: Rc<RefCell<Option<EditorSignature>>>,
+    focus_pending: Rc<Cell<bool>>,
+}
+
+impl EditorHandle {
+    fn open(&self, label: &str) {
+        self.is_open.set(true);
+        self.loaded.borrow_mut().take();
+        self.focus_pending.set(true);
+        while let Some(child) = self.container.first_child() {
+            child.unparent();
+        }
+        self.container.set_visible(true);
+        self.draft_label.set_text(label);
+        self.new_button.set_visible(false);
+    }
+
+    fn close(&self) {
+        self.is_open.set(false);
+        self.loaded.borrow_mut().take();
+        self.focus_pending.set(false);
+        while let Some(child) = self.container.first_child() {
+            child.unparent();
+        }
+        self.container.set_visible(false);
+        self.draft_label.set_text("");
+        self.new_button.set_visible(true);
+    }
 }
 
 pub(super) fn build_snippet_panel(
     snippets: &kestrel::SnippetsViewModel,
     commands: &Sender<ApplicationCommand>,
+    previous: Option<SnippetPanel>,
 ) -> SnippetPanel {
     let container = gtk::Box::new(Orientation::Vertical, 12);
     let group = adw::PreferencesGroup::builder()
@@ -37,9 +85,18 @@ pub(super) fn build_snippet_panel(
     status.set_wrap(true);
     status.set_xalign(0.0);
     status.add_css_class("dim-label");
+    let new_button = gtk::Button::with_label("New snippet");
+    new_button.add_css_class("suggested-action");
+    new_button.set_valign(gtk::Align::Center);
+    new_button.set_sensitive(snippets.running);
+    new_button.update_property(&[
+        Property::Label("New snippet"),
+        Property::Description("Open an empty snippet editor"),
+    ]);
     let status_row = adw::ActionRow::new();
     status_row.set_title("Library");
     status_row.add_suffix(&status);
+    status_row.add_suffix(&new_button);
     group.add(&status_row);
 
     let insertion = gtk::Label::new(Some(&snippets.insertion_status));
@@ -78,19 +135,6 @@ pub(super) fn build_snippet_panel(
         group.add(&row);
     }
 
-    let draft_label = gtk::Label::new(None);
-    draft_label.set_wrap(true);
-    draft_label.set_xalign(0.0);
-    draft_label.add_css_class("dim-label");
-    let draft_row = plain_row()
-        .title("Editor")
-        .subtitle("Name, optional folder, optional trigger, and the snippet text.")
-        .subtitle_lines(0)
-        .build();
-    draft_row.add_suffix(&draft_label);
-    group.add(&draft_row);
-
-    let editor = gtk::Box::new(Orientation::Vertical, 6);
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search snippets")
         .hexpand(true)
@@ -120,6 +164,37 @@ pub(super) fn build_snippet_panel(
         guard.set(false);
     }
     group.add(&search_row);
+
+    // Keep the editor's widgets and typed text when the page is rebuilt, so a
+    // full render neither loses an open draft nor reopens a closed editor.
+    let editor = match previous.map(|panel| panel.editor) {
+        Some(editor) => {
+            editor.container.unparent();
+            EditorHandle {
+                container: editor.container,
+                draft_label: editor.draft_label,
+                new_button: new_button.clone(),
+                is_open: editor.is_open,
+                loaded: editor.loaded,
+                focus_pending: editor.focus_pending,
+            }
+        }
+        None => {
+            let container = gtk::Box::new(Orientation::Vertical, 6);
+            let draft_label = gtk::Label::new(None);
+            draft_label.set_wrap(true);
+            draft_label.set_xalign(0.0);
+            draft_label.add_css_class("dim-label");
+            EditorHandle {
+                container,
+                draft_label,
+                new_button: new_button.clone(),
+                is_open: Rc::new(Cell::new(snippets.draft.is_some())),
+                loaded: Rc::new(RefCell::new(None)),
+                focus_pending: Rc::new(Cell::new(false)),
+            }
+        }
+    };
     // Retain widgets across updates.
     let results = gtk::Box::new(Orientation::Vertical, 6);
 
@@ -136,11 +211,18 @@ pub(super) fn build_snippet_panel(
         container: container.clone(),
         status,
         insertion,
-        draft_label,
-        editor: editor.clone(),
         results: results.clone(),
+        editor,
     };
-    group.add(&editor);
+
+    let opener = panel.editor.clone();
+    let sender = commands.clone();
+    new_button.connect_clicked(move |_| {
+        opener.open("New snippet");
+        let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::New));
+    });
+
+    group.add(&panel.editor.container);
     fill_snippet_panel(&panel, snippets, commands);
     group.add(&results);
     container.append(&group);
@@ -152,21 +234,153 @@ pub(super) fn fill_snippet_panel(
     snippets: &kestrel::SnippetsViewModel,
     commands: &Sender<ApplicationCommand>,
 ) {
-    let draft = snippets
-        .draft
-        .clone()
-        .unwrap_or(kestrel::SnippetDraftViewModel {
-            name: String::new(),
-            folder: String::new(),
-            trigger: String::new(),
-            content: String::new(),
-            is_new: true,
+    match &snippets.draft {
+        None => {
+            // A fresh panel has nothing to close, and a click that has not
+            // received its draft yet keeps the editor it just opened.
+            if panel.editor.loaded.borrow().is_some() {
+                panel.editor.close();
+            } else {
+                panel
+                    .editor
+                    .container
+                    .set_visible(panel.editor.is_open.get());
+            }
+        }
+        Some(draft) => {
+            if !panel.editor.is_open.get() {
+                // A cancelled edit can still be met by an earlier update;
+                // only New snippet and Edit reopen the editor.
+                panel.editor.container.set_visible(false);
+            } else {
+                let signature = (
+                    draft.clone(),
+                    snippets.draft_error.clone(),
+                    snippets.running,
+                );
+                if panel.editor.loaded.borrow().as_ref() != Some(&signature) {
+                    fill_editor(panel, draft, snippets, commands);
+                    *panel.editor.loaded.borrow_mut() = Some(signature);
+                }
+                panel.editor.container.set_visible(true);
+            }
+        }
+    }
+    panel
+        .editor
+        .new_button
+        .set_visible(!panel.editor.is_open.get());
+
+    if snippets.items.is_empty() {
+        let searching = !snippets.search_query.trim().is_empty();
+        let title = if searching {
+            "No snippets match the search"
+        } else {
+            "No snippets yet"
+        };
+        let description = if searching {
+            "Clear the search to see every saved snippet."
+        } else if snippets.running {
+            "Choose New snippet to add the first one."
+        } else {
+            ""
+        };
+        let mut row = plain_row().title(title).sensitive(false);
+        if !description.is_empty() {
+            row = row.subtitle(description).subtitle_lines(0);
+        }
+        let row = row.build();
+        row.update_property(&[Property::Label(title), Property::Description(description)]);
+        panel.results.append(&row);
+        return;
+    }
+
+    for item in &snippets.items {
+        let row = plain_row()
+            .title(if let Some(folder) = &item.folder {
+                format!("{} · {}", item.name, folder)
+            } else {
+                item.name.clone()
+            })
+            .subtitle(&item.preview)
+            .subtitle_lines(2)
+            .build();
+        row.update_property(&[Property::Label(&format!("{}: {}", item.name, item.preview))]);
+
+        let controls = gtk::Box::new(Orientation::Horizontal, 6);
+        let insert = gtk::Button::with_label("Insert");
+        let can_insert = snippets.running && snippets.insertion_available;
+        insert.set_sensitive(can_insert);
+        insert.update_property(&[Property::Label(&format!("Insert {}", item.name))]);
+        insert.set_tooltip_text(Some(if can_insert {
+            "Render the variables and type this snippet into the focused window"
+        } else if !snippets.running {
+            snippets.status.as_str()
+        } else {
+            "Insertion needs a verified provider"
+        }));
+        let sender = commands.clone();
+        let name = item.name.clone();
+        insert.connect_clicked(move |_| {
+            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Insert(
+                name.clone(),
+            )));
         });
-    panel.draft_label.set_text(if draft.is_new {
+        controls.append(&insert);
+
+        let edit = gtk::Button::with_label("Edit");
+        edit.update_property(&[Property::Label(&format!("Edit {}", item.name))]);
+        let editor = panel.editor.clone();
+        let sender = commands.clone();
+        let name = item.name.clone();
+        edit.connect_clicked(move |_| {
+            editor.open("Editing a stored snippet");
+            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Edit(
+                name.clone(),
+            )));
+        });
+        controls.append(&edit);
+
+        let delete = gtk::Button::with_label("Delete");
+        delete.set_sensitive(snippets.running);
+        delete.update_property(&[Property::Label(&format!("Delete {}", item.name))]);
+        let sender = commands.clone();
+        let name = item.name.clone();
+        delete.connect_clicked(move |_| {
+            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Delete(
+                name.clone(),
+            )));
+        });
+        controls.append(&delete);
+        row.add_suffix(&controls);
+        panel.results.append(&row);
+    }
+}
+
+fn fill_editor(
+    panel: &SnippetPanel,
+    draft: &SnippetDraftViewModel,
+    snippets: &kestrel::SnippetsViewModel,
+    commands: &Sender<ApplicationCommand>,
+) {
+    if panel.editor.draft_label.parent().is_some() {
+        panel.editor.draft_label.unparent();
+    }
+    while let Some(child) = panel.editor.container.first_child() {
+        child.unparent();
+    }
+    panel.editor.draft_label.set_text(if draft.is_new {
         "New snippet"
     } else {
         "Editing a stored snippet"
     });
+    let draft_row = plain_row()
+        .title("Editor")
+        .subtitle("Name, optional folder, optional trigger, and the snippet text.")
+        .subtitle_lines(0)
+        .build();
+    draft_row.add_suffix(&panel.editor.draft_label);
+    panel.editor.container.append(&draft_row);
 
     let editable = snippets.running;
     let draft_error = snippets.draft_error.as_ref();
@@ -208,12 +422,14 @@ pub(super) fn fill_snippet_panel(
     );
 
     let actions = gtk::Box::new(Orientation::Horizontal, 6);
-    let new_button = gtk::Button::with_label("New");
-    new_button.set_sensitive(editable);
-    new_button.update_property(&[Property::Label("New snippet")]);
+    let cancel = gtk::Button::with_label("Cancel");
+    cancel.update_property(&[Property::Label("Cancel snippet edit")]);
+    cancel.set_tooltip_text(Some("Close the editor without saving"));
+    let editor = panel.editor.clone();
     let sender = commands.clone();
-    new_button.connect_clicked(move |_| {
-        let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::New));
+    cancel.connect_clicked(move |_| {
+        editor.close();
+        let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Cancel));
     });
     let save = gtk::Button::with_label("Save");
     save.set_sensitive(editable);
@@ -238,90 +454,42 @@ pub(super) fn fill_snippet_panel(
             content: text,
         }));
     });
-    actions.append(&new_button);
+    actions.append(&cancel);
     actions.append(&save);
     let action_row = adw::ActionRow::new();
     action_row.set_title("Save");
     action_row.set_subtitle("An empty folder or trigger stores no value for that field.");
     action_row.add_suffix(&actions);
-    panel.editor.append(&action_row);
+    panel.editor.container.append(&action_row);
 
-    if snippets.items.is_empty() {
-        let row = plain_row()
-            .title(if snippets.search_query.trim().is_empty() {
-                "No snippets yet"
-            } else {
-                "No snippets match the search"
-            })
-            .sensitive(false)
-            .build();
-        // While stopped, the Library row above says how to start it.
-        if snippets.running {
-            row.set_subtitle("Fill the editor and press Save, or edit the snippet file directly.");
-        }
-        row.update_property(&[Property::Label("No snippets to show")]);
-        panel.results.append(&row);
-        return;
+    if panel.editor.focus_pending.replace(false) {
+        reveal_and_focus(&panel.editor.container, &name);
     }
+}
 
-    for item in &snippets.items {
-        let row = plain_row()
-            .title(if let Some(folder) = &item.folder {
-                format!("{} · {}", item.name, folder)
-            } else {
-                item.name.clone()
-            })
-            .subtitle(&item.preview)
-            .subtitle_lines(2)
-            .build();
-        row.update_property(&[Property::Label(&format!("{}: {}", item.name, item.preview))]);
-
-        let controls = gtk::Box::new(Orientation::Horizontal, 6);
-        let insert = gtk::Button::with_label("Insert");
-        let can_insert = snippets.running && snippets.insertion_available;
-        insert.set_sensitive(can_insert);
-        insert.update_property(&[Property::Label(&format!("Insert {}", item.name))]);
-        insert.set_tooltip_text(Some(if can_insert {
-            "Render the variables and type this snippet into the focused window"
-        } else if !snippets.running {
-            snippets.status.as_str()
-        } else {
-            "Insertion needs a verified provider"
-        }));
-        let sender = commands.clone();
-        let name = item.name.clone();
-        insert.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Insert(
-                name.clone(),
-            )));
-        });
-        controls.append(&insert);
-
-        let edit = gtk::Button::with_label("Edit");
-        edit.update_property(&[Property::Label(&format!("Edit {}", item.name))]);
-        let sender = commands.clone();
-        let name = item.name.clone();
-        edit.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Edit(
-                name.clone(),
-            )));
-        });
-        controls.append(&edit);
-
-        let delete = gtk::Button::with_label("Delete");
-        delete.set_sensitive(editable);
-        delete.update_property(&[Property::Label(&format!("Delete {}", item.name))]);
-        let sender = commands.clone();
-        let name = item.name.clone();
-        delete.connect_clicked(move |_| {
-            let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Delete(
-                name.clone(),
-            )));
-        });
-        controls.append(&delete);
-        row.add_suffix(&controls);
-        panel.results.append(&row);
-    }
+/// Brings the freshly opened editor into view and puts the cursor in its first
+/// field once the new rows have a layout.
+fn reveal_and_focus(editor: &gtk::Box, name: &gtk::Entry) {
+    let editor = editor.clone();
+    let name = name.clone();
+    gtk::glib::timeout_add_local_once(Duration::from_millis(30), move || {
+        name.grab_focus();
+        let Some(scrolled) = editor
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        let Some(content) = scrolled.child().and_then(|viewport| viewport.first_child()) else {
+            return;
+        };
+        let Some(top) = editor.compute_point(&content, &gtk::graphene::Point::new(0.0, 0.0)) else {
+            return;
+        };
+        let adjustment = scrolled.vadjustment();
+        let reachable = (adjustment.upper() - adjustment.page_size()).max(0.0);
+        adjustment.set_value(f64::from(top.y()).clamp(0.0, reachable));
+    });
 }
 
 fn entry_row(
@@ -349,7 +517,7 @@ fn entry_row(
         Some(error) => stacked_row_error(title, error, &entry),
         None => stacked_row(title, hint, &entry),
     };
-    panel.editor.append(&row);
+    panel.editor.container.append(&row);
     entry
 }
 
@@ -384,6 +552,6 @@ fn text_view_row(
         Some(error) => stacked_row_error("Content", error, &scroller),
         None => stacked_row("Content", "", &scroller),
     };
-    panel.editor.append(&row);
+    panel.editor.container.append(&row);
     view
 }
