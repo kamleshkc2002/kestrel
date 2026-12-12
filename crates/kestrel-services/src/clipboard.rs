@@ -805,6 +805,13 @@ enum WorkerCommand {
         generation: u64,
         app_id: Option<String>,
     },
+    /// Finishes an explicit store wipe: forgets pins queued for the wiped
+    /// store, re-reads the deleted file, optionally re-saves the session's
+    /// pins, then publishes the snapshot before acknowledging.
+    WipeFinished {
+        resave: bool,
+        response: Sender<()>,
+    },
     Stop(Sender<()>),
 }
 
@@ -837,6 +844,9 @@ pub enum ClipboardQueryResult {
 struct PinSession {
     persistence: Arc<Mutex<Option<PinPersistence>>>,
     fallback: Arc<Mutex<PinStoreStatus>>,
+    /// Set while an explicit wipe runs, so queued pins are not flushed into
+    /// the store being deleted.
+    saving_paused: Arc<AtomicBool>,
 }
 
 impl PinSession {
@@ -848,7 +858,16 @@ impl PinSession {
         Self {
             persistence: Arc::new(Mutex::new(None)),
             fallback: Arc::new(Mutex::new(PinStoreStatus::new(state))),
+            saving_paused: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn saving_paused(&self) -> bool {
+        self.saving_paused.load(Ordering::SeqCst)
+    }
+
+    fn set_saving_paused(&self, paused: bool) {
+        self.saving_paused.store(paused, Ordering::SeqCst);
     }
 
     fn status(&self) -> PinStoreStatus {
@@ -888,6 +907,12 @@ impl PinSession {
     fn request_load(&self) {
         if let Some(persistence) = self.current() {
             persistence.request_load();
+        }
+    }
+
+    fn request_resave(&self) {
+        if let Some(persistence) = self.current() {
+            persistence.request_resave();
         }
     }
 
@@ -1266,14 +1291,26 @@ impl ClipboardHistoryService {
     }
 
     /// Deletes the store's file and, with `reset`, its keyring item.
+    ///
+    /// Afterwards the store is ready to save again: the history worker
+    /// re-reads the deleted file and publishes the new status. A delete drops
+    /// pins that were queued for the wiped store; a reset re-saves the
+    /// session's pins.
     pub fn wipe_saved_pins(&self, reset: bool) -> Result<PinWipeReport, ClipboardServiceError> {
+        // A pin queued for the old store must not be written between the wipe
+        // and the worker dropping it. The flag clears before this returns.
+        self.pins.set_saving_paused(true);
+        let result = self.wipe_saved_pins_inner(reset);
+        self.pins.set_saving_paused(false);
+        result
+    }
+
+    fn wipe_saved_pins_inner(&self, reset: bool) -> Result<PinWipeReport, ClipboardServiceError> {
         if let Some(persistence) = self.pins.current() {
             let report = persistence
                 .wipe()
                 .map_err(ClipboardServiceError::PinStore)?;
-            if reset {
-                persistence.request_resave();
-            }
+            self.finish_pin_wipe(reset);
             return Ok(report);
         }
         let policy = self
@@ -1297,12 +1334,33 @@ impl ClipboardHistoryService {
             .pin_key_store
             .as_ref()
             .and_then(|key_store| key_store.delete().err());
+        // No persistence was running. Start or restart one so the status
+        // leaves any unreadable state and later pins are written.
+        if self.worker.is_some() {
+            self.rebuild_pin_session(&policy);
+        }
+        self.finish_pin_wipe(reset);
         Ok(PinWipeReport {
             saved_count: 0,
             saved_bytes: 0,
             key_removed: key_error.is_none(),
             key_error,
         })
+    }
+
+    /// Tells the history worker that the store was wiped so it reloads without
+    /// flushing pins that were queued for the old store, then publishes.
+    fn finish_pin_wipe(&self, resave: bool) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        let (response, receiver) = mpsc::channel();
+        if sender
+            .send(WorkerCommand::WipeFinished { resave, response })
+            .is_ok()
+        {
+            let _ = receiver.recv_timeout(Duration::from_secs(2));
+        }
     }
 
     fn query(&self, query: ClipboardQuery) -> Result<ClipboardQueryResult, ClipboardServiceError> {
@@ -2275,6 +2333,18 @@ fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
                 state.selection_pending = true;
                 state.last_error = Some(message);
             }
+            Ok(WorkerCommand::WipeFinished { resave, response }) => {
+                // Pins that were waiting for the wiped store must not be
+                // flushed by the reload, which would undo a delete.
+                state.pins_dirty = false;
+                state.last_pin_revision = state.history.pin_revision;
+                if resave {
+                    state.pins.request_resave();
+                }
+                state.pins.request_load();
+                state.publish(&snapshot, ClipboardLifecycle::Running);
+                let _ = response.send(());
+            }
             Ok(WorkerCommand::Stop(done)) => {
                 state.wipe_owned();
                 state.publish(&snapshot, ClipboardLifecycle::Stopped);
@@ -2459,7 +2529,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
             self.pins_dirty = false;
             return;
         }
-        if self.session_held() || self.pins_held {
+        if self.session_held() || self.pins_held || self.pins.saving_paused() {
             return;
         }
         if !self.pins_dirty || !self.pins_loaded {
@@ -3397,7 +3467,7 @@ mod tests {
         HistoryStore, MAX_MATCH_PREVIEW_CHARS, PinSaveState, PinStoreState, UrlRules, WorkerState,
         match_sensitive, plain_text,
     };
-    use crate::clipboard_pins::{PIN_RETRY_INTERVAL, PinPersistence};
+    use crate::clipboard_pins::{PIN_RETRY_INTERVAL, PIN_SAVE_DEBOUNCE, PinPersistence};
     use crate::paste::PasteTargetSource;
 
     const PNG_2X2: &[u8] = &[
@@ -6427,6 +6497,163 @@ mod tests {
         wait_until(|| service.latest().pin_store.state == PinStoreState::Unreadable);
         assert!(service.latest().items.is_empty());
         assert!(!format!("{:?}", service.latest()).contains("hidden value"));
+        service.stop();
+    }
+
+    #[test]
+    fn a_reset_after_an_unreadable_store_clears_the_remedy_and_saves_again() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
+        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+            .expect("encrypted write");
+
+        let store = Arc::new(FakeKeyStore::with_key(2));
+        let shared: Arc<dyn PinKeyStore> = store;
+        let (mut service, state, _) = start_pin_service(pin_policy(path.clone()), shared);
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Unreadable);
+
+        let report = service.wipe_saved_pins(true).expect("reset succeeds");
+        assert_eq!(report.saved_count, 0);
+        assert!(!path.exists(), "the unreadable file is gone");
+        assert!(
+            service.latest().pin_store.state != PinStoreState::Unreadable,
+            "the reset must clear the unreadable state before the page reads it"
+        );
+
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("fresh pin".to_string()));
+        wait_for_items(&service, 1);
+        let item_id = service.latest().items[0].id;
+        service
+            .execute(ClipboardCommand::SetPinned {
+                item_id,
+                pinned: true,
+            })
+            .expect("pin succeeds");
+        wait_until(|| path.exists());
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Saved);
+        assert_eq!(service.latest().pin_store.saved_count, 1);
+        service.stop();
+    }
+
+    #[test]
+    fn a_reset_without_running_pin_persistence_starts_saving_again() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
+        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+            .expect("encrypted write");
+
+        // No key store is connected yet, so the service has no pin thread.
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut service =
+            ClipboardHistoryService::new(pin_policy(path.clone())).expect("valid policy");
+        service
+            .start(
+                FakeBackend {
+                    state: Arc::clone(&state),
+                    watch: None,
+                },
+                FakePrivacy {
+                    events: Arc::clone(&events),
+                },
+            )
+            .expect("worker starts");
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Unavailable);
+        assert!(service.pins.current().is_none());
+
+        // The reset deletes the file, then starts a fresh pin thread.
+        let store = Arc::new(FakeKeyStore::with_key(2));
+        let shared: Arc<dyn PinKeyStore> = store;
+        service.set_pin_key_store(shared);
+        let report = service.wipe_saved_pins(true).expect("reset succeeds");
+        assert_eq!(report.saved_count, 0);
+        assert!(!path.exists(), "the unreadable file is gone");
+        assert!(service.pins.current().is_some());
+        assert_ne!(
+            service.latest().pin_store.state,
+            PinStoreState::Unreadable,
+            "the reset must clear the unreadable state before the page reads it"
+        );
+
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("fresh pin".to_string()));
+        wait_for_items(&service, 1);
+        let item_id = service.latest().items[0].id;
+        service
+            .execute(ClipboardCommand::SetPinned {
+                item_id,
+                pinned: true,
+            })
+            .expect("pin succeeds");
+        wait_until(|| path.exists());
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Saved);
+        assert_eq!(service.latest().pin_store.saved_count, 1);
+        service.stop();
+    }
+
+    #[test]
+    fn deleting_an_unreadable_store_does_not_rewrite_the_pending_pins() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let writer = PinKey::from_bytes(&[1; PIN_KEY_BYTES]).expect("exact length");
+        pin_store::write_pins(&path, &writer, &[SavedPin::new("hidden value", 10)])
+            .expect("encrypted write");
+
+        let store = Arc::new(FakeKeyStore::with_key(2));
+        let shared: Arc<dyn PinKeyStore> = store.clone();
+        let (mut service, state, _) = start_pin_service(pin_policy(path.clone()), shared);
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Unreadable);
+
+        // Pinning while the store is unreadable leaves a write queued for it.
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("pending pin".to_string()));
+        wait_for_items(&service, 1);
+        let item_id = service.latest().items[0].id;
+        service
+            .execute(ClipboardCommand::SetPinned {
+                item_id,
+                pinned: true,
+            })
+            .expect("pin succeeds");
+        wait_until(|| service.latest().items[0].pin_save == PinSaveState::StoreUnreadable);
+
+        // Deleting must not flush that queued pin into a new file and key.
+        let report = service.wipe_saved_pins(false).expect("delete succeeds");
+        assert_eq!(report.saved_count, 0);
+        assert!(!path.exists(), "the store file is gone");
+        assert!(report.key_removed);
+        assert!(
+            store.key.lock().expect("fake key store").is_none(),
+            "the keyring key is gone"
+        );
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Idle);
+        thread::sleep(PIN_SAVE_DEBOUNCE + Duration::from_millis(40));
+        assert!(
+            !path.exists(),
+            "the reload must not rewrite the deleted store"
+        );
+        assert!(
+            store.key.lock().expect("fake key store").is_none(),
+            "a deleted key must not be recreated until a new pin"
+        );
+
+        // A later pin still saves into a fresh file and key.
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("later pin".to_string()));
+        wait_for_items(&service, 2);
+        let later_id = service.latest().items.last().expect("the later entry").id;
+        service
+            .execute(ClipboardCommand::SetPinned {
+                item_id: later_id,
+                pinned: true,
+            })
+            .expect("pin succeeds");
+        wait_until(|| path.exists());
+        wait_until(|| service.latest().pin_store.state == PinStoreState::Saved);
+        assert_eq!(service.latest().pin_store.saved_count, 2);
         service.stop();
     }
 
