@@ -1,10 +1,6 @@
 //! Snippet library panel and editor.
 
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::RefCell, time::Duration};
 
 use super::widgets::{
     SearchGuard, connect_line_movement, plain_row, stacked_row, stacked_row_error, turn_on_row,
@@ -26,41 +22,36 @@ pub(super) struct SnippetPanel {
 /// leaves the text the user typed alone.
 type EditorSignature = (SnippetDraftViewModel, Option<SnippetDraftError>, bool);
 
-/// The editor's open state and its widgets, cloned into button handlers so a
-/// click opens or closes the editor before the controller's update arrives.
-#[derive(Clone)]
+/// The editor's widgets and what was last rendered into them. The view model's
+/// draft decides whether the editor is open, so a rejected command leaves it
+/// exactly where the controller's state says it is.
 struct EditorHandle {
     container: gtk::Box,
     draft_label: gtk::Label,
     new_button: gtk::Button,
-    is_open: Rc<Cell<bool>>,
-    loaded: Rc<RefCell<Option<EditorSignature>>>,
-    focus_pending: Rc<Cell<bool>>,
+    loaded: RefCell<Option<EditorSignature>>,
+    identity: RefCell<Option<String>>,
 }
 
 impl EditorHandle {
-    fn open(&self, label: &str) {
-        self.is_open.set(true);
-        self.loaded.borrow_mut().take();
-        self.focus_pending.set(true);
-        while let Some(child) = self.container.first_child() {
-            child.unparent();
-        }
-        self.container.set_visible(true);
-        self.draft_label.set_text(label);
-        self.new_button.set_visible(false);
-    }
-
-    fn close(&self) {
-        self.is_open.set(false);
-        self.loaded.borrow_mut().take();
-        self.focus_pending.set(false);
+    fn reset(&self) {
         while let Some(child) = self.container.first_child() {
             child.unparent();
         }
         self.container.set_visible(false);
         self.draft_label.set_text("");
-        self.new_button.set_visible(true);
+        self.loaded.borrow_mut().take();
+        self.identity.borrow_mut().take();
+    }
+}
+
+/// Names the snippet being edited, so the editor refocuses when Edit switches
+/// to another snippet but not when a save is rejected.
+fn draft_identity(draft: &SnippetDraftViewModel) -> String {
+    if draft.is_new {
+        "new".to_owned()
+    } else {
+        draft.name.clone()
     }
 }
 
@@ -174,13 +165,13 @@ pub(super) fn build_snippet_panel(
                 container: editor.container,
                 draft_label: editor.draft_label,
                 new_button: new_button.clone(),
-                is_open: editor.is_open,
                 loaded: editor.loaded,
-                focus_pending: editor.focus_pending,
+                identity: editor.identity,
             }
         }
         None => {
             let container = gtk::Box::new(Orientation::Vertical, 6);
+            container.set_visible(false);
             let draft_label = gtk::Label::new(None);
             draft_label.set_wrap(true);
             draft_label.set_xalign(0.0);
@@ -189,9 +180,8 @@ pub(super) fn build_snippet_panel(
                 container,
                 draft_label,
                 new_button: new_button.clone(),
-                is_open: Rc::new(Cell::new(snippets.draft.is_some())),
-                loaded: Rc::new(RefCell::new(None)),
-                focus_pending: Rc::new(Cell::new(false)),
+                loaded: RefCell::new(None),
+                identity: RefCell::new(None),
             }
         }
     };
@@ -215,10 +205,8 @@ pub(super) fn build_snippet_panel(
         editor,
     };
 
-    let opener = panel.editor.clone();
     let sender = commands.clone();
     new_button.connect_clicked(move |_| {
-        opener.open("New snippet");
         let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::New));
     });
 
@@ -235,41 +223,39 @@ pub(super) fn fill_snippet_panel(
     commands: &Sender<ApplicationCommand>,
 ) {
     match &snippets.draft {
-        None => {
-            // A fresh panel has nothing to close, and a click that has not
-            // received its draft yet keeps the editor it just opened.
-            if panel.editor.loaded.borrow().is_some() {
-                panel.editor.close();
-            } else {
-                panel
-                    .editor
-                    .container
-                    .set_visible(panel.editor.is_open.get());
-            }
-        }
+        None => panel.editor.reset(),
         Some(draft) => {
-            if !panel.editor.is_open.get() {
-                // A cancelled edit can still be met by an earlier update;
-                // only New snippet and Edit reopen the editor.
-                panel.editor.container.set_visible(false);
-            } else {
-                let signature = (
-                    draft.clone(),
-                    snippets.draft_error.clone(),
-                    snippets.running,
+            let identity = draft_identity(draft);
+            let was_open = panel.editor.loaded.borrow().is_some();
+            let identity_changed = panel
+                .editor
+                .identity
+                .borrow()
+                .as_deref()
+                .is_some_and(|current| current != identity);
+            let signature = (
+                draft.clone(),
+                snippets.draft_error.clone(),
+                snippets.running,
+            );
+            if !was_open || panel.editor.loaded.borrow().as_ref() != Some(&signature) {
+                fill_editor(
+                    panel,
+                    draft,
+                    snippets,
+                    commands,
+                    !was_open || identity_changed,
                 );
-                if panel.editor.loaded.borrow().as_ref() != Some(&signature) {
-                    fill_editor(panel, draft, snippets, commands);
-                    *panel.editor.loaded.borrow_mut() = Some(signature);
-                }
-                panel.editor.container.set_visible(true);
+                *panel.editor.loaded.borrow_mut() = Some(signature);
             }
+            *panel.editor.identity.borrow_mut() = Some(identity);
+            panel.editor.container.set_visible(true);
         }
     }
     panel
         .editor
         .new_button
-        .set_visible(!panel.editor.is_open.get());
+        .set_visible(snippets.draft.is_none());
 
     if snippets.items.is_empty() {
         let searching = !snippets.search_query.trim().is_empty();
@@ -330,11 +316,9 @@ pub(super) fn fill_snippet_panel(
 
         let edit = gtk::Button::with_label("Edit");
         edit.update_property(&[Property::Label(&format!("Edit {}", item.name))]);
-        let editor = panel.editor.clone();
         let sender = commands.clone();
         let name = item.name.clone();
         edit.connect_clicked(move |_| {
-            editor.open("Editing a stored snippet");
             let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Edit(
                 name.clone(),
             )));
@@ -362,6 +346,7 @@ fn fill_editor(
     draft: &SnippetDraftViewModel,
     snippets: &kestrel::SnippetsViewModel,
     commands: &Sender<ApplicationCommand>,
+    focus: bool,
 ) {
     if panel.editor.draft_label.parent().is_some() {
         panel.editor.draft_label.unparent();
@@ -425,10 +410,8 @@ fn fill_editor(
     let cancel = gtk::Button::with_label("Cancel");
     cancel.update_property(&[Property::Label("Cancel snippet edit")]);
     cancel.set_tooltip_text(Some("Close the editor without saving"));
-    let editor = panel.editor.clone();
     let sender = commands.clone();
     cancel.connect_clicked(move |_| {
-        editor.close();
         let _ = sender.try_send(ApplicationCommand::Snippets(SnippetsCommand::Cancel));
     });
     let save = gtk::Button::with_label("Save");
@@ -462,7 +445,7 @@ fn fill_editor(
     action_row.add_suffix(&actions);
     panel.editor.container.append(&action_row);
 
-    if panel.editor.focus_pending.replace(false) {
+    if focus {
         reveal_and_focus(&panel.editor.container, &name);
     }
 }
