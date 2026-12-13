@@ -19,6 +19,8 @@ semver = "1"
 log = "0.4"
 # Terminal copies pad rows to display cells, not characters.
 unicode-width = "0.2"
+# Accented unit spellings fold by canonical decomposition, not a table.
+unicode-normalization = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 qrcode = { version = "0.15", default-features = false }
