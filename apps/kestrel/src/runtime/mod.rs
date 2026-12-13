@@ -226,7 +226,10 @@ pub struct ApplicationRuntime {
     clipboard_history: ClipboardHistoryService,
     /// Why a paste cannot send a keystroke, from provider discovery.
     clipboard_paste_unavailable: Option<String>,
-    /// Whether the Secret Service key store was connected for saved pins.
+    /// Whether saved pins use the sandbox's Secret portal instead of the
+    /// Secret Service keyring.
+    clipboard_pin_portal: bool,
+    /// Whether the pin key store was connected for saved pins.
     clipboard_pin_store_ready: bool,
     snippet_library: SnippetLibrary,
     snippet_service: SnippetInsertionService<ExecutableInsertionBackend>,
@@ -340,6 +343,11 @@ impl ApplicationRuntime {
             overlay: overlay_capability,
         } = host;
         let mut registry = FeatureRegistry::default();
+        // The sandbox only offers saved pins through the Secret portal; native
+        // builds keep the Secret Service. The probe is one read-only property
+        // read and only inside a sandbox.
+        let clipboard_pin_portal = kestrel_platform::sandbox::flatpak()
+            && kestrel_platform::secret_service::secret_portal_available();
 
         let command_surface = FeatureSpec::new(
             COMMAND_SURFACE_ID,
@@ -667,9 +675,13 @@ impl ApplicationRuntime {
             shortcut_skipped,
             shortcut_attempted: false,
             command_sender: None,
-            clipboard_history: ClipboardHistoryService::new(Self::clipboard_policy(configuration))
-                .expect("the validated clipboard policy is valid"),
+            clipboard_history: ClipboardHistoryService::new(Self::clipboard_policy(
+                configuration,
+                clipboard_pin_portal,
+            ))
+            .expect("the validated clipboard policy is valid"),
             clipboard_paste_unavailable: None,
+            clipboard_pin_portal,
             clipboard_pin_store_ready: false,
             snippet_library: loaded_snippets.library,
             snippet_service,
@@ -853,9 +865,10 @@ impl ApplicationRuntime {
         }
         if self.clipboard_history_is_running() {
             self.ensure_clipboard_pin_key_store(configuration.clipboard.keep_pinned);
-            let _ = self
-                .clipboard_history
-                .set_policy(Self::clipboard_policy(configuration));
+            let _ = self.clipboard_history.set_policy(Self::clipboard_policy(
+                configuration,
+                self.clipboard_pin_portal,
+            ));
         }
         self.snippet_policy = SnippetPolicy::from_configuration(&configuration.snippets);
         self.snippet_provider_preference = configuration.snippets.preferred_provider;
@@ -1078,6 +1091,9 @@ impl ApplicationRuntime {
                 preview: clipboard.preview,
                 ocr_unavailable: clipboard_ocr_unavailable(),
                 paste_unavailable: self.clipboard_paste_unavailable(),
+                pin_key_from_portal: self.clipboard_pin_portal,
+                pin_file_present: crate::config::clipboard_pins_path()
+                    .is_some_and(|path| path.exists()),
             },
             SnippetsPresentation {
                 library: &self.snippet_library,
@@ -1384,6 +1400,7 @@ fn pin_store_label(state: kestrel_services::clipboard::PinStoreState) -> &'stati
         PinStoreState::Saved => "saved",
         PinStoreState::Unavailable => "unavailable",
         PinStoreState::Locked => "locked",
+        PinStoreState::Cancelled => "cancelled",
         PinStoreState::Unreadable => "unreadable",
         PinStoreState::ReadFailed => "read-failed",
         PinStoreState::Held => "held",

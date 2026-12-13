@@ -33,6 +33,9 @@ zeroize = "1.8"
 linuxvideo = "0.3"
 zune-jpeg = "0.5"
 zune-core = "0.5"
+# The sandbox derives its pin key from the Secret portal's per-app secret.
+hkdf = "0.13"
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

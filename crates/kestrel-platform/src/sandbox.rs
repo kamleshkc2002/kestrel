@@ -97,7 +97,9 @@ impl SandboxReason {
             Self::HostFilesystems => "the sandbox hides the host's root and home filesystems",
             Self::Autostart => "autostart needs the desktop's Background portal",
             Self::TrayName => "a sandboxed build cannot own a StatusNotifierItem bus name",
-            Self::SavedPins => "saved pins need keyring access, which the sandbox does not give",
+            Self::SavedPins => {
+                "saved pins need the desktop's Secret portal, which this session does not provide"
+            }
         }
     }
 
@@ -360,7 +362,7 @@ mod tests {
         );
         assert!(
             report.remediation.is_none(),
-            "keyring access would expose every secret and is not advised"
+            "a keyring permission would expose every secret and is not the remedy"
         );
 
         let sentence = SandboxReason::SavedPins.sentence();

@@ -45,7 +45,8 @@ The autostart entry is the one file outside these folders: it lives in
 | Autostart | `$XDG_CONFIG_HOME/autostart/io.github.kamleshkc2002.Kestrel.desktop` (`…Kestrel.Devel.desktop` in debug builds) | `Type`, `Name`, and `Exec` | 0644 under your umask; the folder uses its default permissions | One entry | Turning Autostart off, or `install-local.sh --uninstall` |
 | Capture export | The file you choose in Save as | A copy of the capture | Your umask | None | You |
 | Clipboard image export | The file you choose in Save as | The retained image, as a PNG, written through a hidden temporary beside it and renamed once complete | Your umask | The clipboard image limit (`clipboard.max_image_bytes`, 64 MiB at most) | You |
-| Saved clipboard pins | `clipboard-pins.bin` in the data folder | Pinned **text** entries, encrypted with XChaCha20-Poly1305; the 256-bit key is a Secret Service item in your default collection with `application` and `purpose=clipboard-store` attributes, and the file is a magic and version header, a fresh nonce per write, and the ciphertext of length-prefixed records (pin time, byte length, text). No plaintext and no key file | 0600 file, 0700 folder, replaced atomically | At most the global clipboard count, per-entry, and total-byte bounds, and `clipboard.pinned_max_age_days` (1–365, default 90); unlimited retention is rejected | Delete saved pins, turning the switch off and choosing delete, or a history wipe |
+| Saved clipboard pins | `clipboard-pins.bin` in the data folder | Pinned **text** entries, encrypted with XChaCha20-Poly1305. Outside a sandbox the 256-bit key is a Secret Service item in your default collection with `application` and `purpose=clipboard-store` attributes, and the file is a magic, version, and fresh nonce per write followed by the ciphertext of length-prefixed records (pin time, byte length, text). In a Flatpak the version-2 header also carries a fresh 32-byte salt, and the key is derived with HKDF-SHA-256 from the Secret portal's per-application secret. No plaintext and no key file | 0600 file, 0700 folder, replaced atomically | At most the global clipboard count, per-entry, and total-byte bounds, and `clipboard.pinned_max_age_days` (1–365, default 90); unlimited retention is rejected | Delete saved pins, turning the switch off and choosing delete, or a history wipe |
+| Secret portal token | `clipboard-pins.portal-token` in the data folder | The opaque token the Secret portal backend asks Kestrel to send back with the next saved-pin key request; it is not a key and holds no user content | 0600 file, 0700 folder, replaced atomically | 4 KiB at most | Nothing; Delete saved pins and Reset keep it because it belongs to the installation's secret, not to one saved-pins file |
 | Note export | The file you choose in Export | The note's text | Your umask | None | You |
 | Settings export | The file you choose in Settings → Export | Your settings as TOML, the same contents as `config.toml`, including any command-bar file roots and scripts | Your umask | None | You |
 
@@ -78,7 +79,7 @@ The Flatpak build asks for one permission per shipped feature and nothing else. 
 | `--system-talk-name=org.freedesktop.UPower` | Accessory batteries, and the overlay's battery module. |
 | `--filesystem=xdg-videos:create` | Recordings and trim exports in `~/Videos/Kestrel`. |
 
-The build does not ask for home access, writable `/sys`, dconf, the host autostart folder, full device access, or the Flatpak socket that launches host programs. Those would each replace the sandbox for one feature. It also stays away from the keyring (`org.freedesktop.secrets`), because that would expose every secret stored there: **Keep pinned entries across restarts** is unavailable in the Flatpak for that reason, and the Clipboard page says so instead of asking for a keyring. Delete saved pins and Reset have nothing to remove.
+The build does not ask for home access, writable `/sys`, dconf, the host autostart folder, full device access, or the Flatpak socket that launches host programs. Those would each replace the sandbox for one feature. It also stays away from the keyring (`org.freedesktop.secrets`), because that would expose every secret stored there. **Keep pinned entries across restarts** instead gets its key through the Secret portal (`org.freedesktop.portal.Secret`), which needs no finish-argument. That portal secret belongs to the installation and the app cannot delete or replace it, so Delete saved pins and Reset remove the file and the next save uses a fresh salt, but a copy of the file recovered later stays readable.
 
 Inside the Flatpak, the folders in the table above move under `~/.var/app/io.github.kamleshkc2002.Kestrel/`: settings go in `config/kestrel`, data in `data/kestrel`, state in `.local/state/kestrel`, and the cache in `cache`. Recordings stay in `~/Videos/Kestrel`, which is the one folder the sandbox shares with the host. The app's autostart entry is managed by the desktop's Background portal, not written by the sandbox.
 
@@ -114,29 +115,45 @@ saved pins, and deleting is the default.
 decision.
 
 **Encryption.** Each write uses XChaCha20-Poly1305 from the RustCrypto implementation with a
-fresh random 24-byte nonce drawn from the operating system. The 256-bit key is created on first
-save and kept as an item in the desktop Secret Service (`org.freedesktop.secrets` over the
-session bus), in the default collection, with attributes
-`application=io.github.kamleshkc2002.Kestrel` and `purpose=clipboard-store`. There is no key
+fresh random 24-byte nonce drawn from the operating system. Outside a sandbox the 256-bit key is
+created on first save and kept as an item in the desktop Secret Service
+(`org.freedesktop.secrets` over the session bus), in the default collection, with attributes
+`application=io.github.kamleshkc2002.Kestrel` and `purpose=clipboard-store`. In the Flatpak the
+key is instead derived with HKDF-SHA-256 from the Secret portal's per-application master secret
+(`org.freedesktop.portal.Secret`) and the random 32-byte salt in the file header, with the fixed
+info label `kestrel clipboard pins v2`. The portal secret stays the same for the life of the
+installation and the application can neither delete nor replace it. When the backend returns an
+opaque token with the response, Kestrel treats it as sensitive, stores it next to the saved-pins
+file (`clipboard-pins.portal-token`, 0600, replaced atomically), and passes it back on later
+requests; it is never logged, and Delete saved pins and Reset never remove it. There is no key
 file and no plaintext fallback. Plaintext buffers are zeroized after use. If the Secret Service
-is absent or locked, saving is unavailable with the remedy "Unlock or install a keyring
-(Secret Service) to keep pinned entries"; history keeps working in memory.
+is absent or locked, or the sandbox's Secret portal cannot provide its secret, saving is
+unavailable with a remedy and history keeps working in memory.
 
 **Storage and bounds.** The file is `$XDG_DATA_HOME/kestrel/clipboard-pins.bin`
 (`kestrel-devel` for debug builds), written through the app's private atomic writer (0600 file,
-0700 folder). Saved pins obey the global history count, per-entry byte, and total-byte limits,
-plus `clipboard.pinned_max_age_days` (1–365, default 90), enforced before writing. Unlimited
-retention is rejected by validation.
+0700 folder). The header is the magic, a version byte, and, for the sandbox's version 2, a fresh
+32-byte salt; the nonce and ciphertext follow. Native builds write and read the version 1 that
+earlier releases wrote, and the Flatpak writes and reads version 2; a file in the other format
+is reported unreadable rather than misread. Saved pins obey the global history count, per-entry
+byte, and total-byte limits, plus `clipboard.pinned_max_age_days` (1–365, default 90), enforced
+before writing. Unlimited retention is rejected by validation.
 
-**Recovery.** A truncated or corrupt file, a wrong key or key loss, and an unknown format
-version mean the pins are not loaded, history keeps running in memory, and the Clipboard page
-shows "Saved pins could not be read" with **Reset** (delete the file and the key) and **Keep**
-(leave the file to try later). Partial content is never exposed.
+**Recovery.** A truncated or corrupt file, a wrong key or key loss, another file format, and an
+unknown format version mean the pins are not loaded, history keeps running in memory, and the
+Clipboard page shows "Saved pins could not be read" with **Reset** (delete the file and, outside
+a Flatpak, its keyring item) and **Keep** (leave the file to try later). Partial content is never
+exposed.
 
 **Wipe.** **Delete saved pins** shows the pinned count and a byte estimate, asks for
-confirmation, deletes the file and the Secret Service item (crypto-shredding), verifies the file
-is absent, and reports. A history wipe removes the saved copy of every removed pin through the
-same path. Turning `keep_pinned` off asks about deleting the saved pins.
+confirmation, deletes the file and, outside a Flatpak, the Secret Service item
+(crypto-shredding), verifies the file is absent, and reports. In the Flatpak it deletes the file
+and the page says that the application secret stays. Because every file carries a fresh random
+salt, deleting the file removes the only copy of that file's salt; a copy recovered from a
+backup or by undeleting still carries its salt and stays decryptable with the installation's
+portal secret. **Reset** in the Flatpak deletes the file and the next save starts with a fresh
+salt; it does not revoke earlier copies. A history wipe removes the saved copy of every removed
+pin through the same path. Turning `keep_pinned` off asks about deleting the saved pins.
 
 **Session events.** Lock and sleep wipe in-memory buffers, pins included; service stop wipes
 memory too. Saved pins stay closed while the session is locked or asleep and reload only after
@@ -145,9 +162,12 @@ unlocked. Deleting the key while held still works.
 
 **Documented limits.** Zeroization covers memory, not swap or core dumps, so encrypt swap if
 that matters to you. Saving and loading size every buffer that holds pin text exactly, so none
-is reallocated and each is wiped when dropped. A backup of the data folder contains only ciphertext; the key is not in the
-backup unless your keyring is. `unlink` on SSD and copy-on-write filesystems cannot guarantee
-that blocks are erased, which is why deleting the key is part of the wipe.
+is reallocated and each is wiped when dropped. Outside a sandbox a backup of the data folder
+contains only ciphertext; the key is not in the backup unless your keyring is. In a Flatpak a
+backup of a pins file also carries its salt, and the installation's portal secret cannot be
+deleted by the app, so Delete and Reset cannot make a recovered copy undecryptable. `unlink` on
+SSD and copy-on-write filesystems cannot guarantee that blocks are erased; deleting the key is
+part of the wipe where the key can be deleted.
 Diagnostics and logs record counts and states only, never clipboard content, paths, or key
 material.
 

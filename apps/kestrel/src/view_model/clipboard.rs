@@ -14,6 +14,10 @@ pub(crate) struct ClipboardPresentation<'a> {
     pub ocr_unavailable: Option<String>,
     /// Why pasting cannot send a keystroke, with a remedy.
     pub paste_unavailable: Option<String>,
+    /// Whether saved pins take their key from the sandbox's Secret portal.
+    pub pin_key_from_portal: bool,
+    /// Whether a saved-pins file exists even without a usable key source.
+    pub pin_file_present: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +57,8 @@ pub struct ClipboardPinStoreViewModel {
     pub can_delete: bool,
     /// Why the switch cannot be turned on here, when it cannot.
     pub unavailable: Option<String>,
+    /// Whether the key comes from the sandbox's Secret portal.
+    pub key_from_portal: bool,
 }
 
 impl ClipboardPinStoreViewModel {
@@ -205,7 +211,9 @@ impl ClipboardViewModel {
                 .snapshot
                 .as_ref()
                 .map(|snapshot| &snapshot.pin_store),
-            kestrel_platform::sandbox::flatpak(),
+            kestrel_platform::sandbox::flatpak() && !presentation.pin_key_from_portal,
+            presentation.pin_key_from_portal,
+            presentation.pin_file_present,
         );
         let Some(snapshot) = presentation
             .snapshot
@@ -301,9 +309,11 @@ fn clipboard_pin_store(
     configuration: &kestrel_core::ClipboardConfiguration,
     running: bool,
     status: Option<&kestrel_services::clipboard::PinStoreStatus>,
-    sandboxed: bool,
+    keyring_withheld: bool,
+    key_from_portal: bool,
+    pin_file_present: bool,
 ) -> ClipboardPinStoreViewModel {
-    use kestrel_services::clipboard::{PIN_STORE_REMEDY, PinStoreState};
+    use kestrel_services::clipboard::{PIN_STORE_PORTAL_REMEDY, PIN_STORE_REMEDY, PinStoreState};
 
     let state = status
         .map(|status| status.state)
@@ -312,8 +322,17 @@ fn clipboard_pin_store(
     let saved_bytes = status.map_or(0, |status| status.saved_bytes);
     let keep_pinned = configuration.keep_pinned;
     let sandbox_reason = || kestrel_platform::sandbox::SandboxReason::SavedPins.sentence();
-    let (message, remedy, needs_reset) = if sandboxed {
-        (sandbox_reason(), None, false)
+    let key_remedy = if key_from_portal {
+        PIN_STORE_PORTAL_REMEDY
+    } else {
+        PIN_STORE_REMEDY
+    };
+    let (message, remedy, needs_reset) = if keyring_withheld {
+        (
+            sandbox_reason(),
+            Some(PIN_STORE_PORTAL_REMEDY.to_owned()),
+            false,
+        )
     } else if !keep_pinned {
         (
             "Pinned entries stay in memory only. Turn this on to keep text pins across \
@@ -360,21 +379,36 @@ fn clipboard_pin_store(
                     "{} · pinning is not being saved right now",
                     saved_pin_count(saved_count)
                 ),
-                Some(PIN_STORE_REMEDY.to_owned()),
+                Some(key_remedy.to_owned()),
                 false,
             ),
             PinStoreState::Unreadable => (
                 "Saved pins could not be read.".to_owned(),
-                Some(
+                Some(if key_from_portal {
+                    "Reset deletes the unreadable file; the sandbox's application secret stays. \
+                     Keep leaves it to try again later."
+                        .to_owned()
+                } else {
                     "Reset deletes the unreadable file and its key; Keep leaves it to try again \
                      later."
-                        .to_owned(),
-                ),
+                        .to_owned()
+                }),
                 true,
             ),
             PinStoreState::ReadFailed => (
                 "Saved pins could not be read.".to_owned(),
-                Some("Check that the data folder and the saved-pins file are readable.".to_owned()),
+                Some(if key_from_portal {
+                    PIN_STORE_PORTAL_REMEDY.to_owned()
+                } else {
+                    "Check that the data folder and the saved-pins file are readable.".to_owned()
+                }),
+                false,
+            ),
+            PinStoreState::Cancelled => (
+                "Saved pins are paused: the Secret portal request was cancelled. Turn keeping \
+                 pins off and on to try again."
+                    .to_owned(),
+                Some(PIN_STORE_PORTAL_REMEDY.to_owned()),
                 false,
             ),
             PinStoreState::Held => (
@@ -387,15 +421,17 @@ fn clipboard_pin_store(
             ),
             PinStoreState::Sandboxed => (
                 kestrel_platform::sandbox::SandboxReason::SavedPins.sentence(),
-                None,
+                Some(PIN_STORE_PORTAL_REMEDY.to_owned()),
                 false,
             ),
             PinStoreState::Failed => (
                 "Saved pins could not be saved.".to_owned(),
-                Some(
+                Some(if key_from_portal {
+                    PIN_STORE_PORTAL_REMEDY.to_owned()
+                } else {
                     "Check that the data folder is writable and that a keyring is available."
-                        .to_owned(),
-                ),
+                        .to_owned()
+                }),
                 false,
             ),
         }
@@ -410,8 +446,13 @@ fn clipboard_pin_store(
         needs_reset,
         pinned_max_age_days: configuration.pinned_max_age_days,
         max_pinned_age_days: kestrel_core::MAX_CLIPBOARD_PINNED_MAX_AGE_DAYS,
-        can_delete: !sandboxed && keep_pinned && running && (saved_count > 0 || needs_reset),
-        unavailable: sandboxed.then(sandbox_reason),
+        can_delete: if keyring_withheld {
+            pin_file_present
+        } else {
+            keep_pinned && running && (saved_count > 0 || needs_reset || pin_file_present)
+        },
+        unavailable: keyring_withheld.then(sandbox_reason),
+        key_from_portal,
     }
 }
 
@@ -573,14 +614,24 @@ mod tests {
             ..kestrel_core::ClipboardConfiguration::default()
         };
         let unreadable = PinStoreStatus::new(PinStoreState::Unreadable);
-        let pin_store = clipboard_pin_store(&configuration, true, Some(&unreadable), false);
+        let pin_store =
+            clipboard_pin_store(&configuration, true, Some(&unreadable), false, false, false);
         assert!(pin_store.needs_reset);
         assert!(pin_store.can_delete);
         assert!(pin_store.remedy.is_some());
 
+        let portal =
+            clipboard_pin_store(&configuration, true, Some(&unreadable), false, true, false);
+        let remedy = portal.remedy.expect("the portal reset remedy");
+        assert!(remedy.contains("application secret stays"));
+        assert!(
+            !remedy.contains("its key"),
+            "there is no key file to delete"
+        );
+
         // A reset leaves the store idle, so the warning and its button go.
         let idle = PinStoreStatus::new(PinStoreState::Idle);
-        let pin_store = clipboard_pin_store(&configuration, true, Some(&idle), false);
+        let pin_store = clipboard_pin_store(&configuration, true, Some(&idle), false, false, false);
         assert!(!pin_store.needs_reset);
         assert!(!pin_store.can_delete);
         assert!(pin_store.remedy.is_none());
@@ -592,11 +643,15 @@ mod tests {
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Saving, 3, 4096)),
             false,
+            false,
+            false,
         );
         let saved = clipboard_pin_store(
             &configuration,
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Saved, 3, 4096)),
+            false,
+            false,
             false,
         );
         assert!(!saved.saved_pin_rows_changed(&saving));
@@ -606,6 +661,8 @@ mod tests {
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Saved, 0, 0)),
             false,
+            false,
+            false,
         );
         assert!(saved.saved_pin_rows_changed(&empty));
         let failed = clipboard_pin_store(
@@ -613,38 +670,87 @@ mod tests {
             true,
             Some(&PinStoreStatus::saved(PinStoreState::Failed, 3, 4096)),
             false,
+            false,
+            false,
         );
         assert!(failed.saved_pin_rows_changed(&saved));
     }
 
     #[test]
     fn a_sandboxed_pin_store_cannot_be_enabled() {
-        use kestrel_services::clipboard::{PinStoreState, PinStoreStatus};
+        use kestrel_services::clipboard::{PIN_STORE_PORTAL_REMEDY, PinStoreState, PinStoreStatus};
 
         let configuration = kestrel_core::ClipboardConfiguration {
             keep_pinned: true,
             ..kestrel_core::ClipboardConfiguration::default()
         };
         let status = PinStoreStatus::new(PinStoreState::Sandboxed);
-        let pin_store = clipboard_pin_store(&configuration, true, Some(&status), true);
+        let pin_store =
+            clipboard_pin_store(&configuration, true, Some(&status), true, false, false);
 
         assert_eq!(pin_store.state, PinStoreState::Sandboxed);
         assert!(pin_store.unavailable.is_some());
-        assert!(pin_store.remedy.is_none());
+        assert_eq!(
+            pin_store.remedy.as_deref(),
+            Some(PIN_STORE_PORTAL_REMEDY),
+            "a Flatpak without the portal names the missing portal"
+        );
         assert!(!pin_store.can_delete, "there is nothing to delete");
+
+        // A file carried in from a portal-capable session can be deleted even
+        // though the key source is withheld.
+        let with_file = clipboard_pin_store(&configuration, true, Some(&status), true, false, true);
+        assert!(with_file.can_delete);
 
         // Turning it on is equally unavailable before the setting has ever
         // been enabled.
         let off = kestrel_core::ClipboardConfiguration::default();
-        let pin_store = clipboard_pin_store(&off, true, None, true);
+        let pin_store = clipboard_pin_store(&off, true, None, true, false, false);
         assert!(pin_store.unavailable.is_some());
         assert!(!pin_store.can_delete);
 
-        let host = clipboard_pin_store(&configuration, true, Some(&status), false);
+        let host = clipboard_pin_store(&configuration, true, Some(&status), false, false, false);
         assert!(
             host.unavailable.is_none(),
             "a host build may still enable it"
         );
+    }
+
+    #[test]
+    fn a_sandbox_with_the_secret_portal_can_enable_saved_pins() {
+        use kestrel_services::clipboard::{PIN_STORE_PORTAL_REMEDY, PinStoreState, PinStoreStatus};
+
+        let configuration = kestrel_core::ClipboardConfiguration {
+            keep_pinned: true,
+            ..kestrel_core::ClipboardConfiguration::default()
+        };
+        let unavailable = PinStoreStatus::new(PinStoreState::Unavailable);
+        let pin_store =
+            clipboard_pin_store(&configuration, true, Some(&unavailable), false, true, false);
+
+        assert!(
+            pin_store.unavailable.is_none(),
+            "the switch stays available"
+        );
+        assert!(pin_store.key_from_portal);
+        assert_eq!(pin_store.remedy.as_deref(), Some(PIN_STORE_PORTAL_REMEDY));
+    }
+
+    #[test]
+    fn a_cancelled_portal_request_pauses_with_the_portal_remedy() {
+        use kestrel_services::clipboard::{PIN_STORE_PORTAL_REMEDY, PinStoreState, PinStoreStatus};
+
+        let configuration = kestrel_core::ClipboardConfiguration {
+            keep_pinned: true,
+            ..kestrel_core::ClipboardConfiguration::default()
+        };
+        let cancelled = PinStoreStatus::new(PinStoreState::Cancelled);
+        let pin_store =
+            clipboard_pin_store(&configuration, true, Some(&cancelled), false, true, true);
+        assert_eq!(pin_store.state, PinStoreState::Cancelled);
+        assert_eq!(pin_store.remedy.as_deref(), Some(PIN_STORE_PORTAL_REMEDY));
+        assert!(pin_store.unavailable.is_none());
+        assert!(pin_store.can_delete, "the file can still be removed");
     }
 
     #[test]
@@ -713,6 +819,8 @@ mod tests {
                 preview: None,
                 ocr_unavailable: None,
                 paste_unavailable: None,
+                pin_key_from_portal: false,
+                pin_file_present: false,
             },
         );
 
@@ -751,6 +859,8 @@ mod tests {
                 preview: None,
                 ocr_unavailable: None,
                 paste_unavailable: None,
+                pin_key_from_portal: false,
+                pin_file_present: false,
             },
         );
 
@@ -787,6 +897,8 @@ mod tests {
                 preview: Some(&preview),
                 ocr_unavailable: None,
                 paste_unavailable: None,
+                pin_key_from_portal: false,
+                pin_file_present: false,
             },
         );
 

@@ -271,15 +271,10 @@ impl ControllerState {
                     let report = self.runtime.wipe_saved_pins(true)?;
                     let pins = saved_pin_count(report.saved_count);
                     message = format!(
-                        "Pinned entries stay in memory only; {pins}, about {}, were deleted",
-                        kestrel_core::format_bytes(report.saved_bytes as f64)
+                        "Pinned entries stay in memory only; {pins}, about {}, were deleted{}",
+                        kestrel_core::format_bytes(report.saved_bytes as f64),
+                        key_retention_note(&report)
                     );
-                    if let Some(error) = report.key_error {
-                        message.push_str(&format!(
-                            ". The saved file was removed, but the keyring key could not be \
-                             deleted: {error}"
-                        ));
-                    }
                 }
                 let mut candidate = self.configuration.clone();
                 candidate.clipboard.keep_pinned = keep_pinned;
@@ -288,28 +283,18 @@ impl ControllerState {
             ClipboardCommand::WipeSavedPins => {
                 let report = self.runtime.wipe_saved_pins(false)?;
                 let pins = saved_pin_count(report.saved_count);
-                let mut message = format!(
-                    "Deleted {pins}, about {}",
-                    kestrel_core::format_bytes(report.saved_bytes as f64)
-                );
-                if let Some(error) = report.key_error {
-                    message.push_str(&format!(
-                        ". The saved file was removed, but the keyring key could not be deleted: \
-                         {error}"
-                    ));
-                }
-                message
+                format!(
+                    "Deleted {pins}, about {}{}",
+                    kestrel_core::format_bytes(report.saved_bytes as f64),
+                    key_retention_note(&report)
+                )
             }
             ClipboardCommand::ResetSavedPins => {
                 let report = self.runtime.wipe_saved_pins(true)?;
-                if let Some(error) = report.key_error {
-                    format!(
-                        "The saved file was removed, but the keyring key could not be deleted: \
-                         {error}"
-                    )
-                } else {
-                    "Saved pins were reset; pinning starts fresh".to_owned()
-                }
+                format!(
+                    "Saved pins were reset; pinning starts fresh{}",
+                    key_retention_note(&report)
+                )
             }
             ClipboardCommand::SetFilterSensitive(filter) => {
                 let mut candidate = self.configuration.clone();
@@ -361,6 +346,21 @@ impl ControllerState {
             Some(Ok(matches)) => self.clipboard_matches = matches,
             Some(Err(_)) | None => self.clipboard_matches.clear(),
         }
+    }
+}
+
+/// The sentence a wipe adds about key material it could not remove.
+fn key_retention_note(report: &kestrel_services::clipboard::PinWipeReport) -> String {
+    if let Some(error) = report.key_error {
+        format!(
+            ". The saved file was removed, but the encryption key could not be deleted: {error}"
+        )
+    } else if !report.key_deletable {
+        ". The sandbox's application secret cannot be deleted, so a copy of the saved file \
+         recovered later stays readable"
+            .to_owned()
+    } else {
+        String::new()
     }
 }
 

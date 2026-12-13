@@ -32,10 +32,12 @@ Check now, and can turn the check off.
 
 `[clipboard] keep_pinned` is `false` by default. Setting it to `true` saves pinned **text**
 entries across restarts in `$XDG_DATA_HOME/kestrel/clipboard-pins.bin`, encrypted with a key
-held in the desktop Secret Service; images and file pins are never saved. `pinned_max_age_days`
-is 1–365 (default 90) and unlimited retention is rejected. Without a usable keyring the pins
-stay in memory and the Clipboard page shows the remedy. The switch, the saved count and bytes,
-Delete saved pins, and Reset appear on the Clipboard page.
+held in the desktop Secret Service or, in a Flatpak, derived from the desktop Secret portal's
+per-application secret; images and file pins are never saved. `pinned_max_age_days`
+is 1–365 (default 90) and unlimited retention is rejected. Without a usable keyring, or without
+the Secret portal in the Flatpak, the pins stay in memory and the Clipboard page shows the
+remedy. The switch, the saved count and bytes, Delete saved pins, and Reset appear on the
+Clipboard page.
 
 `[clipboard] paste_keys` is the default paste shortcut: `ctrl_v` (the default), `ctrl_shift_v`,
 `shift_insert`, or `type_text`. When a clipboard entry is pasted by shortcut, Kestrel reads only
