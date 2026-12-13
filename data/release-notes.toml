@@ -3,11 +3,3 @@
 #
 # One [[change]] per user-visible change: `feature` is a registered feature ID
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
-
-[[change]]
-feature = "clipboard.history"
-text = "Saved pins now work in the Flatpak through the desktop's Secret portal."
-
-[[change]]
-feature = "clipboard.history"
-text = "Saved pins on the Clipboard settings page update when the pin store finishes saving or fails, without waiting for the next command."
