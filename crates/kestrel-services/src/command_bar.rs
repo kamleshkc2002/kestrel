@@ -9,6 +9,7 @@ use std::{
 
 use kestrel_core::{CommandScriptConfiguration, MAX_COMMAND_USAGE_ENTRIES};
 use kestrel_platform::snippets::LocalTime;
+use unicode_normalization::UnicodeNormalization;
 
 pub const FEATURE_ID: &str = "commands.bar";
 const SUBSTRING_BONUS: i64 = 20;
@@ -700,7 +701,13 @@ const TEMPERATURE_UNITS: &[(&str, &[&str])] = &[
 /// more than one distinct parse, produces no answer, and conversions
 /// between different families are refused by `convert_value`.
 pub fn convert_units(query: &str) -> Option<UnitConversion> {
-    let folded = fold_accents(&query.trim().to_lowercase());
+    let lowered = query.trim().to_lowercase();
+    // Folding allocates, so skip it for the usual all-ASCII query.
+    let folded = if lowered.is_ascii() {
+        lowered
+    } else {
+        fold_accents(&lowered)
+    };
     let tokens: Vec<&str> = folded.split_whitespace().collect();
     if tokens.len() < 3 {
         return None;
@@ -743,49 +750,15 @@ pub fn convert_units(query: &str) -> Option<UnitConversion> {
     }
 }
 
-/// Folds accented letters to plain ones (`kilomètres` to `kilometres`) and
-/// drops combining marks, so decomposed spellings fold the same way.
+/// Folds accented letters to plain ones (`kilomètres` to `kilometres`) by
+/// canonical decomposition, dropping the combining marks. That treats
+/// precomposed and decomposed spellings alike for every letter.
 fn fold_accents(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    for character in input.chars() {
-        match character {
-            '\u{0300}'..='\u{036f}' => {}
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả'
-            | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
-                output.push('a')
-            }
-            'æ' => output.push_str("ae"),
-            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => output.push('c'),
-            'ď' | 'đ' | 'ð' => output.push('d'),
-            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ' | 'ẽ'
-            | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => output.push('e'),
-            'ĝ' | 'ğ' | 'ġ' | 'ģ' => output.push('g'),
-            'ĥ' | 'ħ' => output.push('h'),
-            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ị' | 'ỉ' => {
-                output.push('i')
-            }
-            'ĵ' => output.push('j'),
-            'ķ' => output.push('k'),
-            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => output.push('l'),
-            'ñ' | 'ń' | 'ņ' | 'ň' | 'ŋ' => output.push('n'),
-            'œ' => output.push_str("oe"),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ'
-            | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
-                output.push('o')
-            }
-            'ŕ' | 'ŗ' | 'ř' => output.push('r'),
-            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => output.push('s'),
-            'ß' => output.push_str("ss"),
-            'ť' | 'ŧ' => output.push('t'),
-            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ȕ' | 'ȗ' | 'ụ'
-            | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => output.push('u'),
-            'ŵ' => output.push('w'),
-            'ý' | 'ÿ' | 'ŷ' => output.push('y'),
-            'ź' | 'ż' | 'ž' => output.push('z'),
-            other => output.push(other),
-        }
-    }
-    output
+    input
+        .chars()
+        .nfd()
+        .filter(|character| !unicode_normalization::char::is_combining_mark(*character))
+        .collect()
 }
 
 fn parse_unit_number(text: &str) -> Option<f64> {
@@ -797,9 +770,10 @@ fn parse_unit_number(text: &str) -> Option<f64> {
 }
 
 /// The `(value, unit phrase)` readings of the tokens before the connector:
-/// a plain or attached number (`12 inches`, `12in`, `8fl oz`, `8 fluid
-/// ounces`) plus, for amounts grouped with a space (`1 000 km`), the grouped
-/// reading. Readings whose phrase names no unit are filtered by the caller.
+/// a plain, attached, or exponent number (`12 inches`, `12in`, `8fl oz`,
+/// `1e3 m`, `8 fluid ounces`) plus, for amounts grouped with a space
+/// (`1 000 km`), the grouped reading. Readings whose phrase names no unit are
+/// filtered by the caller.
 fn left_quantities(tokens: &[&str]) -> Vec<(f64, String)> {
     let mut readings = Vec::new();
     let first = tokens[0];
@@ -813,6 +787,15 @@ fn left_quantities(tokens: &[&str]) -> Vec<(f64, String)> {
                     phrase.push_str(word);
                 }
                 readings.push((value, phrase));
+            }
+            // Scientific notation splits at the exponent letter, so when more
+            // words follow, read the whole first token as the number too
+            // (`1e3 m`, `1.5e3 m`, `-1e3 m`); `inf`/`NaN` stay rejected by
+            // `parse_unit_number`'s finite check.
+            if tokens.len() > 1 {
+                if let Some(value) = parse_unit_number(first) {
+                    readings.push((value, tokens[1..].join(" ")));
+                }
             }
         }
         None => {
@@ -2045,6 +2028,27 @@ mod tests {
             ("2 kilomètres to metres", "km", 2000.0, "m"),
             ("100 centimètres to mètres", "cm", 1.0, "m"),
             ("1 kilome\u{302}tre to m", "km", 1000.0, "m"),
+            // A precomposed and a decomposed spelling fold alike, and so does
+            // an uppercase one.
+            ("5 kiloḿetres in miles", "km", 3.1068559611866697, "mi"),
+            (
+                "5 kilom\u{0301}etres in miles",
+                "km",
+                3.1068559611866697,
+                "mi",
+            ),
+            ("5 kilomètres in miles", "km", 3.1068559611866697, "mi"),
+            (
+                "5 kilome\u{0300}tres in miles",
+                "km",
+                3.1068559611866697,
+                "mi",
+            ),
+            ("5 KILOMÈTRES in miles", "km", 3.1068559611866697, "mi"),
+            ("1e3 m to km", "m", 1.0, "km"),
+            ("1.5e3 m to km", "m", 1.5, "km"),
+            ("1e-3 m to mm", "m", 1.0, "mm"),
+            ("-1e3 m to km", "m", -1.0, "km"),
             ("1 000 km to m", "km", 1_000_000.0, "m"),
         ] {
             let conversion = convert_units(query).unwrap_or_else(|| panic!("{query} converts"));
@@ -2076,6 +2080,12 @@ mod tests {
             convert_units("8 fluid to ml"),
             None,
             "an incomplete two-word unit is not a unit"
+        );
+        assert_eq!(convert_units("8 fl to ml"), None, "bare fl is not a unit");
+        assert_eq!(
+            convert_units("inf m to km"),
+            None,
+            "an infinite amount is not a number"
         );
         assert_eq!(
             convert_units("8 oz to ml"),
