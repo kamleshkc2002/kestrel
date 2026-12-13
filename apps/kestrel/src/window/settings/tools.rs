@@ -271,7 +271,7 @@ pub(super) fn add_clipboard_limits_group(
     let delete_pins = gtk::Button::with_label("Delete saved pins…");
     delete_pins.set_valign(Align::Center);
     delete_pins.set_sensitive(clipboard.pin_store.can_delete);
-    delete_pins.set_tooltip_text(Some(if clipboard.pin_store.key_from_portal {
+    delete_pins.set_tooltip_text(Some(if uses_portal_key(&clipboard.pin_store) {
         "Remove the encrypted saved pins file. The sandbox's application secret stays."
     } else {
         "Remove the encrypted saved pins file and its key from the desktop keyring"
@@ -495,6 +495,11 @@ fn paste_keys_subtitle(keys: kestrel::ClipboardPasteKeys) -> String {
     }
 }
 
+/// Whether the saved pins are encrypted with a sandbox key rather than the keyring.
+fn uses_portal_key(pin_store: &kestrel::ClipboardPinStoreViewModel) -> bool {
+    pin_store.key_from_portal || pin_store.unavailable.is_some()
+}
+
 /// Turning the second opt-in off asks about the store; deleting is the default.
 fn saved_pin_count(count: usize) -> String {
     if count == 1 {
@@ -554,7 +559,7 @@ fn confirm_delete_saved_pins(
         return;
     };
     let estimate = kestrel_core::format_bytes(pin_store.saved_bytes as f64);
-    let destination = if pin_store.key_from_portal {
+    let destination = if uses_portal_key(pin_store) {
         "the encrypted file. The sandbox's application secret cannot be deleted, so a copy \
          of the file recovered later stays readable"
     } else {
@@ -594,7 +599,7 @@ fn ask_reset_saved_pins(
     let Some(window) = button.root().and_downcast::<gtk::Window>() else {
         return;
     };
-    let body = if pin_store.key_from_portal {
+    let body = if uses_portal_key(pin_store) {
         "Reset deletes the unreadable file, so pinning starts fresh with a new salt. The \
          sandbox's application secret stays. Keep leaves the file in place to try again later."
     } else {

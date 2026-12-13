@@ -171,6 +171,8 @@ impl ApplicationRuntime {
                 ocr_unavailable: clipboard_ocr_unavailable(),
                 paste_unavailable: self.clipboard_paste_unavailable(),
                 pin_key_from_portal: self.clipboard_pin_portal,
+                pin_file_present: crate::config::clipboard_pins_path()
+                    .is_some_and(|path| path.exists()),
             },
         )
     }

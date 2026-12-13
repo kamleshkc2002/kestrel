@@ -53,13 +53,15 @@ pub enum PinStoreState {
     Unavailable,
     /// The keyring or its collection is locked.
     Locked,
+    /// The sandbox's Secret portal request was cancelled; no automatic retry.
+    Cancelled,
     /// The file is truncated, corrupt, or encrypted with another key.
     Unreadable,
     /// The store could not be read because its file was inaccessible.
     ReadFailed,
     /// The session is locked or asleep; saved pins stay closed until it ends.
     Held,
-    /// The sandbox withholds the keyring that the store encrypts with.
+    /// The sandbox session provides neither the keyring nor the Secret portal.
     Sandboxed,
     /// The file could not be written.
     Failed,
@@ -124,6 +126,7 @@ pub enum PinSaveState {
     Pending,
     StoreUnavailable,
     StoreLocked,
+    StoreCancelled,
     StoreUnreadable,
     StoreReadFailed,
     StoreHeld,
@@ -144,10 +147,11 @@ impl PinSaveState {
             Self::Pending => "Not saved: waiting for the store",
             Self::StoreUnavailable => "Not saved: no keyring is available",
             Self::StoreLocked => "Not saved: the keyring is locked",
+            Self::StoreCancelled => "Not saved: the Secret portal request was cancelled",
             Self::StoreUnreadable => "Not saved: saved pins could not be read",
             Self::StoreReadFailed => "Not saved: the saved-pins file could not be read",
             Self::StoreHeld => "Not saved: saved pins reload after you unlock",
-            Self::StoreSandboxed => "Not saved: the sandbox does not give keyring access",
+            Self::StoreSandboxed => "Not saved: the desktop's Secret portal is unavailable",
             Self::StoreFailed => "Not saved: the store could not be written",
         }
     }
@@ -327,6 +331,12 @@ fn run_pin_worker(
                     set_status(&status, PinStoreStatus::new(state));
                     retry_at = now + PIN_RETRY_INTERVAL;
                 }
+                LoadOutcome::Cancelled => {
+                    set_status(&status, PinStoreStatus::new(PinStoreState::Cancelled));
+                    // Wait for an explicit load from turning the switch off and
+                    // on instead of re-prompting the user every retry interval.
+                    needs_load = false;
+                }
             }
         }
 
@@ -389,6 +399,7 @@ enum LoadOutcome {
     Loaded(Vec<SavedPin>),
     Empty,
     Unavailable(PinStoreState),
+    Cancelled,
 }
 
 fn load(path: &std::path::Path, key_store: &dyn PinKeyStore) -> LoadOutcome {
@@ -412,6 +423,7 @@ fn load(path: &std::path::Path, key_store: &dyn PinKeyStore) -> LoadOutcome {
         Ok(Some(key)) => key,
         // A file without its key cannot be decrypted; treat it like key loss.
         Ok(None) => return LoadOutcome::Unavailable(PinStoreState::Unreadable),
+        Err(PinKeyError::Cancelled) => return LoadOutcome::Cancelled,
         Err(error) => return LoadOutcome::Unavailable(read_key_state(error)),
     };
     match opened.decrypt(&key) {
@@ -487,6 +499,7 @@ fn key_state(error: PinKeyError) -> PinStoreState {
     match error {
         PinKeyError::Unavailable => PinStoreState::Unavailable,
         PinKeyError::Locked => PinStoreState::Locked,
+        PinKeyError::Cancelled => PinStoreState::Cancelled,
         PinKeyError::Failed => PinStoreState::Failed,
     }
 }
@@ -495,6 +508,7 @@ fn read_key_state(error: PinKeyError) -> PinStoreState {
     match error {
         PinKeyError::Unavailable => PinStoreState::Unavailable,
         PinKeyError::Locked => PinStoreState::Locked,
+        PinKeyError::Cancelled => PinStoreState::Cancelled,
         PinKeyError::Failed => PinStoreState::ReadFailed,
     }
 }

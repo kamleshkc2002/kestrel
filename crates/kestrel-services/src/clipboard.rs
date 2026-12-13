@@ -1320,7 +1320,13 @@ impl ClipboardHistoryService {
             .expect("clipboard policy mutex is not poisoned")
             .clone();
         if policy.pin_keyring_withheld {
-            // Nothing was ever written, and the key store stays untouched.
+            // The key source is withheld, but a file written in a session that
+            // had one is still ciphertext and can be removed. The key itself
+            // stays untouched.
+            if let Some(path) = policy.pin_file.as_ref() {
+                pin_store::delete_pins(path).map_err(ClipboardServiceError::PinStore)?;
+            }
+            self.finish_pin_wipe(reset);
             return Ok(PinWipeReport {
                 saved_count: 0,
                 saved_bytes: 0,
@@ -1766,6 +1772,7 @@ impl HistoryStore {
             PinStoreState::Idle => PinSaveState::Pending,
             PinStoreState::Unavailable => PinSaveState::StoreUnavailable,
             PinStoreState::Locked => PinSaveState::StoreLocked,
+            PinStoreState::Cancelled => PinSaveState::StoreCancelled,
             PinStoreState::Unreadable => PinSaveState::StoreUnreadable,
             PinStoreState::ReadFailed => PinSaveState::StoreReadFailed,
             PinStoreState::Held => PinSaveState::StoreHeld,
@@ -3345,9 +3352,12 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
             }
             ClipboardCommand::Wipe => {
                 self.wipe_owned();
-                // Removing every retained entry removes its saved copy too.
+                // Removing every retained entry removes its saved copy too,
+                // even when this session has no key source to open it.
                 if let Some(persistence) = self.pins.current() {
                     let _ = persistence.wipe();
+                } else if let Some(path) = self.policy.pin_file.as_ref() {
+                    let _ = pin_store::delete_pins(path);
                 }
                 self.pins_dirty = false;
             }
@@ -3372,6 +3382,8 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
                     self.history.wipe_count = self.history.wipe_count.saturating_add(1);
                     if let Some(persistence) = self.pins.current() {
                         let _ = persistence.wipe();
+                    } else if let Some(path) = self.policy.pin_file.as_ref() {
+                        let _ = pin_store::delete_pins(path);
                     }
                     self.pins_dirty = false;
                 }
@@ -6375,6 +6387,8 @@ mod tests {
     struct FakePortalKeyStore {
         secret: Vec<u8>,
         keys: Mutex<std::collections::HashMap<[u8; PIN_SALT_BYTES], PinKey>>,
+        failure: Mutex<Option<PinKeyError>>,
+        reads: AtomicUsize,
     }
 
     impl FakePortalKeyStore {
@@ -6382,7 +6396,13 @@ mod tests {
             Self {
                 secret: secret.to_vec(),
                 keys: Mutex::new(std::collections::HashMap::new()),
+                failure: Mutex::new(None),
+                reads: AtomicUsize::new(0),
             }
+        }
+
+        fn set_failure(&self, failure: Option<PinKeyError>) {
+            *self.failure.lock().expect("fake portal key store") = failure;
         }
 
         fn key(&self, salt: &[u8; PIN_SALT_BYTES]) -> Result<PinKey, PinKeyError> {
@@ -6405,6 +6425,10 @@ mod tests {
             &self,
             salt: Option<&[u8; PIN_SALT_BYTES]>,
         ) -> Result<Option<PinKey>, PinKeyError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(failure) = *self.failure.lock().expect("fake portal key store") {
+                return Err(failure);
+            }
             let salt = salt.ok_or(PinKeyError::Failed)?;
             self.key(salt).map(Some)
         }
@@ -6600,6 +6624,106 @@ mod tests {
         assert!(!report.key_deletable);
         assert_eq!(report.key_error, None);
         second.shutdown();
+    }
+
+    #[test]
+    fn a_cancelled_portal_request_pauses_until_an_explicit_load() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let store = Arc::new(FakePortalKeyStore::with_secret(b"fixed portal secret"));
+        let (key, salt) = store.new_file_key().expect("key");
+        let salt = salt.expect("salted");
+        pin_store::write_pins(
+            &path,
+            &key,
+            Some(salt),
+            &[SavedPin::new("cancelled load", 1_700_000_000)],
+        )
+        .expect("encrypted write");
+        store.set_failure(Some(PinKeyError::Cancelled));
+        let shared: Arc<dyn PinKeyStore> = store.clone();
+
+        let persistence = PinPersistence::start(path, shared).expect("pin worker starts");
+        persistence.request_load();
+        wait_until(|| persistence.status().state == PinStoreState::Cancelled);
+        let reads = store.reads.load(Ordering::Relaxed);
+        assert_eq!(reads, 1);
+        thread::sleep(PIN_RETRY_INTERVAL * 3);
+        assert_eq!(
+            store.reads.load(Ordering::Relaxed),
+            reads,
+            "a cancelled request must not be retried automatically"
+        );
+
+        // Turning pin persistence off and on, or another explicit load, retries.
+        persistence.request_load();
+        wait_until(|| store.reads.load(Ordering::Relaxed) > reads);
+        persistence.shutdown();
+    }
+
+    #[test]
+    fn an_unavailable_portal_request_keeps_retrying_the_load() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let store = Arc::new(FakePortalKeyStore::with_secret(b"fixed portal secret"));
+        let (key, salt) = store.new_file_key().expect("key");
+        let salt = salt.expect("salted");
+        pin_store::write_pins(
+            &path,
+            &key,
+            Some(salt),
+            &[SavedPin::new("retried load", 1_700_000_000)],
+        )
+        .expect("encrypted write");
+        store.set_failure(Some(PinKeyError::Unavailable));
+        let shared: Arc<dyn PinKeyStore> = store.clone();
+
+        let persistence = PinPersistence::start(path, shared).expect("pin worker starts");
+        persistence.request_load();
+        wait_until(|| persistence.status().state == PinStoreState::Unavailable);
+        let reads = store.reads.load(Ordering::Relaxed);
+        wait_until(|| store.reads.load(Ordering::Relaxed) > reads);
+        assert_eq!(persistence.status().state, PinStoreState::Unavailable);
+        persistence.shutdown();
+    }
+
+    #[test]
+    fn a_withheld_key_source_still_deletes_a_saved_file() {
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let path = directory.path().join(pin_store::PIN_FILE_NAME);
+        let writer = PinKey::from_bytes(&[9; PIN_KEY_BYTES]).expect("exact length");
+        let policy = ClipboardPolicy {
+            pin_keyring_withheld: true,
+            ..pin_policy(path.clone())
+        };
+
+        pin_store::write_pins(
+            &path,
+            &writer,
+            Some([3; PIN_SALT_BYTES]),
+            &[SavedPin::new("left by another session", 1_700_000_000)],
+        )
+        .expect("encrypted write");
+        let service = ClipboardHistoryService::new(policy.clone()).expect("valid policy");
+        let report = service.wipe_saved_pins(false).expect("delete succeeds");
+        assert!(!path.exists(), "Delete removed the ciphertext");
+        assert!(!report.key_removed);
+        assert!(!report.key_deletable);
+
+        pin_store::write_pins(
+            &path,
+            &writer,
+            Some([4; PIN_SALT_BYTES]),
+            &[SavedPin::new("left by another session", 1_700_000_000)],
+        )
+        .expect("encrypted write");
+        let (mut service, _state, _events) =
+            start_pin_service(policy, Arc::new(FakeKeyStore::default()));
+        service
+            .execute(ClipboardCommand::Wipe)
+            .expect("history wipe succeeds");
+        assert!(!path.exists(), "a history wipe removed the ciphertext too");
+        service.stop();
     }
 
     #[test]

@@ -38,6 +38,7 @@ const MAX_SECRET_BYTES: usize = 1024;
 /// An opaque backend token is short; anything larger is not one.
 const MAX_PORTAL_TOKEN_BYTES: u64 = 4096;
 const SECRET_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const SERVICE: &str = "org.freedesktop.secrets";
 const SERVICE_PATH: &str = "/org/freedesktop/secrets";
@@ -59,6 +60,8 @@ pub enum PinKeyError {
     Unavailable,
     /// The keyring or its default collection is locked.
     Locked,
+    /// The Secret portal request was cancelled by the user.
+    Cancelled,
     /// The service is reachable but refused the request.
     Failed,
 }
@@ -68,6 +71,7 @@ impl fmt::Display for PinKeyError {
         formatter.write_str(match self {
             Self::Unavailable => "no Secret Service keyring is available",
             Self::Locked => "the Secret Service keyring is locked",
+            Self::Cancelled => "the Secret portal request was cancelled",
             Self::Failed => "the Secret Service refused the request",
         })
     }
@@ -419,7 +423,9 @@ const SECRET_INTERFACE: &str = "org.freedesktop.portal.Secret";
 /// Reads only the interface's `version` property; it never asks for the
 /// secret, so the probe is safe before saved pins are turned on.
 pub fn secret_portal_available() -> bool {
-    let Ok(connection) = zbus::blocking::Connection::session() else {
+    let Ok(connection) = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(PROBE_TIMEOUT).build())
+    else {
         return false;
     };
     secret_portal_available_on(&connection)
@@ -522,16 +528,24 @@ impl SecretPortalKeyStore {
                 portal.call("RetrieveSecret", &(fd, options))
             },
         );
-        let (code, results) = response.map_err(|_| PinKeyError::Failed)?;
-        if code != 0 {
-            return Err(PinKeyError::Failed);
+        let (code, results) = response.map_err(|_| PinKeyError::Unavailable)?;
+        match code {
+            0 => {}
+            1 => return Err(PinKeyError::Cancelled),
+            _ => return Err(PinKeyError::Unavailable),
         }
-        let secret = read_secret(&mut reader, deadline)?;
+        let secret = read_secret(&mut reader, deadline).map_err(|_| PinKeyError::Unavailable)?;
         if let Some(token) = results
             .get("token")
             .and_then(|value| String::try_from(value.clone()).ok())
         {
             let token = Zeroizing::new(token);
+            if token.is_empty()
+                || token.len() as u64 > MAX_PORTAL_TOKEN_BYTES
+                || token.contains('\0')
+            {
+                return Err(PinKeyError::Failed);
+            }
             if read_portal_token(&self.token_path)
                 .as_ref()
                 .map(|stored| stored.as_str())
@@ -600,7 +614,8 @@ fn read_secret(
     deadline: Instant,
 ) -> Result<Zeroizing<Vec<u8>>, PinKeyError> {
     let fd = reader.as_raw_fd();
-    let mut secret = Zeroizing::new(Vec::new());
+    let mut secret = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES));
+    let mut buffer = Zeroizing::new([0u8; 256]);
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -623,8 +638,9 @@ fn read_secret(
             }
             return Err(PinKeyError::Failed);
         }
-        let mut buffer = [0u8; 256];
-        let read = reader.read(&mut buffer).map_err(|_| PinKeyError::Failed)?;
+        let read = reader
+            .read(&mut buffer[..])
+            .map_err(|_| PinKeyError::Failed)?;
         if read == 0 {
             break;
         }
@@ -632,6 +648,7 @@ fn read_secret(
             return Err(PinKeyError::Failed);
         }
         secret.extend_from_slice(&buffer[..read]);
+        buffer.fill(0);
     }
     if secret.is_empty() {
         return Err(PinKeyError::Failed);
@@ -855,6 +872,7 @@ mod tests {
         /// `other_secret` when it is missing.
         token: Option<String>,
         other_secret: Vec<u8>,
+        response_code: u32,
         issued: Arc<AtomicBool>,
         retrievals: Arc<AtomicUsize>,
     }
@@ -890,18 +908,22 @@ mod tests {
             let supplied = options
                 .get("token")
                 .and_then(|value| String::try_from(value.clone()).ok());
-            let (secret, response_token) = match &self.token {
-                Some(required) => {
-                    let first = !self.issued.swap(true, Ordering::SeqCst);
-                    if first || supplied.as_deref() == Some(required.as_str()) {
-                        (&self.secret, Some(required.as_str()))
-                    } else {
-                        (&self.other_secret, Some(required.as_str()))
+            let (secret, response_token) = if self.response_code == 0 {
+                match &self.token {
+                    Some(required) => {
+                        let first = !self.issued.swap(true, Ordering::SeqCst);
+                        if first || supplied.as_deref() == Some(required.as_str()) {
+                            (&self.secret, Some(required.as_str()))
+                        } else {
+                            (&self.other_secret, Some(required.as_str()))
+                        }
                     }
+                    None => (&self.secret, None),
                 }
-                None => (&self.secret, None),
+            } else {
+                (&self.other_secret, None)
             };
-            {
+            if self.response_code == 0 {
                 let fd: std::os::fd::OwnedFd = fd.into();
                 let mut file = std::fs::File::from(fd);
                 file.write_all(secret)
@@ -917,7 +939,11 @@ mod tests {
             }
             zbus::object_server::SignalEmitter::new(connection, path)
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?
-                .emit(REQUEST_INTERFACE, RESPONSE_MEMBER, &(0u32, results))
+                .emit(
+                    REQUEST_INTERFACE,
+                    RESPONSE_MEMBER,
+                    &(self.response_code, results),
+                )
                 .await
                 .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
             Ok(request)
@@ -950,13 +976,14 @@ mod tests {
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
     )> {
-        fake_portal_bus_with(secret, None, b"unused")
+        fake_portal_bus_with(secret, None, b"unused", 0)
     }
 
     fn fake_portal_bus_with(
         secret: &[u8],
         token: Option<&str>,
         other_secret: &[u8],
+        response_code: u32,
     ) -> Option<(
         crate::test_bus::PrivateBus,
         Arc<AtomicUsize>,
@@ -968,6 +995,7 @@ mod tests {
             secret: secret.to_vec(),
             token: token.map(str::to_owned),
             other_secret: other_secret.to_vec(),
+            response_code,
             issued: Arc::new(AtomicBool::new(false)),
             retrievals: Arc::clone(&retrievals),
         };
@@ -1074,6 +1102,7 @@ mod tests {
             b"base portal secret",
             Some("opaque-backend-token"),
             b"other secret",
+            0,
         ) else {
             return;
         };
@@ -1154,6 +1183,7 @@ mod tests {
             b"base portal secret",
             Some("current-token"),
             b"other secret",
+            0,
         ) else {
             return;
         };
@@ -1165,5 +1195,58 @@ mod tests {
             "current-token",
             "a newer response replaces the stored token"
         );
+    }
+
+    #[test]
+    fn a_cancelled_portal_response_is_a_terminal_typed_error() {
+        use super::{PinKeyError, PinKeyStore, SecretPortalKeyStore};
+
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let token_path = directory.path().join("clipboard-pins.portal-token");
+        let Some((bus, _retrievals, _calls)) = fake_portal_bus_with(b"secret", None, b"unused", 1)
+        else {
+            return;
+        };
+        let store = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path)
+            .expect("portal connects");
+        assert_eq!(store.new_file_key().err(), Some(PinKeyError::Cancelled));
+    }
+
+    #[test]
+    fn other_portal_response_codes_are_unavailable() {
+        use super::{PinKeyError, PinKeyStore, SecretPortalKeyStore};
+
+        let directory = tempfile::TempDir::new().expect("temporary directory");
+        let token_path = directory.path().join("clipboard-pins.portal-token");
+        let Some((bus, _retrievals, _calls)) = fake_portal_bus_with(b"secret", None, b"unused", 2)
+        else {
+            return;
+        };
+        let store = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path)
+            .expect("portal connects");
+        assert_eq!(store.new_file_key().err(), Some(PinKeyError::Unavailable));
+    }
+
+    #[test]
+    fn an_unusable_response_token_is_rejected_before_it_is_stored() {
+        use super::{MAX_PORTAL_TOKEN_BYTES, PinKeyError, PinKeyStore, SecretPortalKeyStore};
+
+        for token in ["", &"x".repeat(MAX_PORTAL_TOKEN_BYTES as usize + 1)] {
+            let directory = tempfile::TempDir::new().expect("temporary directory");
+            let token_path = directory.path().join("clipboard-pins.portal-token");
+            let Some((bus, _retrievals, _calls)) =
+                fake_portal_bus_with(b"secret", Some(token), b"other secret", 0)
+            else {
+                return;
+            };
+            let store = SecretPortalKeyStore::connect_to(bus.address.as_str(), token_path.clone())
+                .expect("portal connects");
+            assert_eq!(
+                store.new_file_key().err(),
+                Some(PinKeyError::Failed),
+                "an empty or overlong token is rejected"
+            );
+            assert!(!token_path.exists(), "an unusable token is never written");
+        }
     }
 }
