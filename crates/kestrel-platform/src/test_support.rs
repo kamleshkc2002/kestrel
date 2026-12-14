@@ -153,7 +153,11 @@ impl PrivateKeyring {
         let connection = zbus::blocking::connection::Builder::address(self.address.as_str())
             .and_then(|builder| builder.build())
             .expect("connect to the private bus");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // A loaded machine (the full suite builds and runs many binaries at
+        // once) can delay the daemon well past a few seconds; a broken daemon
+        // still fails within this bound.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
         loop {
             let alias = zbus::blocking::Proxy::new(
                 &connection,
@@ -167,7 +171,8 @@ impl PrivateKeyring {
             }
             assert!(
                 Instant::now() < deadline,
-                "the private keyring has a default collection"
+                "the private keyring created no default collection within {:?}",
+                started.elapsed()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
