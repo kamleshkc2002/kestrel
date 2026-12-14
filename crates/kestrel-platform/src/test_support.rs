@@ -156,6 +156,11 @@ impl PrivateKeyring {
         // A loaded machine (the full suite builds and runs many binaries at
         // once) can delay the daemon well past a few seconds; a broken daemon
         // still fails within this bound.
+        //
+        // `--session` loads the installed service files, including one that
+        // starts a second, locked gnome-keyring-daemon for
+        // `org.freedesktop.secrets`. Polling without auto-start keeps the bus
+        // from launching it before our unlocked daemon owns the name.
         let started = Instant::now();
         let deadline = started + Duration::from_secs(30);
         loop {
@@ -165,8 +170,14 @@ impl PrivateKeyring {
                 "/org/freedesktop/secrets",
                 "org.freedesktop.Secret.Service",
             )
-            .and_then(|service| service.call::<_, _, OwnedObjectPath>("ReadAlias", &("default",)));
-            if alias.is_ok_and(|path| path.as_str() != "/") {
+            .and_then(|service| {
+                service.call_with_flags::<_, _, OwnedObjectPath>(
+                    "ReadAlias",
+                    zbus::proxy::MethodFlags::NoAutoStart.into(),
+                    &("default",),
+                )
+            });
+            if alias.is_ok_and(|path| path.is_some_and(|path| path.as_str() != "/")) {
                 return;
             }
             assert!(
