@@ -66,11 +66,21 @@ pub struct InputDiscovery {
 pub trait MicrophoneBackend {
     fn discover_inputs(&mut self) -> Result<InputDiscovery, AudioError>;
     fn set_input_mute(&mut self, input_id: u32, muted: bool) -> Result<(), AudioError>;
-    /// Sets an input's level, within the shared amplification cap.
-    fn set_input_volume(&mut self, input_id: u32, volume_percent: u8) -> Result<(), AudioError>;
+    /// Sets an input's level, within the effective amplification ceiling.
+    fn set_input_volume(
+        &mut self,
+        input_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError>;
     /// Sets the named source as the server-wide default.
     fn set_default_input(&mut self, input_name: &str) -> Result<(), AudioError>;
-    fn set_capture_volume(&mut self, stream_id: u32, volume_percent: u8) -> Result<(), AudioError>;
+    fn set_capture_volume(
+        &mut self,
+        stream_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError>;
     fn set_capture_mute(&mut self, stream_id: u32, muted: bool) -> Result<(), AudioError>;
 }
 
@@ -255,11 +265,22 @@ impl Error for AudioError {}
 /// PulseAudio operations for the audio service.
 pub trait AudioBackend {
     fn discover(&mut self) -> Result<AudioDiscovery, AudioError>;
-    fn set_stream_volume(&mut self, stream_id: u32, volume_percent: u8) -> Result<(), AudioError>;
+    /// Sets a stream's level, within the effective amplification ceiling.
+    fn set_stream_volume(
+        &mut self,
+        stream_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError>;
     fn set_stream_mute(&mut self, stream_id: u32, muted: bool) -> Result<(), AudioError>;
     fn move_stream(&mut self, stream_id: u32, output_id: u32) -> Result<(), AudioError>;
-    /// Sets output volume, subject to the shared boost bound.
-    fn set_output_volume(&mut self, output_id: u32, volume_percent: u8) -> Result<(), AudioError>;
+    /// Sets output volume, within the effective amplification ceiling.
+    fn set_output_volume(
+        &mut self,
+        output_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError>;
     fn set_output_mute(&mut self, output_id: u32, muted: bool) -> Result<(), AudioError>;
     /// Sets the named output as the server-wide default.
     fn set_default_output(&mut self, output_name: &str) -> Result<(), AudioError>;
@@ -288,14 +309,14 @@ impl PulseAudioBackend {
         })
     }
 
-    /// Rejects amplification above the shared hard cap.
-    fn check_volume_bound(volume_percent: u8) -> Result<(), AudioError> {
-        if volume_percent > MAX_AUDIO_BOOST_PERCENT {
+    /// Rejects amplification above the effective ceiling, which can only be
+    /// lower than the shared hard cap.
+    fn check_volume_bound(volume_percent: u8, ceiling_percent: u8) -> Result<(), AudioError> {
+        let ceiling = ceiling_percent.min(MAX_AUDIO_BOOST_PERCENT);
+        if volume_percent > ceiling {
             return Err(AudioError::new(
                 AudioErrorKind::Rejected,
-                format!(
-                    "volume {volume_percent}% is above the {MAX_AUDIO_BOOST_PERCENT}% amplification cap"
-                ),
+                format!("volume {volume_percent}% is above the {ceiling}% amplification cap"),
             ));
         }
         Ok(())
@@ -307,11 +328,16 @@ impl AudioBackend for PulseAudioBackend {
         self.discover_inner()
     }
 
-    fn set_stream_volume(&mut self, stream_id: u32, volume_percent: u8) -> Result<(), AudioError> {
-        Self::check_volume_bound(volume_percent)?;
+    fn set_stream_volume(
+        &mut self,
+        stream_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError> {
+        Self::check_volume_bound(volume_percent, ceiling_percent)?;
         let mut session = PulseSession::connect()?;
-        let channels = session.channel_count(ChannelTarget::Stream(stream_id))?;
-        let volumes = channel_volumes(channels, volume_percent);
+        let current = session.channel_volumes(ChannelTarget::Stream(stream_id))?;
+        let volumes = scale_channel_volumes(&current, volume_percent, ceiling_percent);
 
         let succeeded = Rc::new(Cell::new(None));
         let result = Rc::clone(&succeeded);
@@ -356,11 +382,16 @@ impl AudioBackend for PulseAudioBackend {
         })
     }
 
-    fn set_output_volume(&mut self, output_id: u32, volume_percent: u8) -> Result<(), AudioError> {
-        Self::check_volume_bound(volume_percent)?;
+    fn set_output_volume(
+        &mut self,
+        output_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError> {
+        Self::check_volume_bound(volume_percent, ceiling_percent)?;
         let mut session = PulseSession::connect()?;
-        let channels = session.channel_count(ChannelTarget::Output(output_id))?;
-        let volumes = channel_volumes(channels, volume_percent);
+        let current = session.channel_volumes(ChannelTarget::Output(output_id))?;
+        let volumes = scale_channel_volumes(&current, volume_percent, ceiling_percent);
 
         let succeeded = Rc::new(Cell::new(None));
         let result = Rc::clone(&succeeded);
@@ -434,11 +465,16 @@ impl MicrophoneBackend for PulseAudioBackend {
         })
     }
 
-    fn set_input_volume(&mut self, input_id: u32, volume_percent: u8) -> Result<(), AudioError> {
-        Self::check_volume_bound(volume_percent)?;
+    fn set_input_volume(
+        &mut self,
+        input_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError> {
+        Self::check_volume_bound(volume_percent, ceiling_percent)?;
         let mut session = PulseSession::connect()?;
-        let channels = session.channel_count(ChannelTarget::Input(input_id))?;
-        let volumes = channel_volumes(channels, volume_percent);
+        let current = session.channel_volumes(ChannelTarget::Input(input_id))?;
+        let volumes = scale_channel_volumes(&current, volume_percent, ceiling_percent);
         let succeeded = Rc::new(Cell::new(None));
         let result = Rc::clone(&succeeded);
         let operation = session.context.introspect().set_source_volume_by_index(
@@ -452,11 +488,16 @@ impl MicrophoneBackend for PulseAudioBackend {
         })
     }
 
-    fn set_capture_volume(&mut self, stream_id: u32, volume_percent: u8) -> Result<(), AudioError> {
-        Self::check_volume_bound(volume_percent)?;
+    fn set_capture_volume(
+        &mut self,
+        stream_id: u32,
+        volume_percent: u8,
+        ceiling_percent: u8,
+    ) -> Result<(), AudioError> {
+        Self::check_volume_bound(volume_percent, ceiling_percent)?;
         let mut session = PulseSession::connect()?;
-        let channels = session.channel_count(ChannelTarget::Capture(stream_id))?;
-        let volumes = channel_volumes(channels, volume_percent);
+        let current = session.channel_volumes(ChannelTarget::Capture(stream_id))?;
+        let volumes = scale_channel_volumes(&current, volume_percent, ceiling_percent);
         let succeeded = Rc::new(Cell::new(None));
         let result = Rc::clone(&succeeded);
         let operation = session.context.introspect().set_source_output_volume(
@@ -979,17 +1020,19 @@ impl PulseSession {
         }
     }
 
-    fn channel_count(&mut self, target: ChannelTarget) -> Result<u8, AudioError> {
-        let channels = Rc::new(Cell::new(None));
+    /// Reads the target's current channel volumes. Reading fresh before each
+    /// write follows a channel count that changed since the last discovery.
+    fn channel_volumes(&mut self, target: ChannelTarget) -> Result<ChannelVolumes, AudioError> {
+        let volumes = Rc::new(RefCell::new(None));
         let failed = Rc::new(Cell::new(false));
-        let (found, list_failed) = (Rc::clone(&channels), Rc::clone(&failed));
+        let (found, list_failed) = (Rc::clone(&volumes), Rc::clone(&failed));
         match target {
             ChannelTarget::Input(id) => {
                 let operation =
                     self.context
                         .introspect()
                         .get_source_info_by_index(id, move |result| match result {
-                            ListResult::Item(info) => found.set(Some(info.volume.len())),
+                            ListResult::Item(info) => *found.borrow_mut() = Some(info.volume),
                             ListResult::Error => list_failed.set(true),
                             ListResult::End => {}
                         });
@@ -999,7 +1042,7 @@ impl PulseSession {
                 let operation = self.context.introspect().get_source_output_info(
                     id,
                     move |result| match result {
-                        ListResult::Item(info) => found.set(Some(info.volume.len())),
+                        ListResult::Item(info) => *found.borrow_mut() = Some(info.volume),
                         ListResult::Error => list_failed.set(true),
                         ListResult::End => {}
                     },
@@ -1011,7 +1054,7 @@ impl PulseSession {
                     .context
                     .introspect()
                     .get_sink_input_info(id, move |result| match result {
-                        ListResult::Item(info) => found.set(Some(info.volume.len())),
+                        ListResult::Item(info) => *found.borrow_mut() = Some(info.volume),
                         ListResult::Error => list_failed.set(true),
                         ListResult::End => {}
                     });
@@ -1021,7 +1064,7 @@ impl PulseSession {
                 let operation = self.context.introspect().get_sink_info_by_index(
                     id,
                     move |result| match result {
-                        ListResult::Item(info) => found.set(Some(info.volume.len())),
+                        ListResult::Item(info) => *found.borrow_mut() = Some(info.volume),
                         ListResult::Error => list_failed.set(true),
                         ListResult::End => {}
                     },
@@ -1035,7 +1078,8 @@ impl PulseSession {
                 format!("failed to inspect {target}"),
             ));
         }
-        channels.get().filter(|count| *count > 0).ok_or_else(|| {
+        let current = volumes.borrow_mut().take();
+        current.filter(|volumes| volumes.len() > 0).ok_or_else(|| {
             AudioError::new(
                 AudioErrorKind::Rejected,
                 format!("{target} has no writable volume channels"),
@@ -1123,11 +1167,71 @@ fn volume_percent(volume: Volume) -> u8 {
     percent.min(u64::from(u8::MAX)) as u8
 }
 
+/// The raw server volume for a percentage, rounded as the server reads it back.
+fn raw_volume(volume_percent: u8) -> u64 {
+    (u64::from(Volume::NORMAL.0).saturating_mul(u64::from(volume_percent)) + 50) / 100
+}
+
 /// Builds channel volumes for a percentage, including amplification.
 fn channel_volumes(channels: u8, volume_percent: u8) -> ChannelVolumes {
-    let raw = (u64::from(Volume::NORMAL.0).saturating_mul(u64::from(volume_percent)) + 50) / 100;
     let mut volumes = ChannelVolumes::default();
-    volumes.set(channels, Volume(raw.min(u64::from(u32::MAX)) as u32));
+    volumes.set(
+        channels,
+        Volume(raw_volume(volume_percent).min(u64::from(u32::MAX)) as u32),
+    );
+    volumes
+}
+
+/// Scales a target's existing channel levels by one ratio, so their mean
+/// becomes `volume_percent` and their relative balance survives a level change.
+///
+/// All-zero channels have no balance to keep and fall back to equal levels.
+/// When the scale would push the loudest channel above the effective ceiling,
+/// the whole ratio is clamped so that channel sits exactly on the ceiling and
+/// the others keep their relative levels, which can leave the mean below the
+/// request.
+fn scale_channel_volumes(
+    current: &ChannelVolumes,
+    volume_percent: u8,
+    ceiling_percent: u8,
+) -> ChannelVolumes {
+    let channels = current.len();
+    let values = current.get();
+    let total = values
+        .iter()
+        .fold(0u64, |sum, volume| sum.saturating_add(u64::from(volume.0)));
+    if channels == 0 || total == 0 {
+        return channel_volumes(channels, volume_percent);
+    }
+
+    let target = raw_volume(volume_percent);
+    let capped = raw_volume(ceiling_percent.min(MAX_AUDIO_BOOST_PERCENT));
+    let loudest = values
+        .iter()
+        .map(|volume| u64::from(volume.0))
+        .max()
+        .unwrap_or(0);
+    let channel_count = u64::from(channels);
+    // The ceiling binds when the loudest channel scaled to `target` over the
+    // mean would pass it; clamp that channel's ratio to the ceiling and keep
+    // the rest, which leaves the requested mean below the ceiling unreachable.
+    let (numerator, denominator) = if loudest.saturating_mul(target).saturating_mul(channel_count)
+        > capped.saturating_mul(total)
+    {
+        (capped, loudest)
+    } else {
+        (target.saturating_mul(channel_count), total)
+    };
+
+    let mut volumes = ChannelVolumes::default();
+    volumes.set_len(channels);
+    for (slot, volume) in volumes.get_mut().iter_mut().zip(values) {
+        let scaled = (u64::from(volume.0)
+            .saturating_mul(numerator)
+            .saturating_add(denominator / 2))
+            / denominator;
+        *slot = Volume(scaled.min(capped).min(u64::from(u32::MAX)) as u32);
+    }
     volumes
 }
 
@@ -1206,10 +1310,14 @@ mod tests {
         AudioBackend, AudioDiscovery, AudioErrorKind, AudioServer, InputDevice, InputDiscovery,
         OutputDevice, OutputKind, OutputPort, PortAvailability, PulseAudioBackend,
         capability_for_discovery, channel_volumes, microphone_capability_for,
-        microphone_capability_for_error, output_kind, port_availability, volume_percent,
+        microphone_capability_for_error, output_kind, port_availability, raw_volume,
+        scale_channel_volumes, volume_percent,
     };
     use kestrel_core::{CapabilityStatus, MAX_AUDIO_BOOST_PERCENT};
-    use libpulse_binding::{def::PortAvailable, volume::Volume};
+    use libpulse_binding::{
+        def::PortAvailable,
+        volume::{ChannelVolumes, Volume},
+    };
 
     fn output(output_id: u32) -> OutputDevice {
         OutputDevice {
@@ -1302,6 +1410,16 @@ mod tests {
         }
     }
 
+    /// Builds per-channel volumes from the percentage each channel carries.
+    fn channels(percentages: &[u8]) -> ChannelVolumes {
+        let mut volumes = ChannelVolumes::default();
+        volumes.set_len(percentages.len() as u8);
+        for (slot, percent) in volumes.get_mut().iter_mut().zip(percentages) {
+            *slot = Volume(raw_volume(*percent) as u32);
+        }
+        volumes
+    }
+
     #[test]
     fn channel_volumes_carry_amplification_and_respect_the_hard_cap() {
         let boosted = channel_volumes(2, MAX_AUDIO_BOOST_PERCENT);
@@ -1310,6 +1428,142 @@ mod tests {
         let unamplified = channel_volumes(2, 100);
         assert_eq!(unamplified.avg().0, Volume::NORMAL.0);
         assert_eq!(unamplified.len(), 2);
+
+        // A balanced 150% channel clipped at the cap still matches the equal
+        // volumes the hard cap allows.
+        let clamped = scale_channel_volumes(
+            &channels(&[150, 50]),
+            MAX_AUDIO_BOOST_PERCENT,
+            MAX_AUDIO_BOOST_PERCENT,
+        );
+        assert_eq!(clamped.max().0, boosted.get()[0].0);
+    }
+
+    #[test]
+    fn scaled_channel_volumes_keep_balance_and_show_the_target_mean() {
+        let current = channels(&[100, 50]);
+        let scaled = scale_channel_volumes(&current, 80, MAX_AUDIO_BOOST_PERCENT);
+        let [louder, quieter] = scaled.get() else {
+            panic!("both channels survive the change");
+        };
+
+        assert!(louder.0 > quieter.0, "the louder channel stays louder");
+        assert!(
+            quieter.0 * 2 + quieter.0 / 2 > louder.0,
+            "the two-to-one balance is roughly kept"
+        );
+        assert_eq!(
+            volume_percent(scaled.avg()),
+            80,
+            "the shown level is the mean of the scaled channels"
+        );
+    }
+
+    #[test]
+    fn scaling_each_level_settles_on_the_target_mean() {
+        for target in [0, 25, 50, 80, 100, 110] {
+            let scaled =
+                scale_channel_volumes(&channels(&[100, 50]), target, MAX_AUDIO_BOOST_PERCENT);
+            assert!(
+                volume_percent(scaled.avg()).abs_diff(target) <= 1,
+                "a {target}% request shows {}%",
+                volume_percent(scaled.avg())
+            );
+        }
+    }
+
+    #[test]
+    fn the_configured_ceiling_bounds_the_loudest_channel() {
+        let scaled = scale_channel_volumes(&channels(&[100, 50]), 100, 100);
+
+        assert_eq!(
+            volume_percent(scaled.get()[0]),
+            100,
+            "the loud channel sits on the configured ceiling"
+        );
+        assert_eq!(
+            volume_percent(scaled.get()[1]),
+            50,
+            "the quiet channel keeps its balance"
+        );
+        assert_eq!(
+            volume_percent(scaled.avg()),
+            75,
+            "the mean falls below the request rather than amplifying"
+        );
+    }
+
+    #[test]
+    fn amplification_up_to_the_ceiling_keeps_balance() {
+        let scaled = scale_channel_volumes(&channels(&[100, 50]), 100, MAX_AUDIO_BOOST_PERCENT);
+
+        assert_eq!(volume_percent(scaled.get()[0]), 133);
+        assert_eq!(volume_percent(scaled.get()[1]), 67);
+        assert_eq!(volume_percent(scaled.avg()), 100);
+    }
+
+    #[test]
+    fn a_balanced_stream_reaches_the_request_within_the_ceiling() {
+        for (ceiling, target) in [(100, 100), (150, 120), (150, 150)] {
+            let scaled = scale_channel_volumes(&channels(&[80, 80]), target, ceiling);
+            let [left, right] = scaled.get() else {
+                panic!("both channels survive the change");
+            };
+
+            assert_eq!(
+                (volume_percent(*left), volume_percent(*right)),
+                (target, target),
+                "a balanced stream reaches {target}% under a {ceiling}% ceiling"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scaled_channel_never_passes_the_hard_cap() {
+        let scaled = scale_channel_volumes(
+            &channels(&[150, 50]),
+            MAX_AUDIO_BOOST_PERCENT,
+            MAX_AUDIO_BOOST_PERCENT,
+        );
+
+        assert_eq!(
+            volume_percent(scaled.max()),
+            MAX_AUDIO_BOOST_PERCENT,
+            "the loudest channel lands exactly on the cap"
+        );
+        assert_eq!(
+            volume_percent(scaled.get()[1]),
+            50,
+            "the quiet channel keeps its relative level"
+        );
+        assert_eq!(volume_percent(scaled.avg()), 100);
+    }
+
+    #[test]
+    fn zeroed_channels_fall_back_to_equal_levels() {
+        let scaled = scale_channel_volumes(&channels(&[0, 0]), 40, MAX_AUDIO_BOOST_PERCENT);
+
+        assert_eq!(volume_percent(scaled.get()[0]), 40);
+        assert_eq!(volume_percent(scaled.get()[1]), 40);
+    }
+
+    #[test]
+    fn a_single_channel_scales_to_the_requested_level() {
+        let scaled = scale_channel_volumes(&channels(&[30]), 70, MAX_AUDIO_BOOST_PERCENT);
+
+        assert_eq!(scaled.len(), 1);
+        assert_eq!(volume_percent(scaled.get()[0]), 70);
+    }
+
+    #[test]
+    fn scaling_follows_the_channel_count_it_reads() {
+        for count in [1usize, 2, 6] {
+            let current = channels(&[50; 6][..count]);
+            assert_eq!(
+                usize::from(scale_channel_volumes(&current, 75, MAX_AUDIO_BOOST_PERCENT).len()),
+                count
+            );
+        }
     }
 
     #[test]
@@ -1327,10 +1581,24 @@ mod tests {
     #[test]
     fn adapter_rejects_volume_above_the_amplification_cap_before_connecting() {
         let error = PulseAudioBackend::new()
-            .set_stream_volume(1, MAX_AUDIO_BOOST_PERCENT + 1)
+            .set_stream_volume(1, MAX_AUDIO_BOOST_PERCENT + 1, MAX_AUDIO_BOOST_PERCENT)
             .expect_err("volume above the amplification cap is rejected");
 
         assert_eq!(error.kind, AudioErrorKind::Rejected);
+    }
+
+    #[test]
+    fn adapter_rejects_volume_above_the_configured_ceiling_before_connecting() {
+        let error = PulseAudioBackend::new()
+            .set_stream_volume(1, 120, 100)
+            .expect_err("volume above the configured ceiling is rejected");
+
+        assert_eq!(error.kind, AudioErrorKind::Rejected);
+        assert!(
+            error.message.contains("100%"),
+            "the error names the effective maximum: {}",
+            error.message
+        );
     }
 
     #[test]

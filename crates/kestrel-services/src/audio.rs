@@ -483,7 +483,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
             } => {
                 let muted = self.stream(stream_id).is_ok_and(|stream| stream.muted);
                 self.backend
-                    .set_stream_volume(stream_id, volume_percent)
+                    .set_stream_volume(stream_id, volume_percent, self.policy.boost_percent)
                     .map_err(AudioCommandError::Backend)?;
                 if volume_percent == 0 && !muted {
                     self.backend
@@ -516,7 +516,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
             } => {
                 let muted = self.output(output_id).is_ok_and(|output| output.muted);
                 self.backend
-                    .set_output_volume(output_id, volume_percent)
+                    .set_output_volume(output_id, volume_percent, self.policy.boost_percent)
                     .map_err(AudioCommandError::Backend)?;
                 if volume_percent == 0 && !muted {
                     self.backend
@@ -687,10 +687,11 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 }
             }
             if self.policy.disconnect_policy == AudioDisconnectPolicy::ResetVolume {
-                match self
-                    .backend
-                    .set_stream_volume(stream_id, self.policy.disconnect_volume_percent)
-                {
+                match self.backend.set_stream_volume(
+                    stream_id,
+                    self.policy.disconnect_volume_percent,
+                    self.policy.boost_percent,
+                ) {
                     Ok(()) => outcome.volume_resets += 1,
                     Err(_) => outcome.failures += 1,
                 }
@@ -897,6 +898,7 @@ mod tests {
             &mut self,
             stream_id: u32,
             volume_percent: u8,
+            _ceiling_percent: u8,
         ) -> Result<(), AudioError> {
             self.log
                 .borrow_mut()
@@ -922,6 +924,7 @@ mod tests {
             &mut self,
             output_id: u32,
             volume_percent: u8,
+            _ceiling_percent: u8,
         ) -> Result<(), AudioError> {
             self.log
                 .borrow_mut()
