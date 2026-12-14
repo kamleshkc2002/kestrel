@@ -6,7 +6,7 @@
 
 [[change]]
 feature = "system.monitor"
-text = "Plugging or unplugging external power updates the battery reading and its tray item at once instead of waiting for the next interval."
+text = "Plugging or unplugging external power updates the battery reading and its tray item at once, without shortening the battery alert's sustained duration."
 
 [[change]]
 feature = "commands.bar"

@@ -212,7 +212,11 @@ pub struct SystemSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefreshOutcome {
     Skipped,
+    /// A scheduled sample: every alert rule is evaluated.
     Updated,
+    /// A sample taken only because the power source changed: only the battery
+    /// alert is evaluated.
+    PowerSourceChanged,
 }
 
 pub struct SystemMonitorService<S> {
@@ -406,7 +410,11 @@ impl<S: SystemMonitorSource> SystemMonitorService<S> {
             self.history.pop_front();
         }
         self.history.push_back(sample);
-        RefreshOutcome::Updated
+        if scheduled_due {
+            RefreshOutcome::Updated
+        } else {
+            RefreshOutcome::PowerSourceChanged
+        }
     }
 }
 
@@ -715,6 +723,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use kestrel_core::{AlertKind, AlertRuleConfiguration, MonitorAlertConfiguration};
+
+    use crate::alerts::{AlertEngine, AlertPolicy};
+
     use kestrel_platform::{
         clipboard::ChangeWatchCancel,
         system_monitor::{
@@ -890,6 +902,26 @@ mod tests {
             }]),
             peripherals: Metric::Available(Vec::new()),
         }
+    }
+
+    fn battery_sample(total: u64, idle: u64, received: u64, transmitted: u64) -> RawSystemSample {
+        let mut raw = sample(total, idle, received, transmitted);
+        if let Metric::Available(supplies) = &mut raw.power_supplies {
+            supplies.push(PowerSupplyReading {
+                name: "BAT0".to_string(),
+                kind: Some("Battery".to_string()),
+                scope: Some("System".to_string()),
+                capacity_percent: Some(10),
+                status: Some("Discharging".to_string()),
+                health: None,
+                cycle_count: None,
+                energy_now_microwatt_hours: None,
+                energy_full_microwatt_hours: None,
+                power_microwatts: None,
+                online: None,
+            });
+        }
+        raw
     }
 
     fn source(samples: Vec<RawSystemSample>) -> FakeSource {
@@ -1212,7 +1244,7 @@ mod tests {
         handle.emit();
         assert_eq!(
             service.refresh(Duration::from_secs(1)),
-            RefreshOutcome::Updated,
+            RefreshOutcome::PowerSourceChanged,
             "a power-source change samples before the interval elapses"
         );
         assert_eq!(sampled.get(), 2);
@@ -1267,13 +1299,84 @@ mod tests {
         handle.emit();
         assert_eq!(
             service.refresh(Duration::from_millis(500)),
-            RefreshOutcome::Updated
+            RefreshOutcome::PowerSourceChanged
         );
         assert_eq!(sampled.get(), 2, "the burst produces one extra sample");
         assert_eq!(
             service.refresh(Duration::from_secs(1)),
             RefreshOutcome::Skipped,
             "no signal is left over to force another sample"
+        );
+    }
+
+    #[test]
+    fn the_refresh_outcome_limits_alert_evaluation_to_the_battery() {
+        let (source, _sampled) = counted_source(vec![
+            battery_sample(100, 80, 1, 2),
+            battery_sample(200, 160, 2, 4),
+            battery_sample(300, 240, 3, 6),
+            battery_sample(400, 320, 4, 8),
+        ]);
+        let mut service = SystemMonitorService::new(source, Duration::from_secs(60), 8)
+            .expect("valid monitor configuration");
+        let (watch, handle) = fake_watch();
+        service.attach_power_source_watch(Box::new(watch));
+        handle.wait_started();
+
+        let mut configuration = MonitorAlertConfiguration::default();
+        for kind in AlertKind::ALL {
+            *configuration.rule_mut(kind) = AlertRuleConfiguration::new(false, 15.0, 1, 900);
+        }
+        // The battery needs its configured time; memory proves other rules are
+        // skipped on the extra sample.
+        // Three samples at 60 s span two minutes.
+        *configuration.rule_mut(AlertKind::Battery) =
+            AlertRuleConfiguration::new(true, 15.0, 3, 900);
+        *configuration.rule_mut(AlertKind::Memory) = AlertRuleConfiguration::new(true, 0.0, 2, 900);
+        let mut alerts = AlertEngine::new(AlertPolicy::from_configuration(
+            &configuration,
+            Duration::from_secs(60),
+        ));
+
+        let outcome = service.refresh(Duration::ZERO);
+        assert_eq!(outcome, RefreshOutcome::Updated);
+        assert!(
+            alerts
+                .evaluate_sample(&outcome, service.latest().expect("sample"))
+                .is_empty()
+        );
+
+        handle.emit();
+        let outcome = service.refresh(Duration::from_millis(200));
+        assert_eq!(outcome, RefreshOutcome::PowerSourceChanged);
+        assert!(
+            alerts
+                .evaluate_sample(&outcome, service.latest().expect("sample"))
+                .is_empty(),
+            "an extra sample cannot advance memory or complete the battery sustain"
+        );
+
+        let outcome = service.refresh(Duration::from_secs(60));
+        assert_eq!(outcome, RefreshOutcome::Updated);
+        let events = alerts.evaluate_sample(&outcome, service.latest().expect("sample"));
+        assert!(
+            events.iter().any(|event| event.kind() == AlertKind::Memory),
+            "the extra sample did not count toward the memory sustain"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind() == AlertKind::Battery)
+        );
+
+        let outcome = service.refresh(Duration::from_secs(120));
+        assert_eq!(outcome, RefreshOutcome::Updated);
+        let events = alerts.evaluate_sample(&outcome, service.latest().expect("sample"));
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind() == AlertKind::Battery),
+            "the battery breach completed its configured duration"
         );
     }
 

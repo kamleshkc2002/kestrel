@@ -11,10 +11,11 @@ impl ApplicationRuntime {
             };
         }
         let outcome = self.system_monitor.refresh(observed_at);
-        let alerts = match self.system_monitor.latest() {
-            Some(snapshot) if outcome == RefreshOutcome::Updated => self.alerts.evaluate(snapshot),
-            _ => Vec::new(),
-        };
+        let alerts = self
+            .system_monitor
+            .latest()
+            .map(|snapshot| self.alerts.evaluate_sample(&outcome, snapshot))
+            .unwrap_or_default();
         MonitorTick { outcome, alerts }
     }
 

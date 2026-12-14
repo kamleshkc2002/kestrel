@@ -731,6 +731,7 @@ impl ApplicationRuntime {
             screen_tool_settings: configuration.screen_tools.clone(),
             alerts: AlertEngine::new(AlertPolicy::from_configuration(
                 &configuration.monitoring.alerts,
+                Duration::from_millis(configuration.monitoring.refresh_interval_millis),
             )),
             scratchpad_warning: None,
             scratchpad: scratchpad_service,
@@ -835,6 +836,7 @@ impl ApplicationRuntime {
             .expect("the validated monitor configuration is valid");
         self.alerts.set_policy(AlertPolicy::from_configuration(
             &configuration.monitoring.alerts,
+            Duration::from_millis(configuration.monitoring.refresh_interval_millis),
         ));
         self.audio_mixer
             .set_policy(AudioPolicy::from_configuration(&configuration.audio))
