@@ -1657,11 +1657,34 @@ impl CommandIndex {
 }
 
 /// Formats a computed number with bounded precision and omits a trailing `.0`.
+///
+/// A non-zero magnitude below one millionth switches to exponent notation
+/// (`1e-9`, `2.5e-7`) with up to seven significant digits. Between one
+/// millionth and one tenth, the decimals grow so six significant digits
+/// survive (`0.00000621371`). Everything else keeps the six-decimal form, whose
+/// rounding hides arithmetic noise.
 pub fn format_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
     if value.fract() == 0.0 && value.abs() < 1e15 {
         return format!("{}", value as i64);
     }
-    let rendered = format!("{value:.6}");
+    if value.abs() < 1e-6 {
+        let rendered = format!("{value:.6e}");
+        let (mantissa, exponent) = rendered
+            .split_once('e')
+            .expect("scientific formatting has an exponent");
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
+    }
+    let decimals = if value.abs() < 0.1 {
+        // floor(log10) is between -6 and -2 here, so this is 7..=11 decimals.
+        (5 - value.abs().log10().floor() as i32) as usize
+    } else {
+        6
+    };
+    let rendered = format!("{value:.decimals$}");
     let trimmed = rendered.trim_end_matches('0').trim_end_matches('.');
     trimmed.to_string()
 }
@@ -2671,10 +2694,76 @@ mod tests {
 
     #[test]
     fn numbers_format_without_noise() {
+        // Ordinary results keep their short form: no trailing zeros and a
+        // whole number without a decimal part.
         assert_eq!(format_number(4.0), "4");
         assert_eq!(format_number(2.5), "2.5");
         assert_eq!(format_number(1.0 / 3.0), "0.333333");
+        assert_eq!(format_number(236.5882365), "236.588236");
+        assert_eq!(format_number(30.48), "30.48");
+        assert_eq!(format_number(212.0), "212");
+        assert_eq!(format_number(-40.0), "-40");
+        // Rounding noise below the displayed precision stays hidden.
+        assert_eq!(format_number(0.1 + 0.2), "0.3");
+        // Zero never keeps a sign.
+        assert_eq!(format_number(0.0), "0");
         assert_eq!(format_number(-0.0), "0");
+        // Below one millionth the answer stays non-zero with its leading
+        // digits; one millionth itself still uses the ordinary form.
+        assert_eq!(format_number(1e-6), "0.000001");
+        // Between one millionth and one tenth, six significant digits survive.
+        assert_eq!(format_number(6.213711922373339e-6), "0.00000621371");
+        assert_eq!(format_number(-1.5e-6), "-0.0000015");
+        assert_eq!(format_number(0.0123456789), "0.0123457");
+        assert_eq!(format_number(0.07 + 1e-17), "0.07");
+        assert_eq!(format_number(2.5e-7), "2.5e-7");
+        assert_eq!(format_number(-2.5e-7), "-2.5e-7");
+        assert_eq!(format_number(1e-9), "1e-9");
+        assert_eq!(format_number(9.313225746154785e-10), "9.313226e-10");
+        // Very large values keep the form they had before.
+        assert_eq!(format_number(1e20), "100000000000000000000");
+    }
+
+    #[test]
+    fn tiny_unit_conversions_display_and_copy_a_non_zero_answer() {
+        let index = CommandIndex::new(Vec::new(), &[]);
+        let search = |query| {
+            index.search(SearchInput {
+                query,
+                max_results: 10,
+                providers: EnabledProviders::default(),
+                applications: &[],
+                files: &[],
+                windows: &[],
+                clipboard: &[],
+                features: &[],
+                now: Some(&NOW),
+                ranking: &empty_ranking(),
+                configured_scripts: &[],
+            })
+        };
+
+        // One millionth is the smallest ordinary answer.
+        let conversion = convert_units("1 mm to km").expect("millimetres convert to kilometres");
+        assert_eq!(conversion.converted, 1e-6);
+        let result = search("1 mm to km")
+            .into_iter()
+            .find(|result| result.item.id == "units:convert")
+            .expect("millimetres convert");
+        assert_eq!(result.item.title, "1 mm = 0.000001 km");
+
+        // A result below one millionth must not collapse into zero.
+        let conversion = convert_units("1 mm to mi").expect("millimetres convert to miles");
+        assert!(conversion.converted > 0.0 && conversion.converted < 1e-6);
+        let result = search("1 mm to mi")
+            .into_iter()
+            .find(|result| result.item.id == "units:convert")
+            .expect("millimetres convert to miles");
+        assert_eq!(result.item.title, "1 mm = 6.213712e-7 mi");
+        match &result.item.action {
+            CommandAction::InsertText(copied) => assert_eq!(copied, &result.item.title),
+            other => panic!("conversions copy their answer, got {other:?}"),
+        }
     }
 
     #[test]

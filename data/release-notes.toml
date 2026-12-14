@@ -6,4 +6,8 @@
 
 [[change]]
 feature = "commands.bar"
+text = "Command bar conversions keep the leading digits of small results, and show results smaller than one millionth in exponent notation instead of zero."
+
+[[change]]
+feature = "commands.bar"
 text = "Command bar conversions accept spelled-out unit names, British spellings, two-word units such as fluid ounces, and accented spellings."
