@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::system_monitor::SystemSnapshot;
+use crate::system_monitor::{RefreshOutcome, SystemSnapshot};
 use kestrel_core::{AlertKind, AlertRuleConfiguration, MonitorAlertConfiguration};
 
 /// Recovery distance from an alert threshold.
@@ -14,16 +14,31 @@ pub struct AlertRule {
     pub enabled: bool,
     pub threshold: f64,
     pub sustain_samples: u32,
+    /// The time a breach must last before the alert may fire, as the
+    /// Monitoring page presents the sample count at the refresh interval.
+    /// One sample is the first reading, so its duration is zero.
+    pub sustain: Duration,
     pub cooldown: Duration,
 }
 
 impl AlertRule {
-    pub fn from_configuration(kind: AlertKind, configuration: &AlertRuleConfiguration) -> Self {
+    pub fn from_configuration(
+        kind: AlertKind,
+        configuration: &AlertRuleConfiguration,
+        refresh_interval: Duration,
+    ) -> Self {
         Self {
             kind,
             enabled: configuration.enabled,
             threshold: configuration.threshold,
             sustain_samples: configuration.sustain_samples,
+            // The time from the first breaching regular sample to the Nth, so
+            // regular samples alone raise exactly when they always did, and an
+            // extra power-source sample cannot raise any sooner.
+            sustain: kestrel_core::sustain_duration(
+                configuration.sustain_samples.saturating_sub(1),
+                u64::try_from(refresh_interval.as_millis()).unwrap_or(u64::MAX),
+            ),
             cooldown: Duration::from_secs(configuration.cooldown_seconds),
         }
     }
@@ -36,15 +51,22 @@ pub struct AlertPolicy {
 
 impl Default for AlertPolicy {
     fn default() -> Self {
-        Self::from_configuration(&MonitorAlertConfiguration::default())
+        Self::from_configuration(
+            &MonitorAlertConfiguration::default(),
+            Duration::from_millis(kestrel_core::DEFAULT_MONITOR_REFRESH_INTERVAL_MILLIS),
+        )
     }
 }
 
 impl AlertPolicy {
-    pub fn from_configuration(configuration: &MonitorAlertConfiguration) -> Self {
+    pub fn from_configuration(
+        configuration: &MonitorAlertConfiguration,
+        refresh_interval: Duration,
+    ) -> Self {
         Self {
-            rules: AlertKind::ALL
-                .map(|kind| AlertRule::from_configuration(kind, configuration.rule(kind))),
+            rules: AlertKind::ALL.map(|kind| {
+                AlertRule::from_configuration(kind, configuration.rule(kind), refresh_interval)
+            }),
         }
     }
 
@@ -106,6 +128,9 @@ pub struct AlertSnapshot {
 pub struct AlertEngine {
     policy: AlertPolicy,
     sustain_counters: [u32; 5],
+    /// When the current breach started; the battery rule needs the elapsed
+    /// time, not just the number of samples.
+    breach_started: [Option<Duration>; 5],
     active: [Option<ActiveAlert>; 5],
     last_raised: [Option<Duration>; 5],
     delivery_failures: [Option<AlertDeliveryFailure>; 5],
@@ -116,6 +141,7 @@ impl AlertEngine {
         Self {
             policy,
             sustain_counters: [0; 5],
+            breach_started: [None; 5],
             active: [None, None, None, None, None],
             last_raised: [None; 5],
             delivery_failures: [None, None, None, None, None],
@@ -126,17 +152,49 @@ impl AlertEngine {
         self.policy = policy;
     }
 
+    /// Evaluates every configured rule for a scheduled sample.
     pub fn evaluate(&mut self, snapshot: &SystemSnapshot) -> Vec<AlertEvent> {
+        self.evaluate_kinds(snapshot, &AlertKind::ALL)
+    }
+
+    /// Evaluates only the battery rule for a power-source extra sample. Every
+    /// other rule keeps its sustain counter, breach state, and cooldown, and
+    /// the battery rule must still satisfy its configured elapsed sustain.
+    pub fn evaluate_power_source_change(&mut self, snapshot: &SystemSnapshot) -> Vec<AlertEvent> {
+        self.evaluate_kinds(snapshot, &[AlertKind::Battery])
+    }
+
+    /// Evaluates a monitor sample according to how it was produced: a
+    /// scheduled sample checks every rule, and a power-source extra sample
+    /// checks only the battery.
+    pub fn evaluate_sample(
+        &mut self,
+        outcome: &RefreshOutcome,
+        snapshot: &SystemSnapshot,
+    ) -> Vec<AlertEvent> {
+        match outcome {
+            RefreshOutcome::Updated => self.evaluate(snapshot),
+            RefreshOutcome::PowerSourceChanged => self.evaluate_power_source_change(snapshot),
+            RefreshOutcome::Skipped => Vec::new(),
+        }
+    }
+
+    fn evaluate_kinds(
+        &mut self,
+        snapshot: &SystemSnapshot,
+        kinds: &[AlertKind],
+    ) -> Vec<AlertEvent> {
         let mut events = Vec::new();
-        for kind in AlertKind::ALL {
+        for kind in kinds {
+            let kind = *kind;
             let index = kind_index(kind);
             let rule = &self.policy.rules[index];
             if !rule.enabled {
-                self.sustain_counters[index] = 0;
+                self.reset_breach(index);
                 continue;
             }
             let Some((value, subject)) = observed_value(snapshot, kind) else {
-                self.sustain_counters[index] = 0;
+                self.reset_breach(index);
                 continue;
             };
             let active = self.active[index].is_some();
@@ -151,7 +209,7 @@ impl AlertEngine {
             };
             if recovered {
                 self.active[index] = None;
-                self.sustain_counters[index] = 0;
+                self.reset_breach(index);
                 self.last_raised[index] = None;
                 events.push(AlertEvent::Cleared { kind });
                 continue;
@@ -163,12 +221,24 @@ impl AlertEngine {
                 value <= rule.threshold
             };
             if !crossing {
-                self.sustain_counters[index] = 0;
+                self.reset_breach(index);
                 continue;
             }
 
+            if self.sustain_counters[index] == 0 {
+                self.breach_started[index] = Some(snapshot.observed_at);
+            }
             self.sustain_counters[index] = self.sustain_counters[index].saturating_add(1);
             if self.sustain_counters[index] < rule.sustain_samples {
+                continue;
+            }
+            // A battery breach can be sampled outside the interval, so it must
+            // also last the configured time, not just reach the sample count.
+            if kind == AlertKind::Battery
+                && self.breach_started[index]
+                    .and_then(|started| snapshot.observed_at.checked_sub(started))
+                    .is_none_or(|elapsed| elapsed < rule.sustain)
+            {
                 continue;
             }
             let cooldown_elapsed = self.last_raised[index]
@@ -183,11 +253,16 @@ impl AlertEngine {
                 subject,
             };
             self.active[index] = Some(active_alert.clone());
-            self.sustain_counters[index] = 0;
+            self.reset_breach(index);
             self.last_raised[index] = Some(snapshot.observed_at);
             events.push(AlertEvent::Raised { kind, value });
         }
         events
+    }
+
+    fn reset_breach(&mut self, index: usize) {
+        self.sustain_counters[index] = 0;
+        self.breach_started[index] = None;
     }
 
     pub fn snapshot(&self) -> AlertSnapshot {
@@ -302,11 +377,43 @@ mod tests {
         }
     }
 
-    fn policy(kind: AlertKind, threshold: f64, sustain: u32, cooldown: u64) -> AlertPolicy {
+    fn policy_with_interval(
+        kind: AlertKind,
+        threshold: f64,
+        sustain: u32,
+        cooldown: u64,
+        interval: Duration,
+    ) -> AlertPolicy {
         let mut configuration = MonitorAlertConfiguration::default();
         *configuration.rule_mut(kind) =
             AlertRuleConfiguration::new(true, threshold, sustain, cooldown);
-        AlertPolicy::from_configuration(&configuration)
+        AlertPolicy::from_configuration(&configuration, interval)
+    }
+
+    fn policy(kind: AlertKind, threshold: f64, sustain: u32, cooldown: u64) -> AlertPolicy {
+        policy_with_interval(kind, threshold, sustain, cooldown, Duration::from_secs(1))
+    }
+
+    fn battery_value(at: Duration, status: &str) -> SystemSnapshot {
+        let mut value = SystemSnapshot {
+            observed_at: at,
+            ..snapshot(0)
+        };
+        value.power_supplies.push(PowerSupplySnapshot {
+            name: "battery".into(),
+            kind: Some("Battery".into()),
+            scope: Some("System".into()),
+            capacity_percent: Some(10),
+            status: Some(status.into()),
+            health: None,
+            cycle_count: None,
+            energy_now_microwatt_hours: None,
+            energy_full_microwatt_hours: None,
+            power_microwatts: None,
+            remaining_seconds: None,
+            online: None,
+        });
+        value
     }
 
     #[test]
@@ -346,6 +453,197 @@ mod tests {
         assert!(engine.evaluate(&value).is_empty());
         value.observed_at = Duration::from_secs(11);
         assert_eq!(engine.evaluate(&value).len(), 1);
+    }
+
+    #[test]
+    fn an_extra_battery_sample_waits_for_the_configured_sustain_duration() {
+        let raised = |events: Vec<AlertEvent>| {
+            matches!(
+                events.as_slice(),
+                [AlertEvent::Raised {
+                    kind: AlertKind::Battery,
+                    ..
+                }]
+            )
+        };
+
+        // Regular samples alone raise exactly when they always did: two
+        // samples at a 60 s interval raise on the second one.
+        let mut engine = AlertEngine::new(policy_with_interval(
+            AlertKind::Battery,
+            15.0,
+            2,
+            900,
+            Duration::from_secs(60),
+        ));
+        assert!(
+            engine
+                .evaluate(&battery_value(Duration::ZERO, "Discharging"))
+                .is_empty()
+        );
+        assert!(
+            raised(engine.evaluate(&battery_value(Duration::from_secs(60), "Discharging"))),
+            "the second regular sample raises as before"
+        );
+
+        // Three samples at 60 s span two minutes. An extra sample counts as a
+        // reading but cannot shorten that time.
+        let mut engine = AlertEngine::new(policy_with_interval(
+            AlertKind::Battery,
+            15.0,
+            3,
+            900,
+            Duration::from_secs(60),
+        ));
+        assert!(
+            engine
+                .evaluate(&battery_value(Duration::ZERO, "Discharging"))
+                .is_empty()
+        );
+        assert!(
+            engine
+                .evaluate_power_source_change(&battery_value(
+                    Duration::from_millis(200),
+                    "Discharging"
+                ))
+                .is_empty(),
+            "an extra sample cannot skip the configured sustain"
+        );
+        assert!(
+            engine
+                .evaluate(&battery_value(Duration::from_secs(60), "Discharging"))
+                .is_empty(),
+            "the sample count is met but the configured time has not elapsed"
+        );
+        assert!(
+            raised(engine.evaluate(&battery_value(Duration::from_secs(120), "Discharging"))),
+            "the alert fires once the breach lasts the configured time"
+        );
+    }
+
+    #[test]
+    fn a_power_source_extra_sample_does_not_advance_other_rules() {
+        let mut engine = AlertEngine::new(policy(AlertKind::Cpu, 80.0, 3, 900));
+        let mut value = snapshot(0);
+        value.cpu_usage_percent = Some(90.0);
+        assert!(engine.evaluate(&value).is_empty());
+        value.observed_at = Duration::from_millis(200);
+        assert!(engine.evaluate_power_source_change(&value).is_empty());
+        value.observed_at = Duration::from_secs(1);
+        assert!(
+            engine.evaluate(&value).is_empty(),
+            "the extra sample did not count toward the CPU sustain"
+        );
+        value.observed_at = Duration::from_secs(2);
+        assert!(matches!(
+            engine.evaluate(&value).as_slice(),
+            [AlertEvent::Raised {
+                kind: AlertKind::Cpu,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_single_sample_battery_sustain_raises_on_the_extra_sample() {
+        let mut engine = AlertEngine::new(policy(AlertKind::Battery, 15.0, 1, 900));
+        assert!(matches!(
+            engine
+                .evaluate_power_source_change(&battery_value(Duration::ZERO, "Discharging"))
+                .as_slice(),
+            [AlertEvent::Raised {
+                kind: AlertKind::Battery,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn an_extra_sample_showing_recovery_resets_the_battery_breach() {
+        let mut engine = AlertEngine::new(policy_with_interval(
+            AlertKind::Battery,
+            15.0,
+            2,
+            900,
+            Duration::from_secs(60),
+        ));
+        assert!(
+            engine
+                .evaluate(&battery_value(Duration::ZERO, "Discharging"))
+                .is_empty()
+        );
+        // Plugging in during the breach restarts it.
+        assert!(
+            engine
+                .evaluate_power_source_change(&battery_value(
+                    Duration::from_millis(200),
+                    "Charging"
+                ))
+                .is_empty()
+        );
+        assert!(
+            engine
+                .evaluate(&battery_value(Duration::from_secs(120), "Discharging"))
+                .is_empty(),
+            "the recovery reset the breach instead of letting it complete"
+        );
+        assert!(matches!(
+            engine
+                .evaluate(&battery_value(Duration::from_secs(240), "Discharging"))
+                .as_slice(),
+            [AlertEvent::Raised {
+                kind: AlertKind::Battery,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn an_extra_sample_clears_an_active_battery_alert_after_recovery() {
+        let mut engine = AlertEngine::new(policy(AlertKind::Battery, 15.0, 1, 900));
+        let mut value = battery_value(Duration::ZERO, "Discharging");
+        assert!(matches!(
+            engine.evaluate(&value).as_slice(),
+            [AlertEvent::Raised { .. }]
+        ));
+        value.power_supplies[0].capacity_percent = Some(30);
+        value.observed_at = Duration::from_millis(200);
+        assert!(matches!(
+            engine.evaluate_power_source_change(&value).as_slice(),
+            [AlertEvent::Cleared {
+                kind: AlertKind::Battery
+            }]
+        ));
+    }
+
+    #[test]
+    fn extra_battery_samples_during_cooldown_neither_raise_nor_reset_it() {
+        let mut engine = AlertEngine::new(policy(AlertKind::Battery, 15.0, 1, 900));
+        assert!(matches!(
+            engine
+                .evaluate(&battery_value(Duration::ZERO, "Discharging"))
+                .as_slice(),
+            [AlertEvent::Raised { .. }]
+        ));
+        for at in [Duration::from_millis(200), Duration::from_millis(899_000)] {
+            assert!(
+                engine
+                    .evaluate_power_source_change(&battery_value(at, "Discharging"))
+                    .is_empty()
+            );
+        }
+        assert!(
+            matches!(
+                engine
+                    .evaluate_power_source_change(&battery_value(
+                        Duration::from_millis(900_200),
+                        "Discharging"
+                    ))
+                    .as_slice(),
+                [AlertEvent::Raised { .. }]
+            ),
+            "the cooldown is measured from the raise, not the extra samples"
+        );
     }
 
     #[test]
@@ -461,7 +759,7 @@ mod tests {
         let enabled = policy(AlertKind::Cpu, 80.0, 1, 1);
         let mut configuration = MonitorAlertConfiguration::default();
         *configuration.rule_mut(AlertKind::Cpu) = AlertRuleConfiguration::new(false, 80.0, 1, 1);
-        let disabled = AlertPolicy::from_configuration(&configuration);
+        let disabled = AlertPolicy::from_configuration(&configuration, Duration::from_secs(1));
         let mut engine = AlertEngine::new(enabled.clone());
         let mut value = snapshot(1);
         value.cpu_usage_percent = Some(100.0);
@@ -495,7 +793,10 @@ mod tests {
         for kind in AlertKind::ALL {
             *configuration.rule_mut(kind) = AlertRuleConfiguration::new(true, 1.0, 1, 1);
         }
-        let mut engine = AlertEngine::new(AlertPolicy::from_configuration(&configuration));
+        let mut engine = AlertEngine::new(AlertPolicy::from_configuration(
+            &configuration,
+            Duration::from_secs(1),
+        ));
         let mut value = snapshot(1);
         value.cpu_usage_percent = Some(10.0);
         value.memory = Some(MemorySnapshot {

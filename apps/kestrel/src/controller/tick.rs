@@ -214,7 +214,11 @@ fn run_tick(
                 guard.runtime.recording_view_model()
             });
         (
-            tick.outcome == kestrel_services::system_monitor::RefreshOutcome::Updated,
+            matches!(
+                tick.outcome,
+                kestrel_services::system_monitor::RefreshOutcome::Updated
+                    | kestrel_services::system_monitor::RefreshOutcome::PowerSourceChanged
+            ),
             tick.alerts,
             audio,
             microphone,

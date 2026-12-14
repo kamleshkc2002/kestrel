@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "system.monitor"
+text = "Plugging or unplugging external power updates the battery reading and its tray item at once, without shortening the battery alert's sustained duration."
+
+[[change]]
 feature = "commands.bar"
 text = "Command bar conversions keep the leading digits of small results, and show results smaller than one millionth in exponent notation instead of zero."
 

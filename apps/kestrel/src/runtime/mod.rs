@@ -76,6 +76,7 @@ use kestrel_platform::{
     },
     speed_test::{CurlSpeedTestBackend, FEATURE_ID as SPEED_TEST_ID, SpeedTestProbe},
     system_monitor::{FEATURE_ID as SYSTEM_MONITOR_ID, ProcSysMonitor},
+    upower::UPowerPowerSourceWatch,
     windows::{
         WindowErrorKind, WindowHandle, WindowInfo, WindowProvider, discover_window_provider,
     },
@@ -256,6 +257,8 @@ pub struct ApplicationRuntime {
     window_provider_unavailable: Option<kestrel_platform::windows::WindowProviderUnavailable>,
     last_external_active: Option<WindowHandle>,
     system_monitor: SystemMonitorService<ProcSysMonitor>,
+    /// The OS reports external-power changes; the listener starts with the feature.
+    power_source_events: bool,
     process_inventory: ProcessInventoryService,
     listeners: ListenerService,
     process_limits: kestrel_core::ProcessConfiguration,
@@ -712,6 +715,7 @@ impl ApplicationRuntime {
                 configuration.monitoring.history_samples,
             )
             .expect("the validated monitor configuration is valid"),
+            power_source_events: false,
             process_inventory: ProcessInventoryService::new(ProcessPolicy::from_configuration(
                 configuration.processes,
             )),
@@ -727,6 +731,7 @@ impl ApplicationRuntime {
             screen_tool_settings: configuration.screen_tools.clone(),
             alerts: AlertEngine::new(AlertPolicy::from_configuration(
                 &configuration.monitoring.alerts,
+                Duration::from_millis(configuration.monitoring.refresh_interval_millis),
             )),
             scratchpad_warning: None,
             scratchpad: scratchpad_service,
@@ -831,6 +836,7 @@ impl ApplicationRuntime {
             .expect("the validated monitor configuration is valid");
         self.alerts.set_policy(AlertPolicy::from_configuration(
             &configuration.monitoring.alerts,
+            Duration::from_millis(configuration.monitoring.refresh_interval_millis),
         ));
         self.audio_mixer
             .set_policy(AudioPolicy::from_configuration(&configuration.audio))
@@ -1220,6 +1226,7 @@ impl ApplicationRuntime {
 
     fn reconcile_resources(&mut self) {
         self.reconcile_window_provider();
+        self.reconcile_power_source_watch();
         // Stop services to release claims and join workers.
         if !self.camera_is_running() {
             self.camera.stop();

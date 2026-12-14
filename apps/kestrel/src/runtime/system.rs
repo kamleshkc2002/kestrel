@@ -11,11 +11,40 @@ impl ApplicationRuntime {
             };
         }
         let outcome = self.system_monitor.refresh(observed_at);
-        let alerts = match self.system_monitor.latest() {
-            Some(snapshot) if outcome == RefreshOutcome::Updated => self.alerts.evaluate(snapshot),
-            _ => Vec::new(),
-        };
+        let alerts = self
+            .system_monitor
+            .latest()
+            .map(|snapshot| self.alerts.evaluate_sample(&outcome, snapshot))
+            .unwrap_or_default();
         MonitorTick { outcome, alerts }
+    }
+
+    /// Starts watching the system bus for external-power changes, so a plug or
+    /// unplug takes one extra sample at once. A system that cannot report the
+    /// change keeps interval-based sampling.
+    pub fn enable_power_source_events(&mut self) {
+        self.power_source_events = true;
+        self.reconcile_power_source_watch();
+    }
+
+    /// Attaches the listener while the feature runs and stops it otherwise.
+    pub(super) fn reconcile_power_source_watch(&mut self) {
+        if !self.power_source_events || !self.system_monitor_is_running() {
+            self.system_monitor.stop_power_source_watch();
+            return;
+        }
+        if self.system_monitor.power_source_watch_attached() {
+            return;
+        }
+        match UPowerPowerSourceWatch::new() {
+            Ok(watch) => self
+                .system_monitor
+                .attach_power_source_watch(Box::new(watch)),
+            Err(error) => log::debug!(
+                target: SYSTEM_MONITOR_ID,
+                "power-source change events are unavailable: {error}"
+            ),
+        }
     }
 
     pub fn record_alert_delivery(&mut self, kind: AlertKind, result: Result<(), String>) {
