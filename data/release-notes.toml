@@ -6,6 +6,10 @@
 
 [[change]]
 feature = "audio.mixer"
+text = "A mixer level shows the level the sound server applies, sends exactly the level you type, and moves by a step the device accepts instead of swallowing a change."
+
+[[change]]
+feature = "audio.mixer"
 text = "Changing a volume scales every channel by the same ratio, so a stereo or surround mix keeps its balance without pushing any channel past the configured amplification ceiling."
 
 [[change]]
