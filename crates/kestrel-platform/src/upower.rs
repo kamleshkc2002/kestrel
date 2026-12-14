@@ -1,9 +1,19 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use zbus::{
-    blocking::{Connection, Proxy},
+    MatchRule,
+    blocking::{Connection, MessageIterator, Proxy, connection::Builder as BusConnectionBuilder},
+    message::Type as MessageType,
     zvariant::{OwnedObjectPath, OwnedValue},
 };
+
+use crate::clipboard::ChangeWatchCancel;
 
 const UPOWER_DESTINATION: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
@@ -11,6 +21,7 @@ const UPOWER_INTERFACE: &str = "org.freedesktop.UPower";
 const DEVICE_INTERFACE: &str = "org.freedesktop.UPower.Device";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+const ON_BATTERY_PROPERTY: &str = "OnBattery";
 
 pub const MAX_PERIPHERALS: usize = 16;
 
@@ -141,6 +152,102 @@ pub fn peripheral_from_properties(
         percentage,
         charge,
     })
+}
+
+/// A blocking source of external-power changes.
+pub trait PowerSourceChangeWatch: Send + 'static {
+    /// Runs until cancelled or the bus closes, calling `changed` for each
+    /// power-source change.
+    ///
+    /// Returns `true` when the callback asked to stop and `false` when the
+    /// change stream ended or could not be registered.
+    fn run(&mut self, changed: &mut dyn FnMut() -> bool) -> bool;
+
+    /// Interrupts a blocked [`PowerSourceChangeWatch::run`].
+    fn cancel_handle(&self) -> ChangeWatchCancel;
+}
+
+/// Watches UPower's `OnBattery` property, which changes when external power
+/// is connected or disconnected.
+pub struct UPowerPowerSourceWatch {
+    connection: Connection,
+    shutdown: zbus::Connection,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl UPowerPowerSourceWatch {
+    pub fn new() -> Result<Self, zbus::Error> {
+        let connection = BusConnectionBuilder::system()?.build()?;
+        Ok(Self::from_connection(connection))
+    }
+
+    fn from_connection(connection: Connection) -> Self {
+        let shutdown = connection.inner().clone();
+        Self {
+            connection,
+            shutdown,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl PowerSourceChangeWatch for UPowerPowerSourceWatch {
+    fn run(&mut self, changed: &mut dyn FnMut() -> bool) -> bool {
+        let Ok(rule) = power_source_match_rule() else {
+            return false;
+        };
+        let Ok(messages) = MessageIterator::for_match_rule(rule, &self.connection, Some(16)) else {
+            return false;
+        };
+        for message in messages {
+            let Ok(message) = message else {
+                // Closing the connection to cancel makes the iterator end with
+                // an error too; only an unexpected end is a lost stream.
+                return self.cancelled.load(Ordering::Acquire);
+            };
+            if !power_source_changed(&message) {
+                continue;
+            }
+            if !changed() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cancel_handle(&self) -> ChangeWatchCancel {
+        let shutdown = self.shutdown.clone();
+        let cancelled = Arc::clone(&self.cancelled);
+        ChangeWatchCancel::new(move || {
+            cancelled.store(true, Ordering::Release);
+            let connection = shutdown.clone();
+            let _ = async_io::block_on(connection.close());
+        })
+    }
+}
+
+fn power_source_match_rule() -> Result<MatchRule<'static>, zbus::Error> {
+    Ok(MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(UPOWER_DESTINATION)?
+        .path(UPOWER_PATH)?
+        .interface(PROPERTIES_INTERFACE)?
+        .member("PropertiesChanged")?
+        .build())
+}
+
+/// Whether a property change on the UPower manager carries `OnBattery`.
+fn power_source_changed(message: &zbus::Message) -> bool {
+    let Ok((changed_interface, changed, invalidated)) =
+        message
+            .body()
+            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+    else {
+        return false;
+    };
+    changed_interface == UPOWER_INTERFACE
+        && (changed.contains_key(ON_BATTERY_PROPERTY)
+            || invalidated.iter().any(|name| name == ON_BATTERY_PROPERTY))
 }
 
 /// A cached system-bus reader for UPower peripheral devices.
@@ -303,8 +410,14 @@ fn issue_for_error(error: &zbus::Error) -> PeripheralIssue {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use zbus::zvariant::Str;
+
+    use super::*;
 
     fn properties(
         entries: impl IntoIterator<Item = (&'static str, OwnedValue)>,
@@ -402,5 +515,94 @@ mod tests {
         );
         let mouse = peripheral_from_properties("/mouse", &values).expect("mouse");
         assert!(!format!("{mouse:?}").contains("private-serial-value"));
+    }
+
+    struct FakeUPower {
+        on_battery: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.UPower")]
+    impl FakeUPower {
+        #[zbus(property)]
+        fn on_battery(&self) -> bool {
+            self.on_battery
+        }
+
+        #[zbus(property)]
+        fn set_on_battery(&mut self, value: bool) {
+            self.on_battery = value;
+        }
+    }
+
+    fn fake_upower() -> Option<crate::test_bus::PrivateBus> {
+        crate::test_bus::PrivateBus::start(UPOWER_DESTINATION, |builder| {
+            builder.serve_at(UPOWER_PATH, FakeUPower { on_battery: false })
+        })
+    }
+
+    fn bus_connection(address: &str) -> Connection {
+        BusConnectionBuilder::address(address)
+            .and_then(|builder| builder.build())
+            .expect("connect to the private bus")
+    }
+
+    fn set_on_battery(connection: &Connection, on_battery: bool) {
+        let properties = Proxy::new(
+            connection,
+            UPOWER_DESTINATION,
+            UPOWER_PATH,
+            PROPERTIES_INTERFACE,
+        )
+        .expect("properties proxy");
+        let result: Result<(), zbus::Error> = properties.call(
+            "Set",
+            &(
+                UPOWER_INTERFACE,
+                ON_BATTERY_PROPERTY,
+                OwnedValue::from(on_battery),
+            ),
+        );
+        result.expect("set OnBattery");
+    }
+
+    #[test]
+    fn on_battery_changes_reach_the_watch_and_cancelling_ends_it() {
+        let Some(bus) = fake_upower() else {
+            return;
+        };
+        let client = bus_connection(&bus.address);
+        let mut watch = UPowerPowerSourceWatch::from_connection(bus_connection(&bus.address));
+        let cancel = watch.cancel_handle();
+        let changes = Arc::new(AtomicUsize::new(0));
+        let worker_changes = Arc::clone(&changes);
+        let worker = std::thread::Builder::new()
+            .name("kestrel-test-power-source".to_owned())
+            .spawn(move || {
+                watch.run(&mut || {
+                    worker_changes.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            })
+            .expect("the watch thread starts");
+
+        // The match rule registers asynchronously, so keep toggling until one
+        // of the signals arrives.
+        let mut on_battery = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while changes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no power-source change reached the watch"
+            );
+            on_battery = !on_battery;
+            set_on_battery(&client, on_battery);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(changes.load(Ordering::SeqCst) > 0);
+        cancel.cancel();
+        worker
+            .join()
+            .expect("a cancelled watch thread exits and drops its subscription");
     }
 }

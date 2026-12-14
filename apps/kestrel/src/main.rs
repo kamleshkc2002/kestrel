@@ -238,6 +238,7 @@ fn main() -> glib::ExitCode {
     .expect("built-in features have valid IDs");
     runtime.set_command_sender(commands.clone());
     runtime.start();
+    runtime.enable_power_source_events();
     runtime
         .refresh_capabilities()
         .expect("built-in capability probes are internally consistent");

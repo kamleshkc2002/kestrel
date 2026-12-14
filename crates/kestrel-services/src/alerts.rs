@@ -349,6 +349,49 @@ mod tests {
     }
 
     #[test]
+    fn an_extra_power_source_sample_neither_bypasses_sustain_nor_resets_cooldown() {
+        let mut engine = AlertEngine::new(policy(AlertKind::Battery, 15.0, 2, 900));
+        let mut value = snapshot(0);
+        value.power_supplies.push(PowerSupplySnapshot {
+            name: "battery".into(),
+            kind: Some("Battery".into()),
+            scope: Some("System".into()),
+            capacity_percent: Some(10),
+            status: Some("Discharging".into()),
+            health: None,
+            cycle_count: None,
+            energy_now_microwatt_hours: None,
+            energy_full_microwatt_hours: None,
+            power_microwatts: None,
+            remaining_seconds: None,
+            online: None,
+        });
+        // A power-source change adds this second sample inside the interval.
+        assert!(
+            engine.evaluate(&value).is_empty(),
+            "one sample is still below the sustained requirement"
+        );
+        value.observed_at = Duration::from_millis(200);
+        assert!(
+            matches!(
+                engine.evaluate(&value).as_slice(),
+                [AlertEvent::Raised {
+                    kind: AlertKind::Battery,
+                    ..
+                }]
+            ),
+            "the extra sample completes the sustained requirement"
+        );
+        // Further extra samples during cooldown neither raise nor reset it.
+        value.observed_at = Duration::from_secs(1);
+        assert!(engine.evaluate(&value).is_empty());
+        value.observed_at = Duration::from_millis(899_000);
+        assert!(engine.evaluate(&value).is_empty());
+        value.observed_at = Duration::from_millis(900_200);
+        assert_eq!(engine.evaluate(&value).len(), 1);
+    }
+
+    #[test]
     fn recovery_past_hysteresis_clears_and_rearms() {
         let mut engine = AlertEngine::new(policy(AlertKind::Cpu, 80.0, 1, 900));
         let mut value = snapshot(1);
