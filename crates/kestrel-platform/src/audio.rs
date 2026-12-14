@@ -265,22 +265,25 @@ impl Error for AudioError {}
 /// PulseAudio operations for the audio service.
 pub trait AudioBackend {
     fn discover(&mut self) -> Result<AudioDiscovery, AudioError>;
-    /// Sets a stream's level, within the effective amplification ceiling.
+    /// Sets a stream's level, within the effective amplification ceiling, and
+    /// returns the level the server reports after the write, which a device
+    /// may round to one of its own steps.
     fn set_stream_volume(
         &mut self,
         stream_id: u32,
         volume_percent: u8,
         ceiling_percent: u8,
-    ) -> Result<(), AudioError>;
+    ) -> Result<u8, AudioError>;
     fn set_stream_mute(&mut self, stream_id: u32, muted: bool) -> Result<(), AudioError>;
     fn move_stream(&mut self, stream_id: u32, output_id: u32) -> Result<(), AudioError>;
-    /// Sets output volume, within the effective amplification ceiling.
+    /// Sets output volume, subject to the effective boost ceiling, and returns
+    /// the level the server reports after the write.
     fn set_output_volume(
         &mut self,
         output_id: u32,
         volume_percent: u8,
         ceiling_percent: u8,
-    ) -> Result<(), AudioError>;
+    ) -> Result<u8, AudioError>;
     fn set_output_mute(&mut self, output_id: u32, muted: bool) -> Result<(), AudioError>;
     /// Sets the named output as the server-wide default.
     fn set_default_output(&mut self, output_name: &str) -> Result<(), AudioError>;
@@ -331,13 +334,13 @@ impl AudioBackend for PulseAudioBackend {
     fn set_stream_volume(
         &mut self,
         stream_id: u32,
-        volume_percent: u8,
+        requested: u8,
         ceiling_percent: u8,
-    ) -> Result<(), AudioError> {
-        Self::check_volume_bound(volume_percent, ceiling_percent)?;
+    ) -> Result<u8, AudioError> {
+        Self::check_volume_bound(requested, ceiling_percent)?;
         let mut session = PulseSession::connect()?;
         let current = session.channel_volumes(ChannelTarget::Stream(stream_id))?;
-        let volumes = scale_channel_volumes(&current, volume_percent, ceiling_percent);
+        let volumes = scale_channel_volumes(&current, requested, ceiling_percent);
 
         let succeeded = Rc::new(Cell::new(None));
         let result = Rc::clone(&succeeded);
@@ -349,7 +352,10 @@ impl AudioBackend for PulseAudioBackend {
         session.drive_operation(&operation)?;
         accepted(succeeded.get(), || {
             format!("PulseAudio rejected volume for stream {stream_id}")
-        })
+        })?;
+        let reported = session.channel_volumes(ChannelTarget::Stream(stream_id))?;
+        let applied = volume_percent(reported.avg());
+        Ok(applied)
     }
 
     fn set_stream_mute(&mut self, stream_id: u32, muted: bool) -> Result<(), AudioError> {
@@ -385,13 +391,13 @@ impl AudioBackend for PulseAudioBackend {
     fn set_output_volume(
         &mut self,
         output_id: u32,
-        volume_percent: u8,
+        requested: u8,
         ceiling_percent: u8,
-    ) -> Result<(), AudioError> {
-        Self::check_volume_bound(volume_percent, ceiling_percent)?;
+    ) -> Result<u8, AudioError> {
+        Self::check_volume_bound(requested, ceiling_percent)?;
         let mut session = PulseSession::connect()?;
         let current = session.channel_volumes(ChannelTarget::Output(output_id))?;
-        let volumes = scale_channel_volumes(&current, volume_percent, ceiling_percent);
+        let volumes = scale_channel_volumes(&current, requested, ceiling_percent);
 
         let succeeded = Rc::new(Cell::new(None));
         let result = Rc::clone(&succeeded);
@@ -403,7 +409,10 @@ impl AudioBackend for PulseAudioBackend {
         session.drive_operation(&operation)?;
         accepted(succeeded.get(), || {
             format!("PulseAudio rejected volume for output {output_id}")
-        })
+        })?;
+        let reported = session.channel_volumes(ChannelTarget::Output(output_id))?;
+        let applied = volume_percent(reported.avg());
+        Ok(applied)
     }
 
     fn set_output_mute(&mut self, output_id: u32, muted: bool) -> Result<(), AudioError> {

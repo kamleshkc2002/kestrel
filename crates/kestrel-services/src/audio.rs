@@ -1,6 +1,9 @@
 //! Runtime-agnostic policy and state for the PulseAudio-compatible mixer.
 
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use kestrel_core::{
     AudioConfiguration, AudioDisconnectPolicy, AudioOutputSwitch, CapabilityReport,
@@ -169,6 +172,108 @@ pub fn eligible_ports(ports: &[OutputPort]) -> Vec<&OutputPort> {
         .collect()
 }
 
+/// How many probes one command may make after a device swallows the exact
+/// request.
+const STEP_PROBES: u8 = 6;
+
+/// The furthest one command widens a swallowed change from the level it
+/// started at. A device step is normally a few points, so 20 points reaches
+/// the next level of devices that round to 10 or 20 while a slow-reporting or
+/// misbehaving device can never jump more than a fifth of the scale.
+const MAX_PROBE_DISTANCE_PERCENT: u8 = 20;
+
+/// The next larger probe toward the same direction, doubling the change so
+/// far but never widening past [`MAX_PROBE_DISTANCE_PERCENT`] from `previous`
+/// nor past the ceiling or below zero. `None` once no further level is
+/// reachable.
+fn next_probe_target(previous: u8, target: u8, ceiling: u8) -> Option<u8> {
+    let ceiling = ceiling.min(MAX_VOLUME_PERCENT);
+    let doubled = target.abs_diff(previous).saturating_mul(2);
+    let next = if target > previous {
+        previous
+            .saturating_add(doubled)
+            .min(previous.saturating_add(MAX_PROBE_DISTANCE_PERCENT))
+            .min(ceiling.max(previous))
+    } else {
+        previous
+            .saturating_sub(doubled)
+            .max(previous.saturating_sub(MAX_PROBE_DISTANCE_PERCENT))
+    };
+    (next != previous && next != target).then_some(next)
+}
+
+/// The nearest level toward `requested` that a learned step implies, so a
+/// swallowed change retries at a level the device is known to represent. The
+/// retry never widens past the probe cap, the ceiling, or zero.
+fn stepped_target(previous: u8, requested: u8, step: u8, ceiling: u8) -> u8 {
+    if requested == previous {
+        return requested;
+    }
+    let ceiling = ceiling.min(MAX_VOLUME_PERCENT);
+    let step = step.clamp(1, MAX_PROBE_DISTANCE_PERCENT);
+    let delta =
+        (requested.abs_diff(previous).div_ceil(step) * step).min(MAX_PROBE_DISTANCE_PERCENT);
+    if requested > previous {
+        previous.saturating_add(delta).min(ceiling.max(previous))
+    } else {
+        previous.saturating_sub(delta)
+    }
+}
+
+/// Writes one level change: the exact request first, then, only when the
+/// device reports no movement, one retry at the level a learned step implies
+/// or a doubling probe when no step is known. Every retry stays within
+/// [`MAX_PROBE_DISTANCE_PERCENT`] of `previous` and within the ceiling.
+///
+/// Returns the level the server reports and, when a retry moved it, the
+/// change the device actually applied.
+fn write_level<B: AudioBackend>(
+    backend: &mut B,
+    previous: Option<u8>,
+    requested: u8,
+    step: Option<u8>,
+    ceiling: u8,
+    mut write: impl FnMut(&mut B, u8) -> Result<u8, AudioError>,
+) -> Result<(u8, Option<u8>), AudioError> {
+    let mut reported = write(backend, requested)?;
+    let Some(previous) = previous else {
+        return Ok((reported, None));
+    };
+    if reported != previous || requested == previous {
+        return Ok((reported, None));
+    }
+
+    let ceiling = ceiling.min(MAX_VOLUME_PERCENT);
+    // The exact request was swallowed, so only now widen it.
+    let mut candidate = match step {
+        Some(step) => stepped_target(previous, requested, step, ceiling),
+        None => requested,
+    };
+    if candidate == previous {
+        return Ok((reported, None));
+    }
+    if candidate == requested {
+        candidate = match next_probe_target(previous, requested, ceiling) {
+            Some(next) => next,
+            None => return Ok((reported, None)),
+        };
+    }
+
+    let mut probes = 0;
+    while probes < STEP_PROBES {
+        probes += 1;
+        reported = write(backend, candidate)?;
+        if reported != previous {
+            return Ok((reported, Some(reported.abs_diff(previous))));
+        }
+        match next_probe_target(previous, candidate, ceiling) {
+            Some(next) if next != requested => candidate = next,
+            _ => break,
+        }
+    }
+    Ok((reported, None))
+}
+
 /// The port after the active one in server order, wrapping around.
 fn next_output_port<'a>(ports: &'a [OutputPort], active: Option<&str>) -> Option<&'a OutputPort> {
     let eligible = eligible_ports(ports);
@@ -321,6 +426,10 @@ pub struct AudioMixerService<B> {
     /// raising the level unmutes only these.
     zero_muted_streams: BTreeSet<u32>,
     zero_muted_outputs: BTreeSet<u32>,
+    /// The smallest change each stream and output proved the server applies,
+    /// so a step below a device's own rounding still moves the level.
+    stream_steps: BTreeMap<u32, u8>,
+    output_steps: BTreeMap<u32, u8>,
 }
 
 impl<B: AudioBackend> AudioMixerService<B> {
@@ -350,6 +459,8 @@ impl<B: AudioBackend> AudioMixerService<B> {
             ),
             zero_muted_streams: BTreeSet::new(),
             zero_muted_outputs: BTreeSet::new(),
+            stream_steps: BTreeMap::new(),
+            output_steps: BTreeMap::new(),
         })
     }
 
@@ -459,6 +570,11 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 .iter()
                 .any(|output| output.id == *id && output.muted)
         });
+        // A device that left ends what Kestrel learned about its step.
+        self.stream_steps
+            .retain(|id, _| discovery.streams.iter().any(|stream| stream.id == *id));
+        self.output_steps
+            .retain(|id, _| discovery.outputs.iter().any(|output| output.id == *id));
         self.latest = self.present(&discovery);
         self.discovered = Some(discovery);
         Ok(&self.latest)
@@ -482,15 +598,13 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 volume_percent,
             } => {
                 let muted = self.stream(stream_id).is_ok_and(|stream| stream.muted);
-                self.backend
-                    .set_stream_volume(stream_id, volume_percent, self.policy.boost_percent)
-                    .map_err(AudioCommandError::Backend)?;
-                if volume_percent == 0 && !muted {
+                let reported = self.set_stream_level(stream_id, volume_percent)?;
+                if reported == 0 && !muted {
                     self.backend
                         .set_stream_mute(stream_id, true)
                         .map_err(AudioCommandError::Backend)?;
                     self.zero_muted_streams.insert(stream_id);
-                } else if volume_percent > 0 && self.zero_muted_streams.remove(&stream_id) {
+                } else if reported > 0 && self.zero_muted_streams.remove(&stream_id) {
                     self.backend
                         .set_stream_mute(stream_id, false)
                         .map_err(AudioCommandError::Backend)?;
@@ -515,15 +629,13 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 volume_percent,
             } => {
                 let muted = self.output(output_id).is_ok_and(|output| output.muted);
-                self.backend
-                    .set_output_volume(output_id, volume_percent, self.policy.boost_percent)
-                    .map_err(AudioCommandError::Backend)?;
-                if volume_percent == 0 && !muted {
+                let reported = self.set_output_level(output_id, volume_percent)?;
+                if reported == 0 && !muted {
                     self.backend
                         .set_output_mute(output_id, true)
                         .map_err(AudioCommandError::Backend)?;
                     self.zero_muted_outputs.insert(output_id);
-                } else if volume_percent > 0 && self.zero_muted_outputs.remove(&output_id) {
+                } else if reported > 0 && self.zero_muted_outputs.remove(&output_id) {
                     self.backend
                         .set_output_mute(output_id, false)
                         .map_err(AudioCommandError::Backend)?;
@@ -692,12 +804,67 @@ impl<B: AudioBackend> AudioMixerService<B> {
                     self.policy.disconnect_volume_percent,
                     self.policy.boost_percent,
                 ) {
-                    Ok(()) => outcome.volume_resets += 1,
+                    Ok(_) => outcome.volume_resets += 1,
                     Err(_) => outcome.failures += 1,
                 }
             }
         }
         outcome
+    }
+
+    /// Writes a stream level and returns the level the server reports, while
+    /// remembering the change the device proved it applies.
+    fn set_stream_level(
+        &mut self,
+        stream_id: u32,
+        volume_percent: u8,
+    ) -> Result<u8, AudioCommandError> {
+        let previous = self
+            .stream(stream_id)
+            .ok()
+            .and_then(|stream| stream.volume_percent);
+        let step = self.stream_steps.get(&stream_id).copied();
+        let ceiling = self.policy.boost_percent;
+        let (reported, learned) = write_level(
+            &mut self.backend,
+            previous,
+            volume_percent,
+            step,
+            ceiling,
+            |backend, target| backend.set_stream_volume(stream_id, target, ceiling),
+        )
+        .map_err(AudioCommandError::Backend)?;
+        if let Some(learned) = learned {
+            self.stream_steps.insert(stream_id, learned);
+        }
+        Ok(reported)
+    }
+
+    /// The output counterpart of [`Self::set_stream_level`].
+    fn set_output_level(
+        &mut self,
+        output_id: u32,
+        volume_percent: u8,
+    ) -> Result<u8, AudioCommandError> {
+        let previous = self
+            .output(output_id)
+            .ok()
+            .map(|output| output.volume_percent);
+        let step = self.output_steps.get(&output_id).copied();
+        let ceiling = self.policy.boost_percent;
+        let (reported, learned) = write_level(
+            &mut self.backend,
+            previous,
+            volume_percent,
+            step,
+            ceiling,
+            |backend, target| backend.set_output_volume(output_id, target, ceiling),
+        )
+        .map_err(AudioCommandError::Backend)?;
+        if let Some(learned) = learned {
+            self.output_steps.insert(output_id, learned);
+        }
+        Ok(reported)
     }
 
     fn validate(&self, command: &AudioCommand) -> Result<(), AudioCommandError> {
@@ -853,7 +1020,8 @@ mod tests {
 
     use super::{
         AudioAvailability, AudioCommand, AudioCommandError, AudioCycleDirection, AudioMixerService,
-        AudioPolicy, AudioPolicyError, MAX_VOLUME_PERCENT, next_output_port,
+        AudioPolicy, AudioPolicyError, MAX_VOLUME_PERCENT, next_output_port, next_probe_target,
+        stepped_target, write_level,
     };
 
     #[derive(Default)]
@@ -899,12 +1067,12 @@ mod tests {
             stream_id: u32,
             volume_percent: u8,
             _ceiling_percent: u8,
-        ) -> Result<(), AudioError> {
+        ) -> Result<u8, AudioError> {
             self.log
                 .borrow_mut()
                 .volume_calls
                 .push((stream_id, volume_percent));
-            self.mutation_error.clone().map_or(Ok(()), Err)
+            self.mutation_error.clone().map_or(Ok(volume_percent), Err)
         }
 
         fn set_stream_mute(&mut self, stream_id: u32, muted: bool) -> Result<(), AudioError> {
@@ -925,12 +1093,12 @@ mod tests {
             output_id: u32,
             volume_percent: u8,
             _ceiling_percent: u8,
-        ) -> Result<(), AudioError> {
+        ) -> Result<u8, AudioError> {
             self.log
                 .borrow_mut()
                 .output_volume_calls
                 .push((output_id, volume_percent));
-            self.mutation_error.clone().map_or(Ok(()), Err)
+            self.mutation_error.clone().map_or(Ok(volume_percent), Err)
         }
 
         fn set_output_mute(&mut self, output_id: u32, muted: bool) -> Result<(), AudioError> {
@@ -955,6 +1123,158 @@ mod tests {
                 .port_calls
                 .push((output_id, port_name.to_owned()));
             self.mutation_error.clone().map_or(Ok(()), Err)
+        }
+    }
+
+    /// A device that only accepts levels in 5% steps and reports the level it
+    /// actually applied.
+    struct RoundingBackend {
+        streams: Vec<PlaybackStream>,
+        outputs: Vec<OutputDevice>,
+        log: Rc<RefCell<FakeLog>>,
+        failure: Option<AudioError>,
+        /// A device that reports the level it already had for every write.
+        stuck: bool,
+    }
+
+    impl RoundingBackend {
+        fn new(stream_volume: u8, output_volume: u8) -> (Self, Rc<RefCell<FakeLog>>) {
+            let log = Rc::new(RefCell::new(FakeLog::default()));
+            (
+                Self {
+                    streams: vec![stream(7, 3, stream_volume)],
+                    outputs: vec![output(3, true, output_volume)],
+                    log: Rc::clone(&log),
+                    failure: None,
+                    stuck: false,
+                },
+                log,
+            )
+        }
+
+        /// A device that never moves, however large the write.
+        fn never_moves(stream_volume: u8, output_volume: u8) -> (Self, Rc<RefCell<FakeLog>>) {
+            let (mut backend, log) = Self::new(stream_volume, output_volume);
+            backend.stuck = true;
+            (backend, log)
+        }
+
+        /// Rounds to the nearest multiple of the device's 5% step.
+        fn quantise(percent: u8) -> u8 {
+            (percent + 2) / 5 * 5
+        }
+    }
+
+    impl AudioBackend for RoundingBackend {
+        fn discover(&mut self) -> Result<AudioDiscovery, AudioError> {
+            discovery(self.outputs.clone(), self.streams.clone())
+        }
+
+        fn set_stream_volume(
+            &mut self,
+            stream_id: u32,
+            volume_percent: u8,
+            _ceiling_percent: u8,
+        ) -> Result<u8, AudioError> {
+            self.log
+                .borrow_mut()
+                .volume_calls
+                .push((stream_id, volume_percent));
+            if let Some(error) = self.failure.clone() {
+                return Err(error);
+            }
+            let applied = Self::quantise(volume_percent);
+            let stream = self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.id == stream_id)
+                .ok_or_else(|| AudioError {
+                    kind: AudioErrorKind::Rejected,
+                    message: format!("stream {stream_id} is gone"),
+                })?;
+            if self.stuck {
+                return Ok(stream.volume_percent.unwrap_or(0));
+            }
+            stream.volume_percent = Some(applied);
+            Ok(applied)
+        }
+
+        fn set_stream_mute(&mut self, stream_id: u32, muted: bool) -> Result<(), AudioError> {
+            self.log.borrow_mut().mute_calls.push((stream_id, muted));
+            if let Some(stream) = self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.id == stream_id)
+            {
+                stream.muted = muted;
+            }
+            Ok(())
+        }
+
+        fn move_stream(&mut self, stream_id: u32, output_id: u32) -> Result<(), AudioError> {
+            if let Some(stream) = self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.id == stream_id)
+            {
+                stream.output_id = output_id;
+            }
+            Ok(())
+        }
+
+        fn set_output_volume(
+            &mut self,
+            output_id: u32,
+            volume_percent: u8,
+            _ceiling_percent: u8,
+        ) -> Result<u8, AudioError> {
+            self.log
+                .borrow_mut()
+                .output_volume_calls
+                .push((output_id, volume_percent));
+            if let Some(error) = self.failure.clone() {
+                return Err(error);
+            }
+            let applied = Self::quantise(volume_percent);
+            let output = self
+                .outputs
+                .iter_mut()
+                .find(|output| output.id == output_id)
+                .ok_or_else(|| AudioError {
+                    kind: AudioErrorKind::Rejected,
+                    message: format!("output {output_id} is gone"),
+                })?;
+            if self.stuck {
+                return Ok(output.volume_percent);
+            }
+            output.volume_percent = applied;
+            Ok(applied)
+        }
+
+        fn set_output_mute(&mut self, output_id: u32, muted: bool) -> Result<(), AudioError> {
+            self.log
+                .borrow_mut()
+                .output_mute_calls
+                .push((output_id, muted));
+            if let Some(output) = self
+                .outputs
+                .iter_mut()
+                .find(|output| output.id == output_id)
+            {
+                output.muted = muted;
+            }
+            Ok(())
+        }
+
+        fn set_default_output(&mut self, output_name: &str) -> Result<(), AudioError> {
+            for output in &mut self.outputs {
+                output.is_default = output.name == output_name;
+            }
+            Ok(())
+        }
+
+        fn set_output_port(&mut self, _output_id: u32, _port_name: &str) -> Result<(), AudioError> {
+            Ok(())
         }
     }
 
@@ -1363,6 +1683,310 @@ mod tests {
 
         assert_eq!(log.borrow().output_volume_calls, vec![(3, 120)]);
         assert_eq!(log.borrow().output_mute_calls, vec![(3, true)]);
+    }
+
+    #[test]
+    fn a_step_request_shows_the_level_the_server_applies() {
+        let (backend, log) = RoundingBackend::new(50, 50);
+        let mut service = AudioMixerService::new(backend);
+        service.refresh().expect("initial discovery");
+
+        let snapshot = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 53,
+            })
+            .expect("the level write succeeds");
+
+        assert_eq!(log.borrow().volume_calls, vec![(7, 53)]);
+        assert_eq!(
+            snapshot.streams[0].volume_percent,
+            Some(55),
+            "the shown level is the server's, not the request"
+        );
+        assert_eq!(
+            snapshot.outputs[0].volume_percent, 50,
+            "only the selected stream changes"
+        );
+    }
+
+    #[test]
+    fn repeated_output_steps_keep_moving_in_both_directions() {
+        let (backend, log) = RoundingBackend::new(50, 50);
+        let mut service = AudioMixerService::new(backend);
+        service.refresh().expect("initial discovery");
+
+        let mut up = Vec::new();
+        for _ in 0..4 {
+            let current = service.latest().outputs[0].volume_percent;
+            let snapshot = service
+                .execute(AudioCommand::SetOutputVolume {
+                    output_id: 3,
+                    volume_percent: current + 1,
+                })
+                .expect("the level write succeeds");
+            up.push(snapshot.outputs[0].volume_percent);
+        }
+        assert_eq!(up, vec![55, 60, 65, 70]);
+
+        let mut down = Vec::new();
+        for _ in 0..4 {
+            let current = service.latest().outputs[0].volume_percent;
+            let snapshot = service
+                .execute(AudioCommand::SetOutputVolume {
+                    output_id: 3,
+                    volume_percent: current - 1,
+                })
+                .expect("the level write succeeds");
+            down.push(snapshot.outputs[0].volume_percent);
+        }
+        assert_eq!(down, vec![65, 60, 55, 50]);
+
+        assert_eq!(
+            service.latest().streams[0].volume_percent,
+            Some(50),
+            "the output steps leave the stream alone"
+        );
+        assert!(
+            log.borrow().output_volume_calls.len() > 8,
+            "the swallowed steps probe larger levels before moving"
+        );
+    }
+
+    #[test]
+    fn failed_and_timed_out_level_writes_keep_the_previous_level() {
+        for kind in [AudioErrorKind::Rejected, AudioErrorKind::TimedOut] {
+            let (mut backend, _log) = RoundingBackend::new(60, 60);
+            let error = AudioError {
+                kind,
+                message: "the volume write did not complete".to_string(),
+            };
+            backend.failure = Some(error.clone());
+            let mut service = AudioMixerService::new(backend);
+            service.refresh().expect("initial discovery");
+
+            let failure = service
+                .execute(AudioCommand::SetOutputVolume {
+                    output_id: 3,
+                    volume_percent: 80,
+                })
+                .expect_err("the write fails");
+
+            assert_eq!(failure.error, AudioCommandError::Backend(error));
+            assert_eq!(
+                failure.snapshot.outputs[0].volume_percent, 60,
+                "{kind:?} leaves the previous level shown"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_targets_double_but_stay_within_the_distance_cap() {
+        assert_eq!(next_probe_target(50, 51, 130), Some(52));
+        assert_eq!(
+            next_probe_target(50, 66, 130),
+            Some(70),
+            "the cap bounds the doubling"
+        );
+        assert_eq!(
+            next_probe_target(50, 70, 130),
+            None,
+            "the cap stops probing"
+        );
+        assert_eq!(next_probe_target(140, 141, 150), Some(142));
+        assert_eq!(
+            next_probe_target(148, 149, 150),
+            Some(150),
+            "the ceiling bounds it"
+        );
+        assert_eq!(next_probe_target(148, 150, 150), None);
+        assert_eq!(next_probe_target(5, 4, 130), Some(3));
+        assert_eq!(next_probe_target(2, 1, 130), Some(0), "zero is the floor");
+        assert_eq!(next_probe_target(2, 0, 130), None);
+    }
+
+    #[test]
+    fn step_targets_widen_to_a_learned_step_and_stay_in_range() {
+        assert_eq!(stepped_target(50, 51, 5, 130), 55, "a step is widened");
+        assert_eq!(stepped_target(50, 48, 5, 130), 45, "downwards too");
+        assert_eq!(stepped_target(50, 54, 5, 130), 55, "aligned stays");
+        assert_eq!(stepped_target(3, 1, 5, 130), 0, "zero is the floor");
+        assert_eq!(stepped_target(126, 128, 5, 130), 130, "ceiling bounds it");
+        assert_eq!(stepped_target(50, 90, 5, 150), 70, "the cap bounds it");
+        assert_eq!(stepped_target(50, 50, 5, 130), 50, "no change requested");
+    }
+
+    #[test]
+    fn a_device_that_never_moves_stays_within_the_probe_cap_and_ceiling() {
+        for (previous, request, ceiling, widened) in [
+            (50u8, 51u8, 130u8, true),
+            (50, 49, 130, true),
+            (140, 141, 150, true),
+            (5, 4, 130, true),
+            (99, 100, 100, false),
+        ] {
+            let (backend, log) = RoundingBackend::never_moves(previous, previous);
+            let mut service = AudioMixerService::with_policy(
+                backend,
+                AudioPolicy::default().with_boost_percent(ceiling),
+            )
+            .expect("the policy is valid");
+            service.refresh().expect("initial discovery");
+
+            let snapshot = service
+                .execute(AudioCommand::SetOutputVolume {
+                    output_id: 3,
+                    volume_percent: request,
+                })
+                .expect("the level write succeeds");
+
+            assert_eq!(
+                snapshot.outputs[0].volume_percent, previous,
+                "a device that never moves keeps its level"
+            );
+            let calls = log.borrow().output_volume_calls.clone();
+            assert_eq!(
+                calls.first(),
+                Some(&(3, request)),
+                "the exact request goes out first"
+            );
+            assert_eq!(
+                calls.len() > 1,
+                widened,
+                "only a swallowing device is probed"
+            );
+            for (_, level) in calls {
+                assert!(
+                    level.abs_diff(previous) <= 20,
+                    "{level}% is within the probe cap of {previous}%"
+                );
+                assert!(
+                    level <= ceiling,
+                    "{level}% is within the {ceiling}% ceiling"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_level_is_sent_exactly_before_any_retry() {
+        let (backend, log) = RoundingBackend::new(50, 50);
+        let mut service = AudioMixerService::new(backend);
+        service.refresh().expect("initial discovery");
+
+        // A swallowed single step on the output teaches the device's own 5% step.
+        service
+            .execute(AudioCommand::SetOutputVolume {
+                output_id: 3,
+                volume_percent: 51,
+            })
+            .expect("the level write succeeds");
+        assert_eq!(
+            service.latest().streams[0].volume_percent,
+            Some(50),
+            "the stream keeps its level while the output learns the step"
+        );
+
+        let before = log.borrow().volume_calls.len();
+        let snapshot = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 56,
+            })
+            .expect("the level write succeeds");
+
+        assert_eq!(
+            &log.borrow().volume_calls[before..],
+            &[(7, 56)],
+            "the typed level goes out exactly once"
+        );
+        assert_eq!(
+            snapshot.streams[0].volume_percent,
+            Some(55),
+            "the device's own rounding shows"
+        );
+    }
+
+    #[test]
+    fn a_swallowed_step_retries_with_the_learned_step_in_both_directions() {
+        let (backend, log) = RoundingBackend::new(50, 50);
+        let mut service = AudioMixerService::new(backend);
+        service.refresh().expect("initial discovery");
+        service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 51,
+            })
+            .expect("the level write succeeds");
+        assert_eq!(service.latest().streams[0].volume_percent, Some(55));
+
+        let before = log.borrow().volume_calls.len();
+        let up = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 56,
+            })
+            .expect("the level write succeeds");
+        assert_eq!(
+            &log.borrow().volume_calls[before..],
+            &[(7, 56), (7, 60)],
+            "the swallowed step retries one learned step up"
+        );
+        assert_eq!(up.streams[0].volume_percent, Some(60));
+
+        let before = log.borrow().volume_calls.len();
+        let down = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 59,
+            })
+            .expect("the level write succeeds");
+        assert_eq!(
+            &log.borrow().volume_calls[before..],
+            &[(7, 59), (7, 55)],
+            "the swallowed step retries one learned step down"
+        );
+        assert_eq!(down.streams[0].volume_percent, Some(55));
+
+        let before = log.borrow().volume_calls.len();
+        let same = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 55,
+            })
+            .expect("the level write succeeds");
+        assert_eq!(
+            &log.borrow().volume_calls[before..],
+            &[(7, 55)],
+            "a level equal to the current one sends nothing extra"
+        );
+        assert_eq!(same.streams[0].volume_percent, Some(55));
+    }
+
+    #[test]
+    fn a_moved_probe_learns_the_change_the_device_applied() {
+        let (mut backend, _log) = RoundingBackend::new(50, 50);
+        let mut targets = Vec::new();
+        let mut writes = 0;
+        let (reported, learned) =
+            write_level(&mut backend, Some(50), 52, None, 130, |_backend, target| {
+                targets.push(target);
+                writes += 1;
+                Ok(if writes == 1 { 50 } else { 55 })
+            })
+            .expect("the writes succeed");
+
+        assert_eq!(
+            targets,
+            vec![52, 54],
+            "the exact request is probed once it is swallowed"
+        );
+        assert_eq!(reported, 55);
+        assert_eq!(
+            learned,
+            Some(5),
+            "the applied change is learned, not the requested widening"
+        );
     }
 
     fn muted_stream(id: u32, output_id: u32, volume_percent: u8) -> PlaybackStream {
