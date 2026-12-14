@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "audio.mixer"
+text = "Changing a volume scales every channel by the same ratio, so a stereo or surround mix keeps its balance without pushing any channel past the configured amplification ceiling."
+
+[[change]]
 feature = "system.monitor"
 text = "Plugging or unplugging external power updates the battery reading and its tray item at once, without shortening the battery alert's sustained duration."
 

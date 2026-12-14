@@ -341,14 +341,14 @@ impl<B: MicrophoneBackend> MicrophoneService<B> {
                 volume_percent,
             } => self
                 .backend
-                .set_input_volume(input_id, volume_percent)
+                .set_input_volume(input_id, volume_percent, MAX_AUDIO_BOOST_PERCENT)
                 .map_err(MicrophoneCommandError::Backend),
             MicrophoneCommand::SetCaptureVolume {
                 stream_id,
                 volume_percent,
             } => self
                 .backend
-                .set_capture_volume(stream_id, volume_percent)
+                .set_capture_volume(stream_id, volume_percent, MAX_AUDIO_BOOST_PERCENT)
                 .map_err(MicrophoneCommandError::Backend),
             MicrophoneCommand::SetCaptureMute { stream_id, muted } => self
                 .backend
@@ -462,7 +462,12 @@ mod tests {
                 Ok(())
             }
         }
-        fn set_input_volume(&mut self, id: u32, volume_percent: u8) -> Result<(), AudioError> {
+        fn set_input_volume(
+            &mut self,
+            id: u32,
+            volume_percent: u8,
+            _ceiling_percent: u8,
+        ) -> Result<(), AudioError> {
             self.input_volumes.push((id, volume_percent));
             Ok(())
         }
@@ -470,7 +475,12 @@ mod tests {
             self.defaults.push(name.to_string());
             Ok(())
         }
-        fn set_capture_volume(&mut self, id: u32, volume_percent: u8) -> Result<(), AudioError> {
+        fn set_capture_volume(
+            &mut self,
+            id: u32,
+            volume_percent: u8,
+            _ceiling_percent: u8,
+        ) -> Result<(), AudioError> {
             self.capture_volumes.push((id, volume_percent));
             Ok(())
         }
