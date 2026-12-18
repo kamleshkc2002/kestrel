@@ -1,6 +1,6 @@
 pkgbase = kestrel-desktop
 	pkgdesc = Monitoring, audio, clipboard, capture, and system tools for any Linux desktop
-	pkgver = 1.2.0
+	pkgver = 1.3.0
 	pkgrel = 1
 	url = https://github.com/kamleshkc2002/kestrel
 	arch = x86_64
@@ -19,7 +19,7 @@ pkgbase = kestrel-desktop
 	optdepends = gst-plugin-pipewire: Record a PipeWire screen, window, or area
 	optdepends = gtk4-layer-shell: Overlay and floating surfaces; rebuild with it installed
 	conflicts = kestrel
-	source = kestrel-1.2.0.tar.gz::https://github.com/kamleshkc2002/kestrel/archive/refs/tags/v1.2.0.tar.gz
-	sha256sums = ea1c567b89be168df8894626cf0b04912bd68b8265f813e19df7d12e7c723ff4
+	source = kestrel-1.3.0.tar.gz::https://github.com/kamleshkc2002/kestrel/archive/refs/tags/v1.3.0.tar.gz
+	sha256sums = 14576a7e02bf30c5a855fcfed5cba16a05a7cb8e26c9bc94e6458fbf3b1f5197
 
 pkgname = kestrel-desktop
