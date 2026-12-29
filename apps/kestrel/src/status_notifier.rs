@@ -9,7 +9,7 @@ use kestrel_core::{CapabilityReport, CapabilityStatus, KEEP_AWAKE_PRESETS};
 use ksni::{
     Category, Icon, MenuItem, Status, ToolTip, Tray,
     blocking::{Handle, TrayMethods},
-    menu::{StandardItem, SubMenu},
+    menu::{StandardItem, Submenu},
 };
 use std::{
     collections::BTreeMap,
@@ -207,7 +207,7 @@ impl TrayReadoutSink {
             if !keep {
                 item.handle.shutdown().wait();
             }
-            keep && !item.handle.is_closed()
+            keep && !item.handle.is_stopped()
         });
         for readout in readouts {
             match items.get_mut(&readout.key) {
@@ -289,11 +289,12 @@ fn send(sender: &Sender<ApplicationCommand>, command: ApplicationCommand) {
 
 /// Sends the event's activation token, when the host supplied one, before the
 /// command that raises a window or floating surface.
-///
-/// The crate keeps a late token for the next event, so a token that arrives
-/// after this event is not lost here.
-fn send_present(sender: &Sender<ApplicationCommand>, command: ApplicationCommand) {
-    match ksni::current_xdg_activation_token() {
+fn send_present(
+    sender: &Sender<ApplicationCommand>,
+    token: Option<String>,
+    command: ApplicationCommand,
+) {
+    match token {
         Some(token) => {
             log::debug!(target: FEATURE_ID, "A tray event carried an activation token.");
             send(sender, ApplicationCommand::ActivationToken(token));
@@ -308,8 +309,8 @@ fn open_item<T: Tray>(sender: &Sender<ApplicationCommand>) -> MenuItem<T> {
     StandardItem {
         label: "Open Kestrel".to_owned(),
         icon_name: "window-new-symbolic".to_owned(),
-        activate: Box::new(move |_: &mut T| {
-            send_present(&sender, ApplicationCommand::PresentWindow)
+        activate: Box::new(move |_: &mut T, token| {
+            send_present(&sender, token, ApplicationCommand::PresentWindow)
         }),
         ..StandardItem::default()
     }
@@ -617,8 +618,8 @@ impl Tray for KestrelTray {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        send_present(&self.sender, ApplicationCommand::PresentWindow);
+    fn activate(&mut self, _x: i32, _y: i32, token: Option<String>) {
+        send_present(&self.sender, token, ApplicationCommand::PresentWindow);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -631,7 +632,7 @@ impl Tray for KestrelTray {
             StandardItem {
                 label: "Refresh capabilities".to_owned(),
                 icon_name: "view-refresh-symbolic".to_owned(),
-                activate: Box::new(|tray: &mut Self| {
+                activate: Box::new(|tray: &mut Self, _| {
                     send(&tray.sender, ApplicationCommand::RefreshCapabilities)
                 }),
                 ..StandardItem::default()
@@ -640,7 +641,7 @@ impl Tray for KestrelTray {
             StandardItem {
                 label: "Toggle microphone mute".to_owned(),
                 icon_name: "audio-input-microphone-symbolic".to_owned(),
-                activate: Box::new(|tray: &mut Self| {
+                activate: Box::new(|tray: &mut Self, _| {
                     send(
                         &tray.sender,
                         ApplicationCommand::Microphone(
@@ -661,8 +662,12 @@ impl Tray for KestrelTray {
                 StandardItem {
                     label: "Shelf".to_owned(),
                     icon_name: "folder-symbolic".to_owned(),
-                    activate: Box::new(move |_: &mut Self| {
-                        send_present(&sender, ApplicationCommand::Shelf(ShelfCommand::OpenFloat))
+                    activate: Box::new(move |_: &mut Self, token| {
+                        send_present(
+                            &sender,
+                            token,
+                            ApplicationCommand::Shelf(ShelfCommand::OpenFloat),
+                        )
                     }),
                     ..StandardItem::default()
                 }
@@ -677,7 +682,9 @@ impl Tray for KestrelTray {
             StandardItem {
                 label: "Quit".to_owned(),
                 icon_name: "application-exit-symbolic".to_owned(),
-                activate: Box::new(|tray: &mut Self| send(&tray.sender, ApplicationCommand::Quit)),
+                activate: Box::new(|tray: &mut Self, _| {
+                    send(&tray.sender, ApplicationCommand::Quit)
+                }),
                 ..StandardItem::default()
             }
             .into(),
@@ -701,9 +708,9 @@ fn update_item<T: Tray>(
         StandardItem {
             label: format!("Update available: {version}"),
             icon_name: "software-update-available-symbolic".to_owned(),
-            activate: Box::new(move |_: &mut T| {
+            activate: Box::new(move |_: &mut T, token| {
                 if raises_window {
-                    send_present(&sender, command.clone());
+                    send_present(&sender, token, command.clone());
                 } else {
                     send(&sender, command.clone());
                 }
@@ -736,7 +743,7 @@ fn keep_awake_item<T: Tray>(
             let sender = sender.clone();
             MenuItem::from(StandardItem {
                 label: duration.label(),
-                activate: Box::new(move |_: &mut T| {
+                activate: Box::new(move |_: &mut T, _| {
                     send(
                         &sender,
                         ApplicationCommand::KeepAwake(KeepAwakeCommand::Start(duration)),
@@ -753,7 +760,7 @@ fn keep_awake_item<T: Tray>(
             label: "Stop keeping awake".to_owned(),
             enabled: state.active,
             icon_name: "media-playback-stop-symbolic".to_owned(),
-            activate: Box::new(move |_: &mut T| {
+            activate: Box::new(move |_: &mut T, _| {
                 send(
                     &stop_sender,
                     ApplicationCommand::KeepAwake(KeepAwakeCommand::Stop),
@@ -764,11 +771,11 @@ fn keep_awake_item<T: Tray>(
         .into(),
     );
     Some(
-        SubMenu {
+        Submenu {
             label: state.label.clone(),
             icon_name: "preferences-desktop-screensaver-symbolic".to_owned(),
             submenu,
-            ..SubMenu::default()
+            ..Submenu::default()
         }
         .into(),
     )
@@ -787,7 +794,7 @@ fn stop_recording_item<T: Tray>(
         StandardItem {
             label: "Stop recording".to_owned(),
             icon_name: "media-playback-stop-symbolic".to_owned(),
-            activate: Box::new(move |_: &mut T| {
+            activate: Box::new(move |_: &mut T, _| {
                 send(
                     &sender,
                     ApplicationCommand::Recording(RecordingCommand::Request(
@@ -850,8 +857,8 @@ impl Tray for ReadoutTray {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        send_present(&self.sender, ApplicationCommand::PresentWindow);
+    fn activate(&mut self, _x: i32, _y: i32, token: Option<String>) {
+        send_present(&self.sender, token, ApplicationCommand::PresentWindow);
     }
 
     /// Hosts without tooltips still show the full reading here.
@@ -885,9 +892,9 @@ mod tests {
     use kestrel_core::CapabilityStatus;
 
     use super::{
-        FEATURE_ID, KestrelTray, Published, TrayKeepAwake, TrayRecording, TrayRecordingPhase,
-        TrayUpdate, accept, application_icon_theme_path, send_present, stop_recording_item,
-        unavailable_capability, update_item_command,
+        FEATURE_ID, KestrelTray, Published, StatusNotifierIntegration, TrayKeepAwake,
+        TrayRecording, TrayRecordingPhase, TrayUpdate, accept, application_icon_theme_path,
+        send_present, stop_recording_item, unavailable_capability, update_item_command,
     };
     use crate::{ApplicationCommand, FocusTarget, KeepAwakeStamp};
     use ksni::MenuItem;
@@ -966,13 +973,212 @@ mod tests {
     fn a_tray_present_without_a_host_token_sends_only_the_present() {
         let (sender, receiver) = async_channel::unbounded();
 
-        send_present(&sender, ApplicationCommand::PresentWindow);
+        send_present(&sender, None, ApplicationCommand::PresentWindow);
 
         assert!(matches!(
             receiver.try_recv(),
             Ok(ApplicationCommand::PresentWindow)
         ));
         assert!(receiver.try_recv().is_err());
+
+        send_present(
+            &sender,
+            Some("token-1".to_owned()),
+            ApplicationCommand::PresentWindow,
+        );
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ApplicationCommand::ActivationToken(token)) if token == "token-1"
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ApplicationCommand::PresentWindow)
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_host_token_reaches_the_first_present_from_the_real_tray() {
+        use std::{
+            ffi::OsString,
+            sync::{Arc, Mutex},
+            time::Instant,
+        };
+
+        use kestrel_platform::test_bus::PrivateBus;
+
+        struct FakeWatcher {
+            registered: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+        impl FakeWatcher {
+            fn register_status_notifier_item(&self, service: &str) -> zbus::fdo::Result<()> {
+                self.registered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(service.to_owned());
+                Ok(())
+            }
+
+            fn register_status_notifier_host(&self, _service: &str) -> zbus::fdo::Result<()> {
+                Ok(())
+            }
+
+            #[zbus(property)]
+            fn is_status_notifier_host_registered(&self) -> bool {
+                true
+            }
+
+            #[zbus(property)]
+            fn registered_status_notifier_items(&self) -> Vec<String> {
+                self.registered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            }
+
+            #[zbus(property)]
+            fn protocol_version(&self) -> i32 {
+                0
+            }
+        }
+
+        struct RestoreBusAddress(Option<OsString>);
+
+        impl Drop for RestoreBusAddress {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(address) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address),
+                    None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+                }
+            }
+        }
+
+        fn activate_message(service: &str) -> zbus::Message {
+            zbus::Message::method_call("/StatusNotifierItem", "Activate")
+                .and_then(|builder| builder.destination(service))
+                .and_then(|builder| builder.interface("org.kde.StatusNotifierItem"))
+                .and_then(|builder| builder.with_flags(zbus::message::Flags::NoReplyExpected))
+                .and_then(|builder| builder.build(&(0_i32, 0_i32)))
+                .expect("build the Activate call")
+        }
+
+        fn receive_before(
+            receiver: &async_channel::Receiver<ApplicationCommand>,
+            deadline: Instant,
+        ) -> Option<ApplicationCommand> {
+            loop {
+                match receiver.try_recv() {
+                    Ok(command) => return Some(command),
+                    Err(async_channel::TryRecvError::Empty) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+                    }
+                    Err(async_channel::TryRecvError::Closed) => return None,
+                }
+            }
+        }
+
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let watcher_registered = Arc::clone(&registered);
+        let Some(bus) = PrivateBus::start("org.kde.StatusNotifierWatcher", move |builder| {
+            builder.serve_at(
+                "/StatusNotifierWatcher",
+                FakeWatcher {
+                    registered: watcher_registered,
+                },
+            )
+        }) else {
+            return;
+        };
+
+        let (sender, receiver) = async_channel::unbounded();
+        let restore = RestoreBusAddress(std::env::var_os("DBUS_SESSION_BUS_ADDRESS"));
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address);
+        let integration = StatusNotifierIntegration::start(sender);
+        drop(restore);
+        assert!(
+            matches!(integration.capability().status, CapabilityStatus::Supported),
+            "the tray must register with the fake watcher"
+        );
+
+        let service_name = {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Some(name) = registered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .last()
+                    .cloned()
+                {
+                    break name;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the tray did not register a StatusNotifierItem"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let connection = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .and_then(|builder| builder.build())
+            .expect("connect to the private bus");
+
+        connection
+            .send(&activate_message(&service_name))
+            .expect("send the first Activate without waiting");
+        std::thread::sleep(Duration::from_millis(5));
+        connection
+            .call_method(
+                Some(service_name.as_str()),
+                "/StatusNotifierItem",
+                Some("org.kde.StatusNotifierItem"),
+                "ProvideXdgActivationToken",
+                &("token-1",),
+            )
+            .expect("the host provides the late token");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            receive_before(&receiver, deadline),
+            Some(ApplicationCommand::ActivationToken("token-1".to_owned())),
+            "the late token must reach the controller before the present command"
+        );
+        assert_eq!(
+            receive_before(&receiver, deadline),
+            Some(ApplicationCommand::PresentWindow),
+            "the first click must present after its token"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the first click must send no further commands"
+        );
+
+        let second_started = Instant::now();
+        connection
+            .send(&activate_message(&service_name))
+            .expect("send the second Activate without a token");
+        let second_present = receive_before(&receiver, second_started + Duration::from_secs(1));
+        let elapsed = second_started.elapsed();
+        assert_eq!(
+            second_present,
+            Some(ApplicationCommand::PresentWindow),
+            "a click without a host token must not reuse the previous token"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a click without a token took {elapsed:?}"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the second click must send no further commands"
+        );
     }
 
     #[test]
