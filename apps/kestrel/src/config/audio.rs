@@ -48,6 +48,7 @@ pub(super) fn parse_audio(loaded: &mut LoadedConfiguration, value: Option<&toml:
         ("output_priority", kestrel_core::MAX_AUDIO_PRIORITY_DEVICES),
         ("input_priority", kestrel_core::MAX_AUDIO_PRIORITY_DEVICES),
         ("mixer_favorites", kestrel_core::MAX_MIXER_FAVORITES),
+        ("excluded_apps", kestrel_core::MAX_MIXER_EXCLUSIONS),
     ] {
         let Some(value) = section.get(key) else {
             continue;
@@ -56,7 +57,8 @@ pub(super) fn parse_audio(loaded: &mut LoadedConfiguration, value: Option<&toml:
             Ok(list) if kestrel_core::valid_audio_identity_list(&list, limit) => match key {
                 "output_priority" => audio.output_priority = list,
                 "input_priority" => audio.input_priority = list,
-                _ => audio.mixer_favorites = list,
+                "mixer_favorites" => audio.mixer_favorites = list,
+                _ => audio.excluded_apps = list,
             },
             _ => section.warn(
                 key,
@@ -92,6 +94,7 @@ output_switch = "all_streams"
 disconnect_policy = "reset_volume"
 disconnect_volume_percent = 65
 include_inactive_streams = true
+excluded_apps = ["player", "browser"]
 "#,
         )
         .expect("document itself is valid TOML");
@@ -102,6 +105,7 @@ include_inactive_streams = true
         assert_eq!(audio.disconnect_policy, AudioDisconnectPolicy::ResetVolume);
         assert_eq!(audio.disconnect_volume_percent, 65);
         assert!(audio.include_inactive_streams);
+        assert_eq!(audio.excluded_apps, ["player", "browser"]);
         assert!(loaded.warnings.is_empty());
     }
 
@@ -119,6 +123,7 @@ include_inactive_streams = "sometimes"
 output_priority = ["headset", "headset"]
 input_priority = "usb-mic"
 mixer_favorites = [""]
+excluded_apps = ["player", "player"]
 follow_output_priority = "yes"
 "#,
         )
@@ -137,6 +142,7 @@ follow_output_priority = "yes"
             "audio.output_priority",
             "audio.input_priority",
             "audio.mixer_favorites",
+            "audio.excluded_apps",
             "audio.follow_output_priority",
         ] {
             assert!(
@@ -162,10 +168,12 @@ follow_output_priority = "yes"
         configuration.audio.input_priority = vec!["usb-mic".into()];
         configuration.audio.follow_input_priority = true;
         configuration.audio.mixer_favorites = vec!["firefox".into(), "spotify".into()];
+        configuration.audio.excluded_apps = vec!["firefox".into(), "spotify".into()];
 
         let exported = export_string(&configuration).expect("configuration exports");
         assert!(exported.contains("[audio]"));
         assert!(exported.contains("boost_percent = 150"));
+        assert!(exported.contains("excluded_apps"));
 
         let reloaded = parse(&exported).expect("exported configuration parses");
         assert_eq!(reloaded.configuration.audio, configuration.audio);

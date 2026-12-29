@@ -3,7 +3,7 @@
 
 use std::{path::Path, rc::Rc};
 
-use kestrel::{AudioCommand, AudioSettingsCommand, MicrophoneCommand};
+use kestrel::{AudioCommand, AudioPreferenceEdit, AudioSettingsCommand, MicrophoneCommand};
 
 use super::{ApplicationController, ControllerOperation, ControllerState, TargetedPanel};
 
@@ -37,6 +37,9 @@ pub(crate) fn dispatch_settings(
             ("kestrel-audio-disconnect-volume", None)
         }
         AudioSettingsCommand::IncludeInactiveStreams(_) => ("kestrel-audio-inactive", None),
+        AudioSettingsCommand::Preference(
+            AudioPreferenceEdit::ExcludeApplication(_) | AudioPreferenceEdit::IncludeApplication(_),
+        ) => ("kestrel-audio-exclusion", None),
         AudioSettingsCommand::Preference(_) => {
             ("kestrel-audio-preference", Some(TargetedPanel::Audio))
         }
@@ -100,10 +103,19 @@ impl ControllerState {
                 )
             }
             AudioSettingsCommand::Preference(edit) => {
+                let message = match edit {
+                    AudioPreferenceEdit::ExcludeApplication(_) => {
+                        "Application left out of the mixer"
+                    }
+                    AudioPreferenceEdit::IncludeApplication(_) => {
+                        "Application returned to mixer control"
+                    }
+                    _ => "Audio preferences updated",
+                };
                 if !edit.apply(&mut candidate.audio) {
                     return Ok("Audio preferences unchanged".to_owned());
                 }
-                "Audio preferences updated".to_owned()
+                message.to_owned()
             }
         };
         self.commit_configuration(candidate, config_path, message)

@@ -571,6 +571,7 @@ mod tests {
                 include_inactive_streams: false,
             },
             output_priority: DevicePriorityViewModel::default(),
+            excluded_apps: Vec::new(),
         }
     }
 

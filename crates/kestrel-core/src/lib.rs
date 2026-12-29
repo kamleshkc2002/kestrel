@@ -119,6 +119,7 @@ pub const DEFAULT_AUDIO_DISCONNECT_VOLUME_PERCENT: u8 = 100;
 /// Ranked devices kept per direction.
 pub const MAX_AUDIO_PRIORITY_DEVICES: usize = 16;
 pub const MAX_MIXER_FAVORITES: usize = 32;
+pub const MAX_MIXER_EXCLUSIONS: usize = 32;
 pub const MAX_AUDIO_IDENTITY_BYTES: usize = 256;
 
 pub const DEFAULT_CLIPBOARD_MAX_ITEMS: u32 = 100;
@@ -1052,6 +1053,9 @@ pub struct AudioConfiguration {
     /// Pinned mixer applications by stable identity, in display order.
     #[serde(default)]
     pub mixer_favorites: Vec<String>,
+    /// Applications left out of mixer control by stable identity.
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
 }
 
 fn default_audio_boost_percent() -> u8 {
@@ -1075,6 +1079,7 @@ impl Default for AudioConfiguration {
             input_priority: Vec::new(),
             follow_input_priority: false,
             mixer_favorites: Vec::new(),
+            excluded_apps: Vec::new(),
         }
     }
 }
@@ -1109,6 +1114,7 @@ impl AudioConfiguration {
                 &self.mixer_favorites,
                 MAX_MIXER_FAVORITES,
             ),
+            ("excluded_apps", &self.excluded_apps, MAX_MIXER_EXCLUSIONS),
         ] {
             if !valid_audio_identity_list(list, limit) {
                 return Err(ConfigurationError::InvalidAudioList { field });
@@ -1127,6 +1133,13 @@ pub fn valid_audio_identity_list(list: &[String], limit: usize) -> bool {
                 && !entry.chars().any(char::is_control)
                 && !list[..index].contains(entry)
         })
+}
+
+/// Position of a stream's resolved application identity in an ordered
+/// identity list, shared by pinned applications and mixer exclusions.
+pub fn audio_identity_position(identity: Option<&str>, list: &[String]) -> Option<usize> {
+    let identity = identity?;
+    list.iter().position(|entry| entry == identity)
 }
 
 /// User intent for the on-demand, bounded network speed test.
@@ -2763,13 +2776,17 @@ mod tests {
 
     #[test]
     fn audio_identity_lists_reject_duplicates_blanks_controls_and_overflow() {
-        use crate::{MAX_AUDIO_IDENTITY_BYTES, MAX_AUDIO_PRIORITY_DEVICES, MAX_MIXER_FAVORITES};
+        use crate::{
+            MAX_AUDIO_IDENTITY_BYTES, MAX_AUDIO_PRIORITY_DEVICES, MAX_MIXER_EXCLUSIONS,
+            MAX_MIXER_FAVORITES,
+        };
         let names = |count: usize| -> Vec<String> {
             (0..count).map(|index| format!("device-{index}")).collect()
         };
         let mut configuration = ApplicationConfiguration::default();
         configuration.audio.output_priority = names(MAX_AUDIO_PRIORITY_DEVICES);
         configuration.audio.mixer_favorites = names(MAX_MIXER_FAVORITES);
+        configuration.audio.excluded_apps = names(MAX_MIXER_EXCLUSIONS);
         assert_eq!(configuration.validate(), Ok(()));
 
         for (field, list) in [
@@ -2781,9 +2798,21 @@ mod tests {
                 "output_priority",
                 vec!["x".repeat(MAX_AUDIO_IDENTITY_BYTES + 1)],
             ),
+            ("excluded_apps", names(MAX_MIXER_EXCLUSIONS + 1)),
+            ("excluded_apps", vec!["a".to_owned(), "a".to_owned()]),
+            ("excluded_apps", vec![String::new()]),
+            ("excluded_apps", vec!["a\nb".to_owned()]),
+            (
+                "excluded_apps",
+                vec!["x".repeat(MAX_AUDIO_IDENTITY_BYTES + 1)],
+            ),
         ] {
             let mut configuration = ApplicationConfiguration::default();
-            configuration.audio.output_priority = list;
+            match field {
+                "output_priority" => configuration.audio.output_priority = list,
+                "excluded_apps" => configuration.audio.excluded_apps = list,
+                _ => unreachable!("the test covers output_priority and excluded_apps"),
+            }
             assert_eq!(
                 configuration.validate(),
                 Err(ConfigurationError::InvalidAudioList { field })
@@ -2808,6 +2837,7 @@ mod tests {
             DEFAULT_AUDIO_DISCONNECT_VOLUME_PERCENT
         );
         assert!(!audio.include_inactive_streams);
+        assert!(audio.excluded_apps.is_empty());
         assert_eq!(audio.validate(), Ok(()));
     }
 
