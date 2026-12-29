@@ -72,7 +72,13 @@ jobs:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+
       - name: Build
+        id: build
         run: cargo build --workspace --all-targets
 
       - name: Start a private PulseAudio server
@@ -94,10 +100,61 @@ jobs:
           echo "PulseAudio did not start" >&2
           exit 1
 
-      - name: Test
+      # Trial: this job runs cargo-nextest, then the previous cargo test
+      # command once for a wall-time comparison. After the trial, remove the
+      # comparison step, the wall-time summary step, and the wall-time
+      # recording around the nextest step.
+      - name: Test with cargo-nextest (trial)
+        id: nextest
         env:
           KESTREL_REQUIRE_TEST_TOOLS: "1"
-        run: cargo test --workspace --all-targets
+        run: |
+          set +e
+          start=$(date +%s%N)
+          cargo nextest run --workspace --all-targets --profile ci
+          status=$?
+          set -e
+          elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+          echo "cargo-nextest wall time: ${elapsed} ms"
+          echo "NEXTEST_MILLIS=${elapsed}" >> "$GITHUB_ENV"
+          exit "$status"
+
+      - name: Test with cargo test for comparison (trial only)
+        # Temporary: the previous runner, kept for one side-by-side run.
+        if: always() && steps.build.outcome == 'success'
+        env:
+          KESTREL_REQUIRE_TEST_TOOLS: "1"
+        run: |
+          set +e
+          start=$(date +%s%N)
+          cargo test --workspace --all-targets
+          status=$?
+          set -e
+          elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+          echo "cargo test wall time: ${elapsed} ms"
+          echo "CARGOTEST_MILLIS=${elapsed}" >> "$GITHUB_ENV"
+          exit "$status"
+
+      - name: Upload nextest JUnit report
+        if: always() && steps.nextest.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Compare test-runner wall times (trial only)
+        # Temporary: prints both runners side by side in the job summary and log.
+        if: always()
+        run: |
+          {
+            echo "## Test-runner trial"
+            echo "| Runner | Wall time (ms) |"
+            echo "| --- | ---: |"
+            echo "| cargo-nextest (ci profile) | ${NEXTEST_MILLIS:-not run} |"
+            echo "| cargo test | ${CARGOTEST_MILLIS:-not run} |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   idle-cost:
     name: Idle cost

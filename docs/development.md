@@ -284,6 +284,21 @@ which ones skipped, or set `KESTREL_REQUIRE_TEST_TOOLS=1` to make each of them
 fail instead. Keyring tests run their own `gnome-keyring-daemon` on a private
 bus and never reach your keyring.
 
+The suite runs locally with `cargo nextest` as well, using the `ci` profile in
+`.config/nextest.toml` (install `cargo-nextest` separately; `cargo test` above
+keeps working unchanged):
+
+```bash
+KESTREL_REQUIRE_TEST_TOOLS=1 cargo nextest run --workspace --all-targets --profile ci
+```
+
+Nextest runs each test in its own process, prints per-test timing, reports slow
+tests after 30 s and terminates them after two minutes, and fails a test that
+leaves a process holding its output open. Use `--no-capture` instead of
+`-- --nocapture` to see skipped tests. The `ci` profile also writes a JUnit
+report to `target/nextest/ci/junit.xml` and runs the two live X11 tests one at
+a time.
+
 Incremental compilation is off for the `dev` and `test` profiles to keep
 `target/` small; set `CARGO_INCREMENTAL=1` to turn it on for one command.
 
@@ -309,7 +324,7 @@ Pull requests run the checks in parallel jobs instead of one serial job:
 | Job | What it runs |
 | --- | --- |
 | `Lint` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, and the same clippy with `KESTREL_LAYER_SHELL=off` |
-| `Quality and test` | `cargo build --workspace --all-targets`, then `cargo test --workspace --all-targets` with a private PulseAudio server and `KESTREL_REQUIRE_TEST_TOOLS=1`, so a test that cannot find its tool fails instead of skipping |
+| `Quality and test` | installs `cargo-nextest`, runs `cargo build --workspace --all-targets`, then `cargo nextest run --workspace --all-targets --profile ci` with a private PulseAudio server and `KESTREL_REQUIRE_TEST_TOOLS=1`, so a test that cannot find its tool fails instead of skipping; uploads the JUnit report. While the runner trial is in place the job also runs `cargo test --workspace --all-targets` once afterwards and prints both wall times |
 | `Idle cost` | builds the debug binary and runs `scripts/idle-measure.sh` against `scripts/idle-baseline.json` |
 | `Recovery checks` | builds the debug binary and runs `scripts/recovery-checks.sh` |
 | `Clipboard clean session` | `scripts/clipboard-clean-session.sh` |

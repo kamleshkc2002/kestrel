@@ -149,6 +149,7 @@ The packaging script performs a locked release build and writes `dist/Kestrel-<v
 - A test that returns early because a tool is missing (Xvfb, dbus-daemon, GStreamer, a PulseAudio server, gnome-keyring-daemon) reports it through `kestrel_platform::test_support::skip(reason)`, which prints `skipping: <reason>` and counts as passed. With `KESTREL_REQUIRE_TEST_TOOLS=1`, as `Quality and test` sets, it fails instead, so CI never passes a test that did not run. When checking a change that such a test covers locally, confirm it ran with `-- --nocapture`.
 - Tests never touch the user's session bus, keyring, or clipboard. Keyring tests use `kestrel_platform::test_support::PrivateKeyring`, a throwaway `gnome-keyring-daemon` on a private bus, and connect with `SecretServiceKeyStore::connect_to`.
 - `cargo test --workspace --all-targets` does not prove production clipboard ownership lifecycle; that integration test is environment-gated.
+- `Quality and test` runs the suite with `cargo nextest` and the `ci` profile in `.config/nextest.toml` (per-test timeouts, leak checks, JUnit output, and a one-at-a-time group for the live X11 tests); the plain `cargo test --workspace --all-targets` command above still works locally. While the runner trial is in place, the job also runs `cargo test` once afterwards to compare wall times.
 - Run isolated clipboard QA with:
 
 ```bash

@@ -1,0 +1,34 @@
+# Test-runner configuration for the CI `ci` profile.
+#
+# `cargo nextest` runs each test in its own process group so a stuck test can
+# be terminated without taking the job down and so per-test timing is visible.
+# Running the same suite under plain `cargo test` remains supported.
+
+[profile.ci]
+# Report a test as SLOW after 30 s, and terminate it after 4 periods (2 min)
+# with a 5 s grace period. Termination signals the test's process group, so
+# daemons it started in that group go with it.
+slow-timeout = { period = "30s", terminate-after = 4, grace-period = "5s" }
+
+# Fail a test that leaves a process holding its stdout or stderr open for more
+# than 500 ms after the test exits. Daemons that close their output are still
+# cleaned up by the test helpers that own them.
+leak-timeout = { period = "500ms", result = "fail" }
+
+# Report every failing test instead of stopping the run at the first failure.
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
+
+# Live X11 tests each start a private Xvfb. They are the only tests guarded by
+# an in-process TEST_LOCK under cargo test; nextest runs each test in its own
+# process, so those locks cannot serialize them across processes. Their display
+# ranges are disjoint and the helpers skip existing lock files, but a one-at-a-
+# time group keeps them from competing for display numbers across processes.
+[test-groups]
+live-x11 = { max-threads = 1 }
+
+[[profile.ci.overrides]]
+filter = 'test(live_x11_)'
+test-group = 'live-x11'
