@@ -72,6 +72,11 @@ jobs:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+
       - name: Build
         run: cargo build --workspace --all-targets
 
@@ -95,9 +100,19 @@ jobs:
           exit 1
 
       - name: Test
+        id: nextest
         env:
           KESTREL_REQUIRE_TEST_TOOLS: "1"
-        run: cargo test --workspace --all-targets
+        run: cargo nextest run --workspace --all-targets --profile ci
+
+      - name: Upload nextest JUnit report
+        if: always() && steps.nextest.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: error
+          retention-days: 30
 
   idle-cost:
     name: Idle cost
