@@ -56,9 +56,12 @@ impl GrimCaptureBackend {
         let slurp = self.slurp.as_deref().ok_or_else(|| {
             CaptureError::new(CaptureErrorKind::Unavailable, "Area capture needs slurp.")
         })?;
+        // `-o` offers every display as a ready-made rectangle: a click without
+        // dragging selects the whole display under the pointer, and a drag
+        // still selects an area.
         let output = run_bounded(
             slurp,
-            &[],
+            &["-o"],
             None,
             self.slurp_timeout,
             MAX_GEOMETRY_BYTES,
@@ -357,7 +360,15 @@ mod tests {
     #[test]
     fn area_capture_passes_the_validated_slurp_geometry() {
         let dir = TempDir::new().expect("temp dir");
-        let slurp = script(&dir, "slurp", "printf '10,-20 30x40\\n'");
+        let slurp_log = dir.path().join("slurp-args");
+        let slurp = script(
+            &dir,
+            "slurp",
+            &format!(
+                "printf '%s|' \"$@\" > '{}'\nprintf '10,-20 30x40\\n'",
+                slurp_log.display()
+            ),
+        );
         let backend = GrimCaptureBackend::new(fake_grim(&dir), Some(slurp));
         assert_eq!(
             backend.modes(),
@@ -367,6 +378,11 @@ mod tests {
             .capture(CaptureMode::Area, &CaptureCancel::new())
             .expect("area capture");
         assert_eq!((image.width, image.height), (5, 4));
+        assert_eq!(
+            fs::read_to_string(&slurp_log).expect("slurp ran"),
+            "-o|",
+            "the selection offers each display as a one-click target"
+        );
         assert_eq!(grim_args(&dir), "-t|png|-g|10,-20 30x40|-|");
     }
 

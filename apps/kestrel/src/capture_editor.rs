@@ -73,6 +73,11 @@ thread_local! {
 /// Space kept around each recognized word, in source pixels.
 const WORD_PADDING: u32 = 2;
 
+/// Narrowest content the editor keeps so a tiny capture leaves its controls
+/// on screen; the image stays centred in the extra space.
+const MIN_EDITOR_WIDTH: i32 = 720;
+const MIN_EDITOR_HEIGHT: i32 = 420;
+
 /// Shortest side a pasted image can be resized to, in source pixels.
 const MIN_PASTE_SIDE: f64 = 8.0;
 /// How close to a corner, in screen pixels, a drag resizes a pasted image.
@@ -317,6 +322,7 @@ pub fn open(
         .hexpand(true)
         .vexpand(true)
         .build();
+    area.set_size_request(MIN_EDITOR_WIDTH, MIN_EDITOR_HEIGHT);
     area.update_property(&[Property::Label("Screenshot being edited")]);
     let undo = gtk::Button::from_icon_name("edit-undo-symbolic");
     undo.set_tooltip_text(Some("Undo"));
@@ -425,12 +431,17 @@ pub fn open(
         tools.append(&button);
     }
     tools.append(&options);
-    tools.append(&canvas_button(&state, &refresh));
+    // A second row keeps the editor's minimum width inside a small window.
+    let actions = gtk::Box::new(Orientation::Horizontal, 6);
+    actions.set_margin_bottom(6);
+    actions.set_margin_start(12);
+    actions.set_margin_end(12);
+    actions.append(&canvas_button(&state, &refresh));
     let paste = gtk::Button::with_label("Paste image");
     paste.set_tooltip_text(Some("Paste the image on the clipboard (Ctrl+V)"));
-    tools.append(&paste);
-    tools.append(&place);
-    tools.append(&undo);
+    actions.append(&paste);
+    actions.append(&place);
+    actions.append(&undo);
 
     {
         let (state, viewport) = (Rc::clone(&state), Rc::clone(&viewport));
@@ -841,6 +852,7 @@ pub fn open(
     let content = gtk::Box::new(Orientation::Vertical, 0);
     content.append(&header);
     content.append(&tools);
+    content.append(&actions);
     content.append(&hint);
     content.append(&area);
     window.set_content(Some(&content));
