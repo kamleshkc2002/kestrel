@@ -898,7 +898,11 @@ mod tests {
     };
     use crate::{ApplicationCommand, FocusTarget, KeepAwakeStamp};
     use ksni::MenuItem;
-    use std::{ffi::OsStr, time::Duration};
+    use std::{
+        ffi::OsStr,
+        io::{Read, Seek, SeekFrom},
+        time::{Duration, Instant},
+    };
 
     fn stamp(revision: u64, observed_at: u64) -> Option<KeepAwakeStamp> {
         Some(KeepAwakeStamp {
@@ -998,12 +1002,51 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    const TRAY_BUS_CHILD_TEST: &str =
+        "status_notifier::tests::a_late_host_token_child_runs_the_real_tray";
+
+    fn activate_message(service: &str) -> zbus::Message {
+        zbus::Message::method_call("/StatusNotifierItem", "Activate")
+            .and_then(|builder| builder.destination(service))
+            .and_then(|builder| builder.interface("org.kde.StatusNotifierItem"))
+            .and_then(|builder| builder.with_flags(zbus::message::Flags::NoReplyExpected))
+            .and_then(|builder| builder.build(&(0_i32, 0_i32)))
+            .expect("build the Activate call")
+    }
+
+    fn receive_before(
+        receiver: &async_channel::Receiver<ApplicationCommand>,
+        deadline: Instant,
+    ) -> Option<ApplicationCommand> {
+        loop {
+            match receiver.try_recv() {
+                Ok(command) => return Some(command),
+                Err(async_channel::TryRecvError::Empty) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+                }
+                Err(async_channel::TryRecvError::Closed) => return None,
+            }
+        }
+    }
+
+    fn read_child_output(file: &mut std::fs::File) -> String {
+        file.seek(SeekFrom::Start(0))
+            .expect("rewind the child output");
+        let mut output = String::new();
+        file.read_to_string(&mut output)
+            .expect("read the child output");
+        output
+    }
+
     #[test]
     fn a_late_host_token_reaches_the_first_present_from_the_real_tray() {
         use std::{
-            ffi::OsString,
+            process::{Command, Stdio},
             sync::{Arc, Mutex},
-            time::Instant,
         };
 
         use kestrel_platform::test_bus::PrivateBus;
@@ -1045,90 +1088,98 @@ mod tests {
             }
         }
 
-        struct RestoreBusAddress(Option<OsString>);
-
-        impl Drop for RestoreBusAddress {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(address) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address),
-                    None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
-                }
-            }
-        }
-
-        fn activate_message(service: &str) -> zbus::Message {
-            zbus::Message::method_call("/StatusNotifierItem", "Activate")
-                .and_then(|builder| builder.destination(service))
-                .and_then(|builder| builder.interface("org.kde.StatusNotifierItem"))
-                .and_then(|builder| builder.with_flags(zbus::message::Flags::NoReplyExpected))
-                .and_then(|builder| builder.build(&(0_i32, 0_i32)))
-                .expect("build the Activate call")
-        }
-
-        fn receive_before(
-            receiver: &async_channel::Receiver<ApplicationCommand>,
-            deadline: Instant,
-        ) -> Option<ApplicationCommand> {
-            loop {
-                match receiver.try_recv() {
-                    Ok(command) => return Some(command),
-                    Err(async_channel::TryRecvError::Empty) => {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            return None;
-                        }
-                        std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
-                    }
-                    Err(async_channel::TryRecvError::Closed) => return None,
-                }
-            }
-        }
-
         let registered = Arc::new(Mutex::new(Vec::new()));
-        let watcher_registered = Arc::clone(&registered);
         let Some(bus) = PrivateBus::start("org.kde.StatusNotifierWatcher", move |builder| {
-            builder.serve_at(
-                "/StatusNotifierWatcher",
-                FakeWatcher {
-                    registered: watcher_registered,
-                },
-            )
+            builder.serve_at("/StatusNotifierWatcher", FakeWatcher { registered })
         }) else {
             return;
         };
 
+        let mut stdout = tempfile::tempfile().expect("capture the child stdout");
+        let mut stderr = tempfile::tempfile().expect("capture the child stderr");
+        let mut child = Command::new(std::env::current_exe().expect("the test executable"))
+            .args([
+                "--exact",
+                TRAY_BUS_CHILD_TEST,
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env("KESTREL_TRAY_BUS_CHILD", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                stdout.try_clone().expect("duplicate the child stdout"),
+            ))
+            .stderr(Stdio::from(
+                stderr.try_clone().expect("duplicate the child stderr"),
+            ))
+            .spawn()
+            .expect("start the tray child test");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for the tray child test") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = read_child_output(&mut stdout);
+                let stderr = read_child_output(&mut stderr);
+                panic!(
+                    "the tray child test did not finish within 20 seconds\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = read_child_output(&mut stdout);
+        let stderr = read_child_output(&mut stderr);
+        assert!(
+            status.success(),
+            "the tray child test failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains(TRAY_BUS_CHILD_TEST) && stdout.contains("1 passed"),
+            "the tray child test did not run and pass\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs only as the child of a_late_host_token_reaches_the_first_present_from_the_real_tray"]
+    fn a_late_host_token_child_runs_the_real_tray() {
+        assert_eq!(
+            std::env::var("KESTREL_TRAY_BUS_CHILD").as_deref(),
+            Ok("1"),
+            "run only as the child of a_late_host_token_reaches_the_first_present_from_the_real_tray"
+        );
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .expect("the parent supplies the private bus address");
+
         let (sender, receiver) = async_channel::unbounded();
-        let restore = RestoreBusAddress(std::env::var_os("DBUS_SESSION_BUS_ADDRESS"));
-        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address);
         let integration = StatusNotifierIntegration::start(sender);
-        drop(restore);
         assert!(
             matches!(integration.capability().status, CapabilityStatus::Supported),
             "the tray must register with the fake watcher"
         );
 
-        let service_name = {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                if let Some(name) = registered
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .last()
-                    .cloned()
-                {
-                    break name;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the tray did not register a StatusNotifierItem"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-
-        let connection = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        let connection = zbus::blocking::connection::Builder::address(address.as_str())
             .and_then(|builder| builder.build())
             .expect("connect to the private bus");
+        let watcher = zbus::blocking::Proxy::new(
+            &connection,
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        )
+        .expect("the fake watcher proxy");
+        let registered: Vec<String> = watcher
+            .get_property("RegisteredStatusNotifierItems")
+            .expect("read the registered StatusNotifierItems");
+        let service_name = registered
+            .last()
+            .cloned()
+            .expect("the tray must register with the fake watcher");
 
         connection
             .send(&activate_message(&service_name))
