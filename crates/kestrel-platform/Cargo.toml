@@ -23,7 +23,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 cosmic-protocols = { version = "0.2", default-features = false, features = ["client"] }
 wl-clipboard-rs = "0.9.3"
-x11rb = { version = "0.14", features = ["xfixes"] }
+x11rb = { version = "0.14", features = ["xfixes", "xkb"] }
 zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "async-io"] }
 async-io = "2"
 # `zeroize` wipes the cipher's key copy when it drops; without it the copy stays.

@@ -484,6 +484,21 @@ fn add_overlay_group(
         commands,
         filter_rows,
     ));
+    let keyboard_layout_row = overlay_module_row(
+        overlay,
+        ("Keyboard layout", &overlay.keyboard_layout.status),
+        (
+            overlay.modules.keyboard_layout,
+            kestrel::OverlayModule::KeyboardLayout,
+        ),
+        "status overlay keyboard layout language input",
+        commands,
+        filter_rows,
+    );
+    if !overlay.keyboard_layout.detail.is_empty() {
+        keyboard_layout_row.set_tooltip_text(Some(&overlay.keyboard_layout.detail));
+    }
+    overlay_group.add(&keyboard_layout_row);
     (overlay_group, Some(accessory_row))
 }
 

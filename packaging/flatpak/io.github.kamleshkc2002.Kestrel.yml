@@ -22,6 +22,8 @@ finish-args:
   - --talk-name=org.freedesktop.Notifications
   # Tray; the item registers the bus connection's unique name.
   - --talk-name=org.kde.StatusNotifierWatcher
+  # Keyboard-layout changes in the status overlay.
+  - --talk-name=org.kde.keyboard
   # "Show in" from the shelf.
   - --talk-name=org.freedesktop.FileManager1
   # Keep awake, screen lock, and the clipboard wipe on lock or sleep.

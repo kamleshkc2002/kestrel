@@ -9,6 +9,7 @@ title: Features
 
 - Not yet tried on real hardware: keyboard lights, Bluetooth accessory batteries, and the Edit and Copy buttons in screenshot notifications.
 - The status overlay needs layer-shell (COSMIC, KDE Plasma, Sway, Hyprland, and other wlroots compositors), so it is unavailable on GNOME.
+- The status overlay's Keyboard layout module works on Sway-compatible compositors, KDE Plasma, and X11; elsewhere the module shows why it is unavailable.
 - Keyboard shortcuts need the desktop's shortcuts portal (KDE Plasma, GNOME 48+, Hyprland) or X11; elsewhere, bind the command from Copy command in your desktop's shortcut settings.
 - Downloads and installs are never automatic: the AppImage can update itself only after **Get update** and **Install and restart** (see [Update check](#update-check)); otherwise download each preview by hand.
 
@@ -231,10 +232,11 @@ Entering commands from a terminal uses `flatpak run io.github.kamleshkc2002.Kest
 - **Volume:** after the active output's volume or mute changes, its type, a level slider, and mute; needs `audio.mixer`.
 - **Microphone level:** after the default input's mute or level changes, a fader, mute, and an editable percentage; needs `audio.microphone`.
 - **Keyboard light:** after the keyboard light changes, a slider whose icon turns it off and on; needs the Keyboard light quick toggle.
+- **Keyboard layout:** after the keyboard layout changes, its short name, such as "US", "DE", or "FR (AZERTY)", for a few seconds. It reads Sway-compatible compositor IPC, KDE Plasma's keyboard service, or X11 XKB state notifications; elsewhere the module is unavailable and says why.
 - **Keep awake:** while a timed Keep awake session runs, the time left and a stop button; needs the Keep awake quick toggle.
 - **Accessory batteries:** while a mouse, keyboard, headset, or other accessory that isn't charging runs at or below the warning level, its icon and percentage in amber, or in red at the critical level; a device also shows briefly when it connects or starts or stops charging. Needs Monitoring and UPower, and never shows a device's name.
 - These controls show for 3 seconds after a change and stay while the pointer is over the overlay. Changes made elsewhere, including from hardware keys or another mixer, are noticed within half a second.
-- Each module reads the state its feature already publishes, so a module that is off, or whose feature is off, costs nothing; switch modules under Settings → Status bar overlay (`[overlay] recording`, `alerts`, `microphone`, `volume`, `microphone_level`, `keyboard_light`, `accessories`, `keep_awake`, plus `accessory_warning` and `accessory_critical` for its levels, default 20 and 10).
+- Each module reads the state its feature already publishes, so a module that is off, or whose feature is off, costs nothing; the keyboard layout module watches its source only while the overlay and module are on. Switch modules under Settings → Status bar overlay (`[overlay] recording`, `alerts`, `microphone`, `volume`, `microphone_level`, `keyboard_light`, `keyboard_layout`, `accessories`, `keep_awake`, plus `accessory_warning` and `accessory_critical` for its levels, default 20 and 10).
 - **Needs:** a desktop that lets apps place a layer-shell surface (COSMIC, KDE Plasma, Sway, Hyprland, and other wlroots compositors) and a build with gtk4-layer-shell; the AppImage bundles it. Elsewhere the feature shows as unavailable with the reason, and the window, tray, and shortcuts work as usual. It appears on the display the compositor chooses.
 
 ## What's new after an update

@@ -7,13 +7,40 @@ use kestrel::{OverlayCommand, OverlayModule};
 
 use super::{ApplicationController, ControllerOperation, ControllerState};
 
-/// Runs one status overlay setting from the Settings page.
+/// Runs one status overlay setting from the Settings page, or applies a
+/// keyboard layout change directly on the GTK thread.
 pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: OverlayCommand) {
+    if command == OverlayCommand::KeyboardLayoutChanged {
+        controller.keyboard_layout_changed();
+        return;
+    }
     let thread = match command {
         OverlayCommand::SetModule { .. } => "kestrel-overlay-module",
         OverlayCommand::SetAccessoryLevels { .. } => "kestrel-accessory-levels",
+        OverlayCommand::KeyboardLayoutChanged => unreachable!("handled above"),
     };
     controller.request_operation(ControllerOperation::Overlay(command), thread);
+}
+
+impl ApplicationController {
+    /// Reads the latest layout snapshot once and shows an announced change.
+    fn keyboard_layout_changed(&self) {
+        let reading = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let snapshot = guard.runtime.keyboard_layout_snapshot();
+            if snapshot.revision == guard.keyboard_layout_revision {
+                return;
+            }
+            guard.keyboard_layout_revision = snapshot.revision;
+            snapshot.reading
+        };
+        if let Some(reading) = reading.filter(|reading| reading.announced) {
+            self.overlay.set_keyboard_layout(Some(reading));
+        }
+    }
 }
 
 impl ControllerState {
@@ -28,6 +55,9 @@ impl ControllerState {
             }
             OverlayCommand::SetAccessoryLevels { warning, critical } => {
                 self.set_accessory_levels(warning, critical, config_path)
+            }
+            OverlayCommand::KeyboardLayoutChanged => {
+                Err("Keyboard layout changes are delivered directly".to_owned())
             }
         }
     }
@@ -63,6 +93,10 @@ impl ControllerState {
             OverlayModule::KeyboardLight => {
                 candidate.overlay.keyboard_light = shown;
                 "The keyboard light control"
+            }
+            OverlayModule::KeyboardLayout => {
+                candidate.overlay.keyboard_layout = shown;
+                "The keyboard layout indicator"
             }
             OverlayModule::Accessories => {
                 candidate.overlay.accessories = shown;

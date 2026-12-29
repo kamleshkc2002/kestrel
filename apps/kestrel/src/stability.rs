@@ -183,6 +183,7 @@ mod tests {
         "overlay.accessory_warning",
         "overlay.alerts",
         "overlay.keep_awake",
+        "overlay.keyboard_layout",
         "overlay.keyboard_light",
         "overlay.microphone",
         "overlay.microphone_level",

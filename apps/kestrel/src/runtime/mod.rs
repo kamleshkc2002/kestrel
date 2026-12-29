@@ -52,6 +52,7 @@ use kestrel_platform::{
         ActivationSink, FEATURE_ID as GLOBAL_SHORTCUTS_ID, GlobalShortcutsProbe, ShortcutDetection,
         ShortcutRequest, ShortcutStatus, backend_for as shortcut_backend_for,
     },
+    keyboard_layout::KeyboardLayoutDetection,
     launcher::{ScriptOutcome, run_script, search_roots},
     processes::{
         FEATURE_ID as PROCESSES_ID, LISTENERS_FEATURE_ID, ListenersProbe, PidfdSignaller,
@@ -99,6 +100,7 @@ use kestrel_services::{
         SearchInput,
     },
     global_shortcuts::GlobalShortcutService,
+    keyboard_layout::KeyboardLayoutService,
     microphone::{
         MicrophoneCommand, MicrophoneCommandResult, MicrophoneService, MicrophoneSnapshot,
     },
@@ -301,6 +303,11 @@ pub struct ApplicationRuntime {
     setup_done: bool,
     /// The applications-menu entry this AppImage can add for itself.
     desktop_entry: crate::desktop_entry::DesktopEntry,
+    /// Whether the overlay's keyboard layout module is switched on.
+    keyboard_layout_enabled: bool,
+    /// The detected keyboard layout source and its capability report.
+    keyboard_layout_capability: Option<CapabilityReport>,
+    keyboard_layout: Option<KeyboardLayoutService>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorTick {
@@ -747,6 +754,9 @@ impl ApplicationRuntime {
             update_state_path,
             setup_done,
             desktop_entry: crate::desktop_entry::DesktopEntry::from_environment(),
+            keyboard_layout_enabled: configuration.overlay.keyboard_layout,
+            keyboard_layout_capability: None,
+            keyboard_layout: None,
         };
         runtime.configure_audio_preferences(&configuration.audio);
         runtime.refresh_desktop_entry();
@@ -801,6 +811,7 @@ impl ApplicationRuntime {
         self.log_lifecycle(&before);
         // A refresh retries a window list that was unavailable.
         self.window_provider_unavailable = None;
+        self.reset_keyboard_layout_capability();
         self.reconcile_resources();
         // Re-probe and resample after device loss.
         if self.audio_mixer_is_running() {
@@ -828,6 +839,7 @@ impl ApplicationRuntime {
         self.screen_tools
             .set_recognizer(ocr_recognizer(&configuration.screen_tools));
         self.clipboard_ocr = ocr_recognizer(&configuration.screen_tools);
+        self.keyboard_layout_enabled = configuration.overlay.keyboard_layout;
         self.system_monitor
             .reconfigure(
                 Duration::from_millis(configuration.monitoring.refresh_interval_millis),
@@ -1154,6 +1166,7 @@ impl ApplicationRuntime {
             configuration,
             can_undo,
         );
+        model.overlay.keyboard_layout = self.keyboard_layout_view_model();
         model.monitor = model
             .monitor
             .with_local_addresses(self.local_addresses.as_ref());
@@ -1227,6 +1240,7 @@ impl ApplicationRuntime {
     fn reconcile_resources(&mut self) {
         self.reconcile_window_provider();
         self.reconcile_power_source_watch();
+        self.reconcile_keyboard_layout();
         // Stop services to release claims and join workers.
         if !self.camera_is_running() {
             self.camera.stop();
@@ -1421,6 +1435,7 @@ mod capture;
 mod clipboard;
 mod command_bar;
 mod desktop_entry;
+mod keyboard_layout;
 mod lifecycle;
 mod probes;
 mod processes;

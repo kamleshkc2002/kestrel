@@ -15,6 +15,7 @@ pub mod desktop_entry;
 pub mod file_actions;
 pub mod global_shortcuts;
 pub mod install_handoff;
+pub mod keyboard_layout;
 pub mod launcher;
 pub mod logind_session;
 pub mod network_addresses;

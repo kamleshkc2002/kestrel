@@ -19,6 +19,7 @@ pub(super) fn parse_overlay(loaded: &mut LoadedConfiguration, value: Option<&tom
         ("volume", &mut modules.volume),
         ("microphone_level", &mut modules.microphone_level),
         ("keyboard_light", &mut modules.keyboard_light),
+        ("keyboard_layout", &mut modules.keyboard_layout),
         ("accessories", &mut modules.accessories),
         ("keep_awake", &mut modules.keep_awake),
     ] {
@@ -58,7 +59,7 @@ mod tests {
     #[test]
     fn on_off_settings_parse_and_a_malformed_one_keeps_its_default() {
         let loaded = parse(
-            "schema_version = 3\n[overlay]\nmicrophone = false\nrecording = \"no\"\nalerts = false\nvolume = false\nmicrophone_level = \"no\"\nkeyboard_light = true\naccessories = false\nkeep_awake = \"no\"\naccessory_warning = 35\naccessory_critical = 15\n[startup]\nwhats_new = \"no\"\n",
+            "schema_version = 3\n[overlay]\nmicrophone = false\nrecording = \"no\"\nalerts = false\nvolume = false\nmicrophone_level = \"no\"\nkeyboard_light = true\nkeyboard_layout = \"no\"\naccessories = false\nkeep_awake = \"no\"\naccessory_warning = 35\naccessory_critical = 15\n[startup]\nwhats_new = \"no\"\n",
         )
         .expect("document itself is valid TOML");
         let overlay = loaded.configuration.overlay;
@@ -83,6 +84,7 @@ mod tests {
             warned,
             [
                 "overlay.keep_awake",
+                "overlay.keyboard_layout",
                 "overlay.microphone_level",
                 "overlay.recording",
                 "startup.whats_new"
@@ -94,6 +96,12 @@ mod tests {
         assert!(
             !without.configuration.overlay.keep_awake,
             "an explicit false is kept"
+        );
+        let layout_off = parse("schema_version = 3\n[overlay]\nkeyboard_layout = false\n")
+            .expect("document itself is valid TOML");
+        assert!(
+            !layout_off.configuration.overlay.keyboard_layout,
+            "the keyboard layout module is on by default and can be turned off"
         );
         assert!(
             parse("schema_version = 3\n[overlay]\nalerts = false\n")
