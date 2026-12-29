@@ -324,7 +324,7 @@ Pull requests run the checks in parallel jobs instead of one serial job:
 | Job | What it runs |
 | --- | --- |
 | `Lint` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, and the same clippy with `KESTREL_LAYER_SHELL=off` |
-| `Quality and test` | installs `cargo-nextest`, runs `cargo build --workspace --all-targets`, then `cargo nextest run --workspace --all-targets --profile ci` with a private PulseAudio server and `KESTREL_REQUIRE_TEST_TOOLS=1`, so a test that cannot find its tool fails instead of skipping; uploads the JUnit report. While the runner trial is in place the job also runs `cargo test --workspace --all-targets` once afterwards and prints both wall times |
+| `Quality and test` | installs `cargo-nextest`, runs `cargo build --workspace --all-targets`, then `cargo nextest run --workspace --all-targets --profile ci` with a private PulseAudio server and `KESTREL_REQUIRE_TEST_TOOLS=1`, so a test that cannot find its tool fails instead of skipping; uploads the JUnit report |
 | `Idle cost` | builds the debug binary and runs `scripts/idle-measure.sh` against `scripts/idle-baseline.json` |
 | `Recovery checks` | builds the debug binary and runs `scripts/recovery-checks.sh` |
 | `Clipboard clean session` | `scripts/clipboard-clean-session.sh` |
