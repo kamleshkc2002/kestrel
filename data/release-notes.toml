@@ -5,5 +5,13 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "capture.screenshot"
+text = "On Sway and other wlroots desktops, a single click in the area selection captures the whole display under the pointer."
+
+[[change]]
+feature = "capture.screenshot"
+text = "The screenshot editor keeps all its buttons on screen on smaller displays."
+
+[[change]]
 feature = "audio.mixer"
 text = "You can leave chosen applications out of the mixer: their streams stay listed read-only with their level and output, and including them again needs no restart."
