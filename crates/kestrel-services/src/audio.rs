@@ -23,7 +23,7 @@ pub enum AudioCycleDirection {
     Previous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPolicy {
     /// Maximum requested volume, including boost.
     pub boost_percent: u8,
@@ -32,6 +32,8 @@ pub struct AudioPolicy {
     /// The volume reapplied after output loss under `ResetVolume`.
     pub disconnect_volume_percent: u8,
     pub include_inactive_streams: bool,
+    /// Application identities left out of mixer control.
+    pub excluded_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +78,14 @@ impl AudioPolicy {
             disconnect_policy: configuration.disconnect_policy,
             disconnect_volume_percent: configuration.disconnect_volume_percent,
             include_inactive_streams: configuration.include_inactive_streams,
+            excluded_apps: configuration.excluded_apps.clone(),
         }
+    }
+
+    /// Whether the stream's application is left out of mixer control.
+    pub fn excludes(&self, stream: &PlaybackStream) -> bool {
+        kestrel_core::audio_identity_position(stream.application_id.as_deref(), &self.excluded_apps)
+            .is_some()
     }
 
     pub fn validate(&self) -> Result<Self, AudioPolicyError> {
@@ -95,7 +104,7 @@ impl AudioPolicy {
                 requested: self.disconnect_volume_percent,
             });
         }
-        Ok(*self)
+        Ok(self.clone())
     }
 
     pub fn with_boost_percent(mut self, boost_percent: u8) -> Self {
@@ -303,10 +312,12 @@ pub struct AudioSnapshot {
     pub boost_ceiling_percent: u8,
     pub last_switch: Option<AudioSwitchOutcome>,
     pub last_reconcile: Option<AudioReconcileOutcome>,
+    /// IDs of listed streams left out of mixer control by application.
+    pub excluded_stream_ids: BTreeSet<u32>,
 }
 
 impl AudioSnapshot {
-    fn unavailable(policy: AudioPolicy) -> Self {
+    fn unavailable(policy: &AudioPolicy) -> Self {
         Self {
             availability: AudioAvailability::Unavailable,
             outputs: Vec::new(),
@@ -315,6 +326,7 @@ impl AudioSnapshot {
             boost_ceiling_percent: policy.boost_percent,
             last_switch: None,
             last_reconcile: None,
+            excluded_stream_ids: BTreeSet::new(),
         }
     }
 
@@ -356,6 +368,7 @@ pub enum AudioCommandError {
     VolumeOutOfRange { requested: u8, maximum: u8 },
     UnknownStream { stream_id: u32 },
     ReadOnlyStream { stream_id: u32 },
+    ExcludedStream { stream_id: u32 },
     UnknownOutput { output_id: u32 },
     UnknownPort { output_id: u32, port: String },
     NoAlternateOutput,
@@ -378,6 +391,12 @@ impl fmt::Display for AudioCommandError {
                 write!(
                     formatter,
                     "stream {stream_id} does not accept volume changes"
+                )
+            }
+            Self::ExcludedStream { stream_id } => {
+                write!(
+                    formatter,
+                    "stream {stream_id} belongs to an application left out of the mixer"
                 )
             }
             Self::UnknownOutput { output_id } => {
@@ -440,6 +459,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
 
     pub fn with_policy(backend: B, policy: AudioPolicy) -> Result<Self, AudioPolicyError> {
         let policy = policy.validate()?;
+        let latest = AudioSnapshot::unavailable(&policy);
         Ok(Self {
             backend,
             policy,
@@ -449,7 +469,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
             discovered: None,
             last_switch: None,
             last_reconcile: None,
-            latest: AudioSnapshot::unavailable(policy),
+            latest,
             capability: CapabilityReport::new(
                 kestrel_platform::audio::FEATURE_ID,
                 CapabilityStatus::Unsupported {
@@ -473,7 +493,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
     }
 
     pub fn policy(&self) -> AudioPolicy {
-        self.policy
+        self.policy.clone()
     }
 
     pub fn set_policy(&mut self, policy: AudioPolicy) -> Result<(), AudioPolicyError> {
@@ -514,7 +534,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 self.last_reconcile = None;
                 self.zero_muted_streams.clear();
                 self.zero_muted_outputs.clear();
-                self.latest = AudioSnapshot::unavailable(self.policy);
+                self.latest = AudioSnapshot::unavailable(&self.policy);
                 return Err(error);
             }
         };
@@ -700,7 +720,11 @@ impl<B: AudioBackend> AudioMixerService<B> {
                     discovery
                         .streams
                         .iter()
-                        .filter(|stream| !stream.corked && stream.output_id != output_id)
+                        .filter(|stream| {
+                            !stream.corked
+                                && stream.output_id != output_id
+                                && !self.policy.excludes(stream)
+                        })
                         .map(|stream| stream.id)
                         .collect::<Vec<_>>()
                 })
@@ -787,7 +811,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
         let affected = discovery
             .streams
             .iter()
-            .filter(|stream| lost.contains(&stream.output_id))
+            .filter(|stream| lost.contains(&stream.output_id) && !self.policy.excludes(stream))
             .map(|stream| stream.id)
             .collect::<Vec<_>>();
 
@@ -873,8 +897,8 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 stream_id,
                 volume_percent,
             } => {
+                let stream = self.controllable_stream(*stream_id)?;
                 self.check_volume(*volume_percent)?;
-                let stream = self.stream(*stream_id)?;
                 if !stream.volume_writable {
                     return Err(AudioCommandError::ReadOnlyStream {
                         stream_id: *stream_id,
@@ -882,13 +906,13 @@ impl<B: AudioBackend> AudioMixerService<B> {
                 }
             }
             AudioCommand::SetStreamMute { stream_id, .. } => {
-                self.stream(*stream_id)?;
+                self.controllable_stream(*stream_id)?;
             }
             AudioCommand::MoveStream {
                 stream_id,
                 output_id,
             } => {
-                self.stream(*stream_id)?;
+                self.controllable_stream(*stream_id)?;
                 self.output(*output_id)?;
             }
             AudioCommand::SetOutputVolume {
@@ -945,6 +969,15 @@ impl<B: AudioBackend> AudioMixerService<B> {
             .ok_or(AudioCommandError::UnknownStream { stream_id })
     }
 
+    /// A stream that exists and whose application is not left out of the mixer.
+    fn controllable_stream(&self, stream_id: u32) -> Result<&PlaybackStream, AudioCommandError> {
+        let stream = self.stream(stream_id)?;
+        if self.policy.excludes(stream) {
+            return Err(AudioCommandError::ExcludedStream { stream_id });
+        }
+        Ok(stream)
+    }
+
     fn output(&self, output_id: u32) -> Result<&OutputDevice, AudioCommandError> {
         self.discovered
             .as_ref()
@@ -975,12 +1008,14 @@ impl<B: AudioBackend> AudioMixerService<B> {
         };
         // Pinned applications first, in their order; the rest keep server order.
         streams.sort_by_key(|stream| {
-            stream
-                .application_id
-                .as_ref()
-                .and_then(|id| self.favorites.iter().position(|favorite| favorite == id))
+            kestrel_core::audio_identity_position(stream.application_id.as_deref(), &self.favorites)
                 .unwrap_or(usize::MAX)
         });
+        let excluded_stream_ids = streams
+            .iter()
+            .filter(|stream| self.policy.excludes(stream))
+            .map(|stream| stream.id)
+            .collect();
         let availability = if discovery.outputs.is_empty() {
             AudioAvailability::NoOutputDevices
         } else if active_count == 0 {
@@ -996,6 +1031,7 @@ impl<B: AudioBackend> AudioMixerService<B> {
             boost_ceiling_percent: self.policy.boost_percent,
             last_switch: self.last_switch.clone(),
             last_reconcile: self.last_reconcile.clone(),
+            excluded_stream_ids,
         }
     }
 
@@ -2660,5 +2696,250 @@ mod tests {
             .map(|stream| stream.id)
             .collect();
         assert_eq!(order, [3, 1, 2, 4]);
+    }
+
+    fn application_stream(
+        id: u32,
+        output_id: u32,
+        volume_percent: u8,
+        application: &str,
+    ) -> PlaybackStream {
+        PlaybackStream {
+            application_id: Some(application.to_owned()),
+            ..stream(id, output_id, volume_percent)
+        }
+    }
+
+    #[test]
+    fn excluded_streams_stay_listed_and_refuse_every_stream_command() {
+        let initial = discovery(
+            vec![output(3, true, 50), output(4, false, 50)],
+            vec![
+                application_stream(7, 3, 65, "player"),
+                application_stream(8, 3, 40, "browser"),
+            ],
+        );
+        let updated = discovery(
+            vec![output(3, true, 50), output(4, false, 50)],
+            vec![
+                application_stream(7, 3, 65, "player"),
+                application_stream(8, 3, 45, "browser"),
+            ],
+        );
+        let (backend, log) = fake([
+            initial.clone(),
+            initial.clone(),
+            initial.clone(),
+            initial,
+            updated,
+        ]);
+        let policy = AudioPolicy {
+            excluded_apps: vec!["player".into()],
+            ..AudioPolicy::default()
+        };
+        let mut service = AudioMixerService::with_policy(backend, policy).expect("policy is valid");
+        let snapshot = service.refresh().expect("initial discovery");
+
+        assert_eq!(
+            snapshot
+                .streams
+                .iter()
+                .map(|stream| stream.id)
+                .collect::<Vec<_>>(),
+            vec![7, 8],
+            "an excluded stream stays listed"
+        );
+        assert_eq!(snapshot.streams[0].volume_percent, Some(65));
+        assert_eq!(snapshot.streams[0].output_id, 3);
+        assert!(snapshot.excluded_stream_ids.contains(&7));
+        assert!(!snapshot.excluded_stream_ids.contains(&8));
+
+        for command in [
+            AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 90,
+            },
+            AudioCommand::SetStreamMute {
+                stream_id: 7,
+                muted: true,
+            },
+            AudioCommand::MoveStream {
+                stream_id: 7,
+                output_id: 4,
+            },
+        ] {
+            let failure = service
+                .execute(command)
+                .expect_err("an excluded stream refuses control");
+            assert_eq!(
+                failure.error,
+                AudioCommandError::ExcludedStream { stream_id: 7 }
+            );
+            assert!(failure.snapshot.excluded_stream_ids.contains(&7));
+        }
+        assert!(log.borrow().volume_calls.is_empty());
+        assert!(log.borrow().mute_calls.is_empty());
+        assert!(log.borrow().move_calls.is_empty());
+
+        let snapshot = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 8,
+                volume_percent: 45,
+            })
+            .expect("other streams stay controllable");
+        assert_eq!(log.borrow().volume_calls, vec![(8, 45)]);
+        assert_eq!(snapshot.streams[1].volume_percent, Some(45));
+    }
+
+    #[test]
+    fn output_switch_leaves_excluded_streams_on_their_output() {
+        let before = discovery(
+            vec![output(3, true, 50), output(4, false, 50)],
+            vec![
+                application_stream(7, 3, 65, "player"),
+                application_stream(8, 3, 40, "browser"),
+            ],
+        );
+        let after = discovery(
+            vec![output(3, false, 50), output(4, true, 50)],
+            vec![
+                application_stream(7, 3, 65, "player"),
+                application_stream(8, 4, 40, "browser"),
+            ],
+        );
+        let (backend, log) = fake([before, after]);
+        let policy = AudioPolicy {
+            output_switch: AudioOutputSwitch::AllStreams,
+            excluded_apps: vec!["player".into()],
+            ..AudioPolicy::default()
+        };
+        let mut service = AudioMixerService::with_policy(backend, policy).expect("policy is valid");
+        service.refresh().expect("initial discovery");
+
+        let snapshot = service
+            .execute(AudioCommand::SetDefaultOutput { output_id: 4 })
+            .expect("the default output switches");
+
+        assert_eq!(log.borrow().default_calls, vec!["output-4".to_string()]);
+        assert_eq!(log.borrow().move_calls, vec![(8, 4)]);
+        let switch = snapshot.last_switch.as_ref().expect("switch recorded");
+        assert_eq!(switch.moved_streams, 1);
+        assert_eq!(
+            snapshot
+                .streams
+                .iter()
+                .find(|stream| stream.id == 7)
+                .map(|stream| stream.output_id),
+            Some(3)
+        );
+        assert_eq!(
+            snapshot
+                .streams
+                .iter()
+                .find(|stream| stream.id == 8)
+                .map(|stream| stream.output_id),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn output_loss_reconciliation_skips_excluded_streams() {
+        let before = discovery(
+            vec![output(3, true, 50), output(4, false, 50)],
+            vec![
+                application_stream(7, 4, 65, "player"),
+                application_stream(8, 4, 80, "browser"),
+            ],
+        );
+        let stale = discovery(
+            vec![output(3, true, 50)],
+            vec![
+                application_stream(7, 4, 65, "player"),
+                application_stream(8, 4, 80, "browser"),
+            ],
+        );
+        let repaired = discovery(
+            vec![output(3, true, 50)],
+            vec![
+                application_stream(7, 3, 65, "player"),
+                application_stream(8, 3, 40, "browser"),
+            ],
+        );
+        let (backend, log) = fake([before, stale, repaired]);
+        let policy = AudioPolicy {
+            disconnect_policy: AudioDisconnectPolicy::ResetVolume,
+            disconnect_volume_percent: 40,
+            excluded_apps: vec!["player".into()],
+            ..AudioPolicy::default()
+        };
+        let mut service = AudioMixerService::with_policy(backend, policy).expect("policy is valid");
+        service.refresh().expect("initial discovery");
+
+        let snapshot = service.refresh().expect("device loss is reconciled");
+
+        let reconcile = snapshot.last_reconcile.as_ref().expect("loss recorded");
+        assert_eq!(reconcile.lost_output_ids, vec![4]);
+        assert_eq!(reconcile.rehomed_streams, 1);
+        assert_eq!(reconcile.volume_resets, 1);
+        assert_eq!(log.borrow().move_calls, vec![(8, 3)]);
+        assert_eq!(log.borrow().volume_calls, vec![(8, 40)]);
+    }
+
+    #[test]
+    fn removing_an_exclusion_restores_control_without_restarting() {
+        let initial = discovery(
+            vec![output(3, true, 50)],
+            vec![
+                application_stream(7, 3, 65, "player"),
+                application_stream(8, 3, 40, "browser"),
+            ],
+        );
+        let updated = discovery(
+            vec![output(3, true, 50)],
+            vec![
+                application_stream(7, 3, 70, "player"),
+                application_stream(8, 3, 40, "browser"),
+            ],
+        );
+        let (backend, log) = fake([initial.clone(), initial, updated]);
+        let policy = AudioPolicy {
+            excluded_apps: vec!["player".into()],
+            ..AudioPolicy::default()
+        };
+        let mut service = AudioMixerService::with_policy(backend, policy).expect("policy is valid");
+        service.refresh().expect("initial discovery");
+        service.set_favorites(vec!["player".into()]);
+
+        let failure = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 70,
+            })
+            .expect_err("the excluded stream is refused");
+        assert_eq!(
+            failure.error,
+            AudioCommandError::ExcludedStream { stream_id: 7 }
+        );
+
+        let mut policy = service.policy();
+        policy.excluded_apps.clear();
+        service
+            .set_policy(policy)
+            .expect("the updated policy is valid");
+        assert!(service.latest().excluded_stream_ids.is_empty());
+        assert_eq!(
+            service.latest().streams[0].id,
+            7,
+            "the stream stays listed with its saved level"
+        );
+
+        let snapshot = service
+            .execute(AudioCommand::SetStreamVolume {
+                stream_id: 7,
+                volume_percent: 70,
+            })
+            .expect("removing the exclusion restores control");
+        assert_eq!(log.borrow().volume_calls, vec![(7, 70)]);
+        assert_eq!(snapshot.streams[0].volume_percent, Some(70));
     }
 }

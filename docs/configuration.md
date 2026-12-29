@@ -17,6 +17,12 @@ Feature IDs, `config.toml` keys, and `kestrel --command` IDs are covered by the
 [compatibility promise](stability.md): a rename or removal goes through a
 schema migration and keeps files written by earlier releases readable.
 
+`[audio] excluded_apps` lists up to 32 application identities whose streams stay
+listed but read-only in the mixer. It is empty by default; no application is
+excluded unless you add it on the Audio page. Matching uses the stream's
+application identity, then its process binary, then its application name, the
+same identity pins use.
+
 `[ui] close_action` is `ask` (the default), `minimize`, or `quit`. With `ask`,
 the first close asks whether to keep running in the background and saves that
 answer as `minimize` or `quit`. Files written by older builds contain

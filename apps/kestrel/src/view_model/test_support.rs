@@ -116,6 +116,7 @@ pub(crate) fn audio_snapshot(streams: Vec<PlaybackStream>, inactive: usize) -> A
             volume_resets: 1,
             failures: 0,
         }),
+        excluded_stream_ids: std::collections::BTreeSet::new(),
     }
 }
 

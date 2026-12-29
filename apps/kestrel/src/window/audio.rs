@@ -372,20 +372,28 @@ pub(super) fn build_audio_controls(
             "{}: {}",
             stream.title, stream.detail
         ))]);
-        row.add_suffix(&build_audio_level_controls(
+        let level = build_audio_level_controls(
             AudioLevelTarget::Stream(stream.id),
             &stream.title,
             stream.volume_percent.unwrap_or(0),
             stream.muted,
-            stream.volume_writable,
+            stream.volume_writable && !stream.excluded,
             audio.boost_ceiling_percent,
             commands,
-        ));
+        );
+        if stream.excluded {
+            level.set_sensitive(false);
+            level.set_tooltip_text(Some("Left out of the mixer, read-only"));
+        }
+        row.add_suffix(&level);
         if let Some(pin) = build_pin_controls(stream, commands) {
             row.add_suffix(&pin);
         }
+        if let Some(exclusion) = build_exclusion_control(stream, commands) {
+            row.add_suffix(&exclusion);
+        }
         streams.add(&row);
-        if routable {
+        if routable && !stream.excluded {
             streams.add(&build_audio_route_row(stream, &audio.outputs, commands));
         }
     }
@@ -515,6 +523,31 @@ fn build_pin_controls(
     send_on_click(&pin, commands, edit);
     controls.append(&pin);
     Some(controls)
+}
+
+fn build_exclusion_control(
+    stream: &AudioStreamViewModel,
+    commands: &Sender<ApplicationCommand>,
+) -> Option<gtk::Button> {
+    let application_id = stream.application_id.clone()?;
+    // The lock shows the stream's state: closed while it is left out of the
+    // mixer, open while Kestrel controls it. The label names the action.
+    let (icon, label, edit) = if stream.excluded {
+        (
+            "changes-prevent-symbolic",
+            format!("Include {} in the mixer", stream.title),
+            AudioPreferenceEdit::IncludeApplication(application_id),
+        )
+    } else {
+        (
+            "changes-allow-symbolic",
+            format!("Leave {} out of the mixer", stream.title),
+            AudioPreferenceEdit::ExcludeApplication(application_id),
+        )
+    };
+    let button = icon_button(icon, &label, true);
+    send_on_click(&button, commands, edit);
+    Some(button)
 }
 
 fn build_priority_group(

@@ -3,3 +3,7 @@
 #
 # One [[change]] per user-visible change: `feature` is a registered feature ID
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
+
+[[change]]
+feature = "audio.mixer"
+text = "You can leave chosen applications out of the mixer: their streams stay listed read-only with their level and output, and including them again needs no restart."

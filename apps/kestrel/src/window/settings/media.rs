@@ -1,10 +1,12 @@
 //! Audio policy, screenshot limit, and screen tool settings.
 
-use crate::window::widgets::{on_spin_row_settled, plain_row};
+use crate::window::widgets::{icon_button, on_spin_row_settled, plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Align, accessible::Property};
-use kestrel::{ApplicationCommand, ApplicationViewModel, AudioSettingsCommand};
+use kestrel::{
+    ApplicationCommand, ApplicationViewModel, AudioPreferenceEdit, AudioSettingsCommand,
+};
 
 pub(super) fn add_audio_policy_group(
     group: &adw::PreferencesGroup,
@@ -182,6 +184,89 @@ pub(super) fn add_audio_policy_group(
     ));
 
     group.add(&audio_group);
+
+    let excluded_group = adw::PreferencesGroup::builder()
+        .title("Applications left out of the mixer")
+        .description(format!(
+            "Up to {} application identities whose streams stay listed but cannot be \
+             controlled from Kestrel. Matched by application identity, then process binary, \
+             then application name.",
+            kestrel_core::MAX_MIXER_EXCLUSIONS
+        ))
+        .build();
+    let excluded_full = audio.excluded_apps.len() >= kestrel_core::MAX_MIXER_EXCLUSIONS;
+    let add_excluded = adw::EntryRow::builder()
+        .title("Add an application identity")
+        .show_apply_button(true)
+        .build();
+    add_excluded.set_sensitive(!excluded_full);
+    add_excluded.update_property(&[Property::Description(
+        "Enter an application identity, process binary, or application name to leave out of \
+         the mixer",
+    )]);
+    let sender = commands.clone();
+    let current_excluded = audio.excluded_apps.clone();
+    add_excluded.connect_apply(move |row| {
+        let identity = row.text().trim().to_owned();
+        let valid = current_excluded.len() < kestrel_core::MAX_MIXER_EXCLUSIONS
+            && !current_excluded
+                .iter()
+                .any(|existing| existing == &identity)
+            && kestrel_core::valid_audio_identity_list(
+                std::slice::from_ref(&identity),
+                kestrel_core::MAX_MIXER_EXCLUSIONS,
+            );
+        if valid {
+            row.remove_css_class("error");
+            row.set_text("");
+            let _ = sender.try_send(ApplicationCommand::AudioSettings(
+                AudioSettingsCommand::Preference(AudioPreferenceEdit::ExcludeApplication(identity)),
+            ));
+        } else {
+            row.add_css_class("error");
+        }
+    });
+    filter_rows.push((
+        add_excluded.clone().upcast(),
+        "audio excluded applications left out mixer read-only identity add".to_owned(),
+    ));
+    excluded_group.add(&add_excluded);
+
+    if audio.excluded_apps.is_empty() {
+        let row = plain_row()
+            .title("No applications are left out of the mixer")
+            .sensitive(false)
+            .build();
+        excluded_group.add(&row);
+    }
+    for application_id in &audio.excluded_apps {
+        let row = plain_row()
+            .title(application_id)
+            .subtitle("Streams stay listed read-only")
+            .subtitle_lines(0)
+            .build();
+        let remove = icon_button(
+            "list-remove-symbolic",
+            &format!("Include {application_id} in the mixer"),
+            true,
+        );
+        let sender = commands.clone();
+        let identity = application_id.clone();
+        remove.connect_clicked(move |_| {
+            let _ = sender.try_send(ApplicationCommand::AudioSettings(
+                AudioSettingsCommand::Preference(AudioPreferenceEdit::IncludeApplication(
+                    identity.clone(),
+                )),
+            ));
+        });
+        row.add_suffix(&remove);
+        filter_rows.push((
+            row.clone().upcast(),
+            format!("audio excluded applications left out mixer read-only {application_id}"),
+        ));
+        excluded_group.add(&row);
+    }
+    group.add(&excluded_group);
 }
 
 pub(super) fn add_screenshot_limits_group(

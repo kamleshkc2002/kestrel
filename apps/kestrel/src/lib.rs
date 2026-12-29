@@ -397,7 +397,8 @@ pub enum AudioDirection {
     Input,
 }
 
-/// Edit to saved device rankings or pinned mixer applications.
+/// Edit to saved device rankings, pinned mixer applications, or mixer
+/// exclusions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioPreferenceEdit {
     /// Appends a device name to the ranking.
@@ -425,6 +426,10 @@ pub enum AudioPreferenceEdit {
         application_id: String,
         toward: PanelMoveDirection,
     },
+    /// Leaves an application out of mixer control.
+    ExcludeApplication(String),
+    /// Restores an application to mixer control.
+    IncludeApplication(String),
 }
 
 impl AudioPreferenceEdit {
@@ -468,6 +473,14 @@ impl AudioPreferenceEdit {
                 application_id,
                 toward,
             } => move_entry(&mut audio.mixer_favorites, application_id, *toward),
+            Self::ExcludeApplication(application_id) => append_bounded(
+                &mut audio.excluded_apps,
+                application_id,
+                kestrel_core::MAX_MIXER_EXCLUSIONS,
+            ),
+            Self::IncludeApplication(application_id) => {
+                remove_entry(&mut audio.excluded_apps, application_id)
+            }
         }
     }
 }
@@ -1007,5 +1020,36 @@ mod tests {
         assert!(!AudioPreferenceEdit::Pin("one-more".to_owned()).apply(&mut audio));
         assert_eq!(audio.mixer_favorites.len(), MAX_MIXER_FAVORITES);
         assert!(audio.validate().is_ok());
+    }
+
+    #[test]
+    fn exclusions_stop_at_the_limit_and_leave_pins_untouched() {
+        use kestrel_core::MAX_MIXER_EXCLUSIONS;
+
+        let mut audio = AudioConfiguration::default();
+        assert!(AudioPreferenceEdit::Pin("player".to_owned()).apply(&mut audio));
+        assert!(AudioPreferenceEdit::ExcludeApplication("player".to_owned()).apply(&mut audio));
+        assert!(
+            !AudioPreferenceEdit::ExcludeApplication("player".to_owned()).apply(&mut audio),
+            "already excluded"
+        );
+        assert!(audio.mixer_favorites.contains(&"player".to_owned()));
+        for index in 1..MAX_MIXER_EXCLUSIONS {
+            assert!(
+                AudioPreferenceEdit::ExcludeApplication(format!("app-{index}")).apply(&mut audio)
+            );
+        }
+        assert!(!AudioPreferenceEdit::ExcludeApplication("one-more".to_owned()).apply(&mut audio));
+        assert_eq!(audio.excluded_apps.len(), MAX_MIXER_EXCLUSIONS);
+        assert_eq!(audio.mixer_favorites, ["player"], "the saved pin is kept");
+        assert!(audio.validate().is_ok());
+        assert!(AudioPreferenceEdit::IncludeApplication("player".to_owned()).apply(&mut audio));
+        assert!(!audio.excluded_apps.contains(&"player".to_owned()));
+        assert_eq!(audio.mixer_favorites, ["player"]);
+        assert!(
+            !AudioPreferenceEdit::IncludeApplication("player".to_owned()).apply(&mut audio),
+            "removing an absent exclusion is a no-op"
+        );
+        assert!(!AudioPreferenceEdit::ExcludeApplication(String::new()).apply(&mut audio));
     }
 }

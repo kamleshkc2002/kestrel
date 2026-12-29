@@ -25,6 +25,8 @@ pub struct AudioViewModel {
     pub inactive_streams: usize,
     pub policy: AudioPolicyViewModel,
     pub output_priority: DevicePriorityViewModel,
+    /// Saved application identities left out of the mixer.
+    pub excluded_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,8 @@ pub struct AudioStreamViewModel {
     pub application_id: Option<String>,
     /// Position among pinned applications and how many are pinned.
     pub pinned: Option<(usize, usize)>,
+    /// Whether the stream's application is left out of mixer control.
+    pub excluded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +184,7 @@ impl AudioViewModel {
                 inactive_streams: 0,
                 policy: policy_view,
                 output_priority,
+                excluded_apps: configuration.excluded_apps.clone(),
             };
         };
 
@@ -196,24 +201,28 @@ impl AudioViewModel {
         let streams = snapshot
             .streams
             .iter()
-            .map(|stream| AudioStreamViewModel {
-                id: stream.id,
-                title: stream
-                    .application_name
-                    .clone()
-                    .or_else(|| stream.media_name.clone())
-                    .unwrap_or_else(|| stream.name.clone()),
-                detail: audio_stream_detail(stream, &snapshot.outputs),
-                volume_percent: stream.volume_percent,
-                volume_writable: stream.volume_writable,
-                muted: stream.muted,
-                output_id: stream.output_id,
-                application_id: stream.application_id.clone(),
-                pinned: stream
-                    .application_id
-                    .as_ref()
-                    .and_then(|id| favorites.iter().position(|favorite| favorite == id))
+            .map(|stream| {
+                let excluded = snapshot.excluded_stream_ids.contains(&stream.id);
+                AudioStreamViewModel {
+                    id: stream.id,
+                    title: stream
+                        .application_name
+                        .clone()
+                        .or_else(|| stream.media_name.clone())
+                        .unwrap_or_else(|| stream.name.clone()),
+                    detail: audio_stream_detail(stream, &snapshot.outputs, excluded),
+                    volume_percent: stream.volume_percent,
+                    volume_writable: stream.volume_writable,
+                    muted: stream.muted,
+                    output_id: stream.output_id,
+                    application_id: stream.application_id.clone(),
+                    pinned: kestrel_core::audio_identity_position(
+                        stream.application_id.as_deref(),
+                        favorites,
+                    )
                     .map(|index| (index, favorites.len())),
+                    excluded,
+                }
             })
             .collect();
 
@@ -230,6 +239,7 @@ impl AudioViewModel {
             inactive_streams: snapshot.inactive_streams,
             policy: policy_view,
             output_priority,
+            excluded_apps: configuration.excluded_apps.clone(),
         }
     }
 }
@@ -386,13 +396,18 @@ fn audio_output_detail(output: &kestrel_platform::audio::OutputDevice) -> String
 fn audio_stream_detail(
     stream: &kestrel_platform::audio::PlaybackStream,
     outputs: &[kestrel_platform::audio::OutputDevice],
+    excluded: bool,
 ) -> String {
     let target = outputs
         .iter()
         .find(|output| output.id == stream.output_id)
         .map(|output| output.description.clone())
         .unwrap_or_else(|| "Output no longer available".to_owned());
-    let mut parts = vec![format!("Playing on {target}")];
+    let mut parts = Vec::new();
+    if excluded {
+        parts.push("Left out of the mixer, read-only".to_owned());
+    }
+    parts.push(format!("Playing on {target}"));
     if let Some(media) = &stream.media_name {
         parts.push(media.clone());
     }
@@ -470,6 +485,7 @@ mod tests {
             disconnect_policy: kestrel_core::AudioDisconnectPolicy::ResetVolume,
             disconnect_volume_percent: 80,
             include_inactive_streams: false,
+            excluded_apps: Vec::new(),
         };
         let view_model = ApplicationViewModel::new(
             std::iter::empty(),
@@ -792,5 +808,35 @@ mod tests {
                 .detail
                 .contains("Output no longer available")
         );
+    }
+
+    #[test]
+    fn excluded_streams_present_read_only_with_reason_and_keep_level_and_pin() {
+        let mut configuration = ApplicationConfiguration::default();
+        configuration.audio.mixer_favorites = vec!["application-7".into()];
+        configuration.audio.excluded_apps = vec!["application-7".into()];
+        let mut snapshot = audio_snapshot(
+            vec![audio_stream(7, 3, false), audio_stream(8, 3, false)],
+            0,
+        );
+        snapshot.excluded_stream_ids.insert(7);
+        let view_model = AudioViewModel::from_presentation(
+            &configuration.audio,
+            AudioPresentation {
+                snapshot: Some(&snapshot),
+                running: true,
+                policy: AudioPolicy::from_configuration(&configuration.audio),
+            },
+        );
+
+        let excluded = &view_model.streams[0];
+        assert!(excluded.excluded);
+        assert_eq!(excluded.volume_percent, Some(60), "the level stays shown");
+        assert_eq!(excluded.output_id, 3, "the output stays shown");
+        assert_eq!(excluded.pinned, Some((0, 1)), "the pin is kept");
+        assert!(excluded.detail.contains("Left out of the mixer, read-only"));
+        assert!(excluded.detail.contains("Device 3"));
+        assert!(!view_model.streams[1].excluded);
+        assert_eq!(view_model.excluded_apps, ["application-7"]);
     }
 }

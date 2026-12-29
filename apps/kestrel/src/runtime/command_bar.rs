@@ -1041,6 +1041,7 @@ mod tests {
             boost_ceiling_percent: 130,
             last_switch: None,
             last_reconcile: None,
+            excluded_stream_ids: std::collections::BTreeSet::new(),
         };
 
         let items = ApplicationRuntime::output_port_items_for(&snapshot);

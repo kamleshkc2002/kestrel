@@ -111,6 +111,7 @@ mod tests {
         "audio.boost_percent",
         "audio.disconnect_policy",
         "audio.disconnect_volume_percent",
+        "audio.excluded_apps",
         "audio.follow_input_priority",
         "audio.follow_output_priority",
         "audio.include_inactive_streams",
