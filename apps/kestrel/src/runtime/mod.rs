@@ -305,6 +305,8 @@ pub struct ApplicationRuntime {
     desktop_entry: crate::desktop_entry::DesktopEntry,
     /// Whether the overlay's keyboard layout module is switched on.
     keyboard_layout_enabled: bool,
+    /// Detects the layout source from the session, replaceable for tests.
+    keyboard_layout_detection: Box<dyn Fn() -> KeyboardLayoutDetection + Send + Sync>,
     /// The detected keyboard layout source and its capability report.
     keyboard_layout_capability: Option<CapabilityReport>,
     keyboard_layout: Option<KeyboardLayoutService>,
@@ -755,6 +757,7 @@ impl ApplicationRuntime {
             setup_done,
             desktop_entry: crate::desktop_entry::DesktopEntry::from_environment(),
             keyboard_layout_enabled: configuration.overlay.keyboard_layout,
+            keyboard_layout_detection: Box::new(KeyboardLayoutDetection::detect),
             keyboard_layout_capability: None,
             keyboard_layout: None,
         };

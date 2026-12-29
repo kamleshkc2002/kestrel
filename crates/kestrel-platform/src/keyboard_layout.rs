@@ -90,7 +90,12 @@ impl KeyboardLayoutDetection {
     /// Reads session evidence and probes each source in order without changing
     /// anything.
     pub fn detect() -> Self {
-        detect_with(&DetectionEnvironment::from_env())
+        Self::detect_in(&DetectionEnvironment::from_env())
+    }
+
+    /// Probes each source in `environment` in order without changing anything.
+    pub fn detect_in(environment: &DetectionEnvironment) -> Self {
+        detect_with(environment)
     }
 
     pub fn capability(&self) -> CapabilityReport {
@@ -113,7 +118,7 @@ impl KeyboardLayoutDetection {
     }
 }
 
-struct DetectionEnvironment {
+pub struct DetectionEnvironment {
     sway_socket: Option<PathBuf>,
     session_bus_address: Option<String>,
     x11_display: Option<String>,
@@ -122,6 +127,17 @@ struct DetectionEnvironment {
 }
 
 impl DetectionEnvironment {
+    /// An environment with only a Sway IPC socket configured.
+    pub fn from_sway_socket(socket: PathBuf) -> Self {
+        Self {
+            sway_socket: Some(socket),
+            session_bus_address: None,
+            x11_display: None,
+            x11_session: false,
+            wayland: false,
+        }
+    }
+
     fn from_env() -> Self {
         let session_type = env::var("XDG_SESSION_TYPE").ok();
         let wayland = env::var_os("WAYLAND_DISPLAY").is_some()

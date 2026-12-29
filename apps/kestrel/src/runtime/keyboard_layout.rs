@@ -25,7 +25,7 @@ impl ApplicationRuntime {
         if self.keyboard_layout.is_some() || self.keyboard_layout_capability.is_some() {
             return;
         }
-        let detection = KeyboardLayoutDetection::detect();
+        let detection = (self.keyboard_layout_detection)();
         self.keyboard_layout_capability = Some(detection.capability());
         if let Some(source) = detection.into_source() {
             let mut service = KeyboardLayoutService::new(source, self.keyboard_layout_notifier());
@@ -33,6 +33,16 @@ impl ApplicationRuntime {
                 self.keyboard_layout = Some(service);
             }
         }
+    }
+
+    /// Replaces the session detection used for the layout source, so a test can
+    /// point it at a private socket without changing the process environment.
+    #[doc(hidden)]
+    pub fn set_keyboard_layout_detection(
+        &mut self,
+        detect: impl Fn() -> KeyboardLayoutDetection + Send + Sync + 'static,
+    ) {
+        self.keyboard_layout_detection = Box::new(detect);
     }
 
     /// Builds the source-thread callback that queues one overlay update.
