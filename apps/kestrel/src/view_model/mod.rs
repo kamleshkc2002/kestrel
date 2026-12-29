@@ -108,8 +108,8 @@ pub use monitor::{
 };
 pub use overlay::{
     AccessoryLevel, AccessoryReading, CONTROL_FEEDBACK, ControlFeedback, ControlReadings,
-    MicrophoneReading, OverlayItem, OverlaySources, OverlayViewModel, VolumeReading,
-    accessory_level, overlay_items,
+    KeyboardLayoutModuleViewModel, MicrophoneReading, OverlayItem, OverlaySources,
+    OverlayViewModel, VolumeReading, accessory_level, overlay_items,
 };
 pub use processes::{
     ListenerRowViewModel, ListenersViewModel, ProcessActionViewModel, ProcessRowViewModel,

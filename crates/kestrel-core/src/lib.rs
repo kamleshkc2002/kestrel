@@ -1369,6 +1369,9 @@ pub struct OverlayConfiguration {
     /// A slider whose icon toggles the keyboard light.
     #[serde(default = "default_true")]
     pub keyboard_light: bool,
+    /// The new layout's short name for a few seconds after it changes.
+    #[serde(default = "default_true")]
+    pub keyboard_layout: bool,
     /// Low batteries and brief connections of accessories.
     #[serde(default = "default_true")]
     pub accessories: bool,
@@ -1400,6 +1403,7 @@ impl Default for OverlayConfiguration {
             volume: true,
             microphone_level: true,
             keyboard_light: true,
+            keyboard_layout: true,
             accessories: true,
             keep_awake: true,
             accessory_warning: DEFAULT_ACCESSORY_WARNING_LEVEL,

@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "overlay.status"
+text = "On Sway, KDE Plasma, and X11 sessions, the status overlay briefly shows the new keyboard layout's short name when you switch layouts."
+
+[[change]]
 feature = "capture.screenshot"
 text = "On Sway and other wlroots desktops, a single click in the area selection captures the whole display under the pointer."
 

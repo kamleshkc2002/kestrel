@@ -245,6 +245,7 @@ mod tests {
             screen_tools_generation: 0,
             camera_generation: 0,
             recording_generation: 0,
+            keyboard_layout_revision: 0,
             snippet_query: String::new(),
             snippet_matches: Vec::new(),
             snippet_draft: None,

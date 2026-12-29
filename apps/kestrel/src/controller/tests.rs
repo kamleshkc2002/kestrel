@@ -32,6 +32,17 @@ fn controller_for(
     let mut runtime = kestrel::ApplicationRuntime::new(configuration, None)
         .expect("built-in features have valid IDs");
     runtime.start();
+    controller_with_runtime(runtime, configuration, refresh_results)
+}
+
+fn controller_with_runtime(
+    runtime: kestrel::ApplicationRuntime,
+    configuration: &ApplicationConfiguration,
+    refresh_results: async_channel::Sender<RefreshResult>,
+) -> (
+    std::rc::Rc<ApplicationController>,
+    async_channel::Receiver<TickUpdate>,
+) {
     let (commands, _command_receiver) = async_channel::unbounded();
     let (tick_results, tick_receiver) = async_channel::unbounded();
     let (update_results, _update_receiver) = async_channel::unbounded();
@@ -191,6 +202,147 @@ fn monitor_ticks_are_inert_while_the_feature_is_disabled() {
         std::time::Duration::from_millis(500),
         "the configured monitoring interval paces the next tick"
     );
+}
+
+#[test]
+fn the_event_driven_keyboard_layout_module_keeps_the_tick_idle() {
+    use kestrel_core::{CapabilityReport, CapabilityStatus, OverlayConfiguration};
+    use std::{
+        ffi::OsString,
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        sync::Mutex,
+        thread,
+    };
+
+    static SWAYSOCK_ENV: Mutex<()> = Mutex::new(());
+
+    struct SwaySockEnv {
+        previous: Option<OsString>,
+    }
+
+    impl SwaySockEnv {
+        fn set(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("SWAYSOCK");
+            std::env::set_var("SWAYSOCK", path);
+            Self { previous }
+        }
+    }
+
+    impl Drop for SwaySockEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(previous) => std::env::set_var("SWAYSOCK", previous),
+                None => std::env::remove_var("SWAYSOCK"),
+            }
+        }
+    }
+
+    const INPUTS: &str = r#"[{"type":"keyboard","xkb_layout_names":["English (US)","German"],"xkb_active_layout_index":0,"xkb_active_layout_name":"English (US)"}]"#;
+
+    fn write_frame(stream: &mut UnixStream, kind: u32, payload: &str) {
+        stream.write_all(b"i3-ipc").expect("magic");
+        stream
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .expect("length");
+        stream.write_all(&kind.to_le_bytes()).expect("kind");
+        stream.write_all(payload.as_bytes()).expect("payload");
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> std::io::Result<u32> {
+        let mut header = [0u8; 14];
+        stream.read_exact(&mut header)?;
+        let length = u32::from_le_bytes(header[6..10].try_into().expect("four bytes")) as usize;
+        let kind = u32::from_le_bytes(header[10..14].try_into().expect("four bytes"));
+        let mut payload = vec![0u8; length];
+        stream.read_exact(&mut payload)?;
+        Ok(kind)
+    }
+
+    let directory = tempfile::TempDir::new().expect("temporary socket directory");
+    let socket = directory.path().join("sway.sock");
+    let listener = UnixListener::bind(&socket).expect("fake Sway socket");
+    let server = thread::spawn(move || {
+        // Probe connection: one GET_INPUTS request.
+        let (mut probe, _) = listener.accept().expect("probe connects");
+        assert_eq!(read_frame(&mut probe).expect("probe request"), 100);
+        write_frame(&mut probe, 100, INPUTS);
+        drop(probe);
+        // Source connection: SUBSCRIBE, GET_INPUTS, then wait until stopped.
+        let (mut source, _) = listener.accept().expect("source connects");
+        assert_eq!(read_frame(&mut source).expect("subscribe"), 2);
+        write_frame(&mut source, 2, r#"{"success":true}"#);
+        assert_eq!(read_frame(&mut source).expect("inputs"), 100);
+        write_frame(&mut source, 100, INPUTS);
+        let mut byte = [0u8; 1];
+        let _ = source.read(&mut byte);
+    });
+
+    let mut configuration = ApplicationConfiguration::default();
+    configuration
+        .set_feature_enabled(kestrel::OVERLAY_ID, true)
+        .expect("valid feature");
+    configuration.overlay = OverlayConfiguration {
+        microphone: false,
+        recording: false,
+        alerts: false,
+        volume: false,
+        microphone_level: false,
+        keyboard_light: false,
+        keyboard_layout: true,
+        accessories: false,
+        keep_awake: false,
+        ..OverlayConfiguration::default()
+    };
+    let runtime = {
+        let _lock = SWAYSOCK_ENV
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = SwaySockEnv::set(&socket);
+        let mut runtime = kestrel::ApplicationRuntime::new_with_host(
+            &configuration,
+            kestrel::HostCapabilities {
+                status_notifier: CapabilityReport::new(
+                    kestrel::STATUS_NOTIFIER_ID,
+                    CapabilityStatus::Unsupported {
+                        reason: "not tested".to_owned(),
+                    },
+                    "Not tested.",
+                ),
+                overlay: CapabilityReport::new(
+                    kestrel::OVERLAY_ID,
+                    CapabilityStatus::Supported,
+                    "Test overlay placement.",
+                ),
+            },
+            None,
+        )
+        .expect("runtime builds");
+        runtime.start();
+        runtime
+    };
+    let (refresh_results, _refresh_receiver) = async_channel::unbounded();
+    let (controller, _tick_receiver) =
+        controller_with_runtime(runtime, &configuration, refresh_results);
+    assert!(
+        controller
+            .current_view_model()
+            .overlay
+            .keyboard_layout
+            .running,
+        "the layout source is running"
+    );
+    assert_eq!(
+        controller.request_tick(),
+        super::tick::TICK_IDLE_INTERVAL,
+        "an event-driven layout module does not keep the tick at the live pace"
+    );
+    assert!(
+        !controller.monitoring.get(),
+        "no tick worker is spawned when only the layout module runs"
+    );
+    drop(controller);
+    server.join().expect("fake Sway server exits");
 }
 
 #[test]

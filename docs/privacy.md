@@ -72,6 +72,7 @@ The Flatpak build asks for one permission per shipped feature and nothing else. 
 | `--talk-name=org.freedesktop.Notifications` | Desktop alerts, such as a saved screenshot or a finished keep-awake session. |
 | `--talk-name=org.freedesktop.FileManager1` | **Show in** from the shelf. |
 | `--talk-name=org.kde.StatusNotifierWatcher` | The optional tray entry, registered under the app's own bus name. |
+| `--talk-name=org.kde.keyboard` | Keyboard-layout changes in the status overlay. |
 | `--system-talk-name=org.freedesktop.login1` | Keep awake, screen lock, and the clipboard wipe on lock or sleep. |
 | `--system-talk-name=org.freedesktop.NetworkManager` | The Wi-Fi quick toggle. |
 | `--system-talk-name=org.bluez` | The Bluetooth quick toggle. |
@@ -179,6 +180,7 @@ material.
 - **OCR text and QR results:** held in memory until you dismiss the result or run a new job. They are not written to disk. Text read from a recent capture or the screenshot editor is held only while it is copied and is never added to capture history, configuration, or diagnostics. Copy puts them on the clipboard, where clipboard history keeps them if it is on; opening a QR code's web address hands it to your browser.
 - **A colour sample, the screen frame being selected, and the camera preview frame:** one of each at a time; dropped when you confirm, cancel, stop, or close the window.
 - **Network addresses:** read only after you press Show and never stored, logged, or exported; dropped on the next refresh or when the feature stops.
+- **Keyboard layout:** the layout's short name is read from a Sway-compatible compositor IPC socket, KDE's session-bus keyboard service, or the X11 XKB extension only while the status overlay's Keyboard layout module runs. It stays in memory, is shown briefly, and is never stored, logged, or exported.
 - **The speed-test result:** the last measurement is held in memory and lost on quit.
 - **The snippet `{{clipboard}}` value:** read once at insert time, clipped to `snippets.clipboard_variable_bytes`, and inserted; it is never written to the snippet file.
 

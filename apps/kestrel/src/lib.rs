@@ -189,6 +189,7 @@ pub enum OverlayModule {
     Volume,
     MicrophoneLevel,
     KeyboardLight,
+    KeyboardLayout,
     Accessories,
     KeepAwake,
 }
@@ -715,6 +716,9 @@ pub enum OverlayCommand {
     SetModule { module: OverlayModule, shown: bool },
     /// Sets both accessory battery levels together.
     SetAccessoryLevels { warning: u8, critical: u8 },
+    /// A keyboard layout change was announced; the controller reads the latest
+    /// snapshot and shows it when its revision moved.
+    KeyboardLayoutChanged,
 }
 
 /// Quick panel settings from the Settings page.

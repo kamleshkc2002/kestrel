@@ -2,9 +2,14 @@
 
 use std::time::{Duration, Instant};
 
+use kestrel_core::CapabilityReport;
 use kestrel_platform::upower::{PeripheralCharge, PeripheralKind};
+use kestrel_services::keyboard_layout::KeyboardLayoutReading;
 
 use super::*;
+
+const KEYBOARD_LAYOUT_DESCRIPTION: &str =
+    "When the keyboard layout changes: its short name for a few seconds.";
 
 /// How long a control shows after its value changes.
 pub const CONTROL_FEEDBACK: Duration = Duration::from_secs(3);
@@ -28,11 +33,12 @@ pub struct MicrophoneReading {
 }
 
 /// What each control reads; a field stays empty while its backend cannot change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ControlReadings {
     pub volume: Option<VolumeReading>,
     pub microphone: Option<MicrophoneReading>,
     pub keyboard_light: Option<u8>,
+    pub keyboard_layout: Option<KeyboardLayoutReading>,
 }
 
 impl ControlReadings {
@@ -84,6 +90,7 @@ impl ControlReadings {
             volume,
             microphone,
             keyboard_light,
+            keyboard_layout: None,
         }
     }
 }
@@ -156,6 +163,7 @@ pub struct ControlFeedback {
     volume_deadline: Option<Instant>,
     microphone_deadline: Option<Instant>,
     keyboard_light_deadline: Option<Instant>,
+    keyboard_layout_deadline: Option<Instant>,
     accessories: Vec<AccessoryReading>,
     accessory_deadlines: Vec<(String, Instant)>,
     accessories_seen: bool,
@@ -183,6 +191,18 @@ impl ControlFeedback {
             now,
             &mut self.keyboard_light_deadline,
         );
+        match (
+            self.readings.keyboard_layout.clone(),
+            readings.keyboard_layout.clone(),
+        ) {
+            (Some(previous), Some(current)) if previous != current => {
+                self.keyboard_layout_deadline = current.announced.then(|| now + CONTROL_FEEDBACK);
+            }
+            // The first reading after a gap is a baseline, not a change.
+            (None, Some(_)) => {}
+            (_, None) => self.keyboard_layout_deadline = None,
+            _ => {}
+        }
         self.readings = readings;
     }
 
@@ -233,6 +253,7 @@ impl ControlFeedback {
             &mut self.volume_deadline,
             &mut self.microphone_deadline,
             &mut self.keyboard_light_deadline,
+            &mut self.keyboard_layout_deadline,
         ];
         for slot in slots {
             if held {
@@ -275,6 +296,11 @@ impl ControlFeedback {
                 .readings
                 .keyboard_light
                 .filter(|_| visible(self.keyboard_light_deadline)),
+            keyboard_layout: self
+                .readings
+                .keyboard_layout
+                .clone()
+                .filter(|_| visible(self.keyboard_layout_deadline)),
         }
     }
 
@@ -302,6 +328,10 @@ impl ControlFeedback {
             self.readings
                 .keyboard_light
                 .map(|_| self.keyboard_light_deadline),
+            self.readings
+                .keyboard_layout
+                .as_ref()
+                .map(|_| self.keyboard_layout_deadline),
         ]
         .into_iter()
         .flatten()
@@ -356,10 +386,107 @@ pub enum OverlayItem {
     MicrophoneLevel(MicrophoneReading),
     /// The keyboard light's level.
     KeyboardLight { percent: u8 },
+    /// The keyboard layout's short name after it changes.
+    KeyboardLayout { name: String },
     /// A timed keep-awake session and the time it has left.
     KeepAwake { remaining: String },
     /// Every microphone input is muted; clicking it unmutes them.
     MicrophoneMuted,
+}
+
+/// What the Settings group says about the keyboard layout module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardLayoutModuleViewModel {
+    pub running: bool,
+    pub available: bool,
+    pub status: String,
+    /// Capability summary, backend, evidence, and remediation for the row's tooltip.
+    pub detail: String,
+    /// The latest layout reading while the module runs.
+    pub reading: Option<KeyboardLayoutReading>,
+}
+
+impl Default for KeyboardLayoutModuleViewModel {
+    fn default() -> Self {
+        Self {
+            running: false,
+            available: true,
+            status: KEYBOARD_LAYOUT_DESCRIPTION.to_owned(),
+            detail: String::new(),
+            reading: None,
+        }
+    }
+}
+
+impl KeyboardLayoutModuleViewModel {
+    pub fn from_capability(
+        report: Option<&CapabilityReport>,
+        running: bool,
+        reading: Option<KeyboardLayoutReading>,
+    ) -> Self {
+        let Some(report) = report else {
+            return Self {
+                running,
+                reading,
+                ..Self::default()
+            };
+        };
+        let available = matches!(
+            report.status,
+            CapabilityStatus::Supported | CapabilityStatus::Limited { .. }
+        );
+        let mut detail = vec![report.summary.clone()];
+        if let Some(backend) = &report.selected_backend {
+            detail.push(format!("Backend: {backend}"));
+        }
+        for item in &report.evidence {
+            detail.push(format!("{}: {}", item.key, item.value));
+        }
+        if let Some(remediation) = report
+            .remediation
+            .as_deref()
+            .map(str::trim)
+            .filter(|remediation| !remediation.is_empty())
+        {
+            detail.push(format!("Remediation: {remediation}"));
+        }
+        if !available {
+            let reason = match &report.status {
+                CapabilityStatus::Unsupported { reason } | CapabilityStatus::Limited { reason } => {
+                    reason.as_str()
+                }
+                _ => report.summary.as_str(),
+            };
+            let mut status = format!("Not available here: {}", reason.trim_end_matches('.'));
+            status.push('.');
+            if let Some(remediation) = report
+                .remediation
+                .as_deref()
+                .map(str::trim)
+                .filter(|remediation| !remediation.is_empty())
+            {
+                status.push(' ');
+                status.push_str(remediation);
+                if !remediation.ends_with('.') {
+                    status.push('.');
+                }
+            }
+            return Self {
+                running: false,
+                available: false,
+                status,
+                detail: detail.join("\n"),
+                reading: None,
+            };
+        }
+        Self {
+            running,
+            available: true,
+            status: KEYBOARD_LAYOUT_DESCRIPTION.to_owned(),
+            detail: detail.join("\n"),
+            reading,
+        }
+    }
 }
 
 /// The status overlay's state and module switches.
@@ -370,6 +497,7 @@ pub struct OverlayViewModel {
     /// What the Settings group says about the overlay.
     pub status: String,
     pub modules: kestrel_core::OverlayConfiguration,
+    pub keyboard_layout: KeyboardLayoutModuleViewModel,
 }
 
 impl OverlayViewModel {
@@ -398,6 +526,7 @@ impl OverlayViewModel {
             available,
             status,
             modules,
+            keyboard_layout: KeyboardLayoutModuleViewModel::default(),
         }
     }
 }
@@ -493,6 +622,16 @@ pub fn overlay_items(overlay: &OverlayViewModel, sources: &OverlaySources<'_>) -
         .filter(|_| modules.keyboard_light)
     {
         items.push(OverlayItem::KeyboardLight { percent });
+    }
+    if let Some(layout) = sources
+        .controls
+        .keyboard_layout
+        .as_ref()
+        .filter(|_| modules.keyboard_layout)
+    {
+        items.push(OverlayItem::KeyboardLayout {
+            name: layout.name.clone(),
+        });
     }
     let all_muted = sources
         .microphone
@@ -626,6 +765,7 @@ mod tests {
             volume,
             microphone: microphone_reading,
             keyboard_light,
+            keyboard_layout: None,
         }
     }
 
@@ -770,7 +910,7 @@ mod tests {
         );
         let shown = |overlay: &OverlayViewModel,
                      recording_controls: RecordingControls,
-                     readings: ControlReadings| {
+                     readings: &ControlReadings| {
             overlay_items(
                 overlay,
                 &OverlaySources {
@@ -779,7 +919,7 @@ mod tests {
                     microphone: Some(&microphone(Some(true))),
                     accessories: Some(&battery),
                     shown_accessories: &changed,
-                    controls: readings,
+                    controls: readings.clone(),
                     keep_awake: None,
                 },
             )
@@ -788,7 +928,7 @@ mod tests {
 
         let off = overlay(CapabilityStatus::Supported, false);
         assert_eq!(
-            shown(&off, playing, controls),
+            shown(&off, playing, &controls),
             [OverlayItem::Recording {
                 paused: true,
                 clock: RecordingClock::default()
@@ -804,7 +944,7 @@ mod tests {
                     microphone: Some(&microphone(Some(true))),
                     accessories: Some(&battery),
                     shown_accessories: &changed,
-                    controls,
+                    controls: controls.clone(),
                     keep_awake: None,
                 },
             )
@@ -814,7 +954,7 @@ mod tests {
         let mut recording_hidden = off.clone();
         recording_hidden.modules.recording = false;
         assert!(
-            shown(&recording_hidden, playing, controls).is_empty(),
+            shown(&recording_hidden, playing, &controls).is_empty(),
             "the Recording module still hides its own item"
         );
         let unsupported = overlay(
@@ -824,12 +964,12 @@ mod tests {
             true,
         );
         assert!(
-            shown(&unsupported, playing, controls).is_empty(),
+            shown(&unsupported, playing, &controls).is_empty(),
             "without placement the overlay stays out of the way"
         );
 
         assert_eq!(
-            shown(&running, playing, controls),
+            shown(&running, playing, &controls),
             [
                 OverlayItem::Recording {
                     paused: true,
@@ -866,7 +1006,7 @@ mod tests {
             "the fader replaces the muted chip"
         );
         assert!(
-            !shown(&running, playing, controls)
+            !shown(&running, playing, &controls)
                 .iter()
                 .any(|item| matches!(item, OverlayItem::Accessory { id, .. } if id == "headset")),
             "a charging accessory never reads low"
@@ -877,7 +1017,7 @@ mod tests {
             RecordingControls::Stopping,
         ] {
             assert!(
-                !shown(&running, idle, controls)
+                !shown(&running, idle, &controls)
                     .iter()
                     .any(|item| matches!(item, OverlayItem::Recording { .. })),
                 "{idle:?} has no running time to show"
@@ -890,7 +1030,7 @@ mod tests {
         modules_off.modules.microphone = false;
         modules_off.modules.accessories = false;
         assert_eq!(
-            shown(&modules_off, playing, controls),
+            shown(&modules_off, playing, &controls),
             [
                 OverlayItem::Volume(sample_volume(40)),
                 OverlayItem::MicrophoneLevel(sample_microphone(20)),
@@ -904,7 +1044,7 @@ mod tests {
         controls_off.modules.microphone_level = false;
         controls_off.modules.keyboard_light = false;
         assert_eq!(
-            shown(&controls_off, playing, controls),
+            shown(&controls_off, playing, &controls),
             [
                 OverlayItem::Recording {
                     paused: true,
@@ -1308,6 +1448,151 @@ mod tests {
                 "{percent}% charging={charging}"
             );
         }
+    }
+
+    #[test]
+    fn keyboard_layout_changes_show_briefly_while_baselines_and_internal_switches_stay_quiet() {
+        let started = Instant::now();
+        let with_layout = |name: &str, announced: bool| {
+            let mut readings = readings(None, None, None);
+            readings.keyboard_layout = Some(KeyboardLayoutReading {
+                name: name.to_owned(),
+                announced,
+            });
+            readings
+        };
+        let mut feedback = ControlFeedback::default();
+        feedback.observe(started, with_layout("US", false));
+        assert_eq!(
+            feedback.shown(started).keyboard_layout,
+            None,
+            "the startup layout is a baseline"
+        );
+        assert_eq!(feedback.next_expiry(started), None);
+
+        let changed = started + Duration::from_secs(1);
+        feedback.observe(changed, with_layout("DE", true));
+        assert_eq!(
+            feedback
+                .shown(changed)
+                .keyboard_layout
+                .expect("shown layout")
+                .name,
+            "DE"
+        );
+        let expiry = changed + CONTROL_FEEDBACK;
+        assert_eq!(feedback.next_expiry(changed), Some(expiry));
+        assert!(
+            feedback
+                .shown(expiry - Duration::from_millis(1))
+                .keyboard_layout
+                .is_some()
+        );
+        assert_eq!(feedback.shown(expiry).keyboard_layout, None);
+
+        let held = changed + Duration::from_secs(1);
+        feedback.set_held(held, true);
+        assert_eq!(feedback.next_expiry(held), None);
+        assert_eq!(
+            feedback
+                .shown(held + Duration::from_secs(60))
+                .keyboard_layout
+                .expect("held layout")
+                .name,
+            "DE"
+        );
+        let released = held + Duration::from_secs(60);
+        feedback.set_held(released, false);
+        assert_eq!(
+            feedback.next_expiry(released),
+            Some(released + CONTROL_FEEDBACK)
+        );
+
+        let internal = released + Duration::from_secs(1);
+        feedback.observe(internal, with_layout("FR (AZERTY)", false));
+        assert_eq!(
+            feedback.shown(internal).keyboard_layout,
+            None,
+            "an internal switch is not announced"
+        );
+        assert_eq!(feedback.next_expiry(internal), None);
+
+        let running = overlay(CapabilityStatus::Supported, true);
+        let sources = |controls: ControlReadings| OverlaySources {
+            recording: None,
+            alerts: None,
+            microphone: None,
+            accessories: None,
+            shown_accessories: &[],
+            controls,
+            keep_awake: None,
+        };
+        assert_eq!(
+            overlay_items(&running, &sources(with_layout("US", true))),
+            [OverlayItem::KeyboardLayout {
+                name: "US".to_owned()
+            }]
+        );
+        let mut module_off = running.clone();
+        module_off.modules.keyboard_layout = false;
+        assert!(overlay_items(&module_off, &sources(with_layout("US", true))).is_empty());
+        assert!(
+            overlay_items(
+                &overlay(CapabilityStatus::Supported, false),
+                &sources(with_layout("US", true))
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn keyboard_layout_module_status_explains_a_missing_source() {
+        let report = CapabilityReport::new(
+            kestrel_platform::keyboard_layout::FEATURE_ID,
+            CapabilityStatus::Supported,
+            "X11 XKB reports keyboard layout changes.",
+        )
+        .with_selected_backend("X11 XKB");
+        let module = KeyboardLayoutModuleViewModel::from_capability(
+            Some(&report),
+            true,
+            Some(KeyboardLayoutReading {
+                name: "US".to_owned(),
+                announced: false,
+            }),
+        );
+        assert!(module.available && module.running);
+        assert!(module.status.contains("short name"));
+        assert!(module.detail.contains("X11 XKB"));
+        assert_eq!(module.reading.expect("reading").name, "US");
+
+        let unavailable = CapabilityReport::new(
+            kestrel_platform::keyboard_layout::FEATURE_ID,
+            CapabilityStatus::Unsupported {
+                reason: "No supported keyboard-layout change signal is available.".to_owned(),
+            },
+            "Keyboard layout changes are unavailable in this session.",
+        )
+        .with_remediation("Use Sway IPC, KDE Plasma, or X11.")
+        .with_evidence(kestrel_core::CapabilityEvidence::new(
+            "sway_ipc",
+            "not-configured",
+        ));
+        let module = KeyboardLayoutModuleViewModel::from_capability(
+            Some(&unavailable),
+            true,
+            Some(KeyboardLayoutReading {
+                name: "US".to_owned(),
+                announced: false,
+            }),
+        );
+        assert!(!module.available && !module.running);
+        assert!(module.reading.is_none());
+        assert!(module.status.starts_with(
+            "Not available here: No supported keyboard-layout change signal is available."
+        ));
+        assert!(module.status.contains("Use Sway IPC, KDE Plasma, or X11."));
+        assert!(module.detail.contains("sway_ipc: not-configured"));
     }
 
     #[test]

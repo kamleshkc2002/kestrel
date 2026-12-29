@@ -10,6 +10,7 @@ pub mod clipboard;
 mod clipboard_pins;
 pub mod command_bar;
 pub mod global_shortcuts;
+pub mod keyboard_layout;
 pub mod microphone;
 pub mod paste;
 pub mod processes;

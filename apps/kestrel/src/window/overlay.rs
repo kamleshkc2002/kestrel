@@ -21,7 +21,7 @@ use kestrel::{
         VolumeReading, accessory_icon, format_clock, overlay_items,
     },
 };
-use kestrel_services::recording::RecordingClock;
+use kestrel_services::{keyboard_layout::KeyboardLayoutReading, recording::RecordingClock};
 
 use crate::layer_shell;
 
@@ -46,6 +46,7 @@ struct OverlayState {
     microphone: Option<MicrophoneViewModel>,
     audio: Option<AudioViewModel>,
     keyboard_light: Option<QuickToggleViewModel>,
+    keyboard_layout: Option<KeyboardLayoutReading>,
     keep_awake: Option<QuickToggleViewModel>,
     feedback: ControlFeedback,
     layout: Vec<ItemLayout>,
@@ -87,6 +88,7 @@ impl StatusOverlay {
                 .iter()
                 .find(|toggle| toggle.id == QuickToggleId::KeyboardLight)
                 .cloned();
+            state.keyboard_layout = view_model.overlay.keyboard_layout.reading.clone();
             state.keep_awake = view_model
                 .quick_toggles
                 .iter()
@@ -125,6 +127,11 @@ impl StatusOverlay {
         self.observe();
     }
 
+    pub fn set_keyboard_layout(&self, layout: Option<KeyboardLayoutReading>) {
+        self.state.borrow_mut().keyboard_layout = layout;
+        self.observe();
+    }
+
     pub fn set_keep_awake(&self, keep_awake: &QuickToggleViewModel) {
         self.state.borrow_mut().keep_awake = Some(keep_awake.clone());
         self.observe();
@@ -134,11 +141,12 @@ impl StatusOverlay {
     fn observe(&self) {
         {
             let mut state = self.state.borrow_mut();
-            let readings = ControlReadings::read(
+            let mut readings = ControlReadings::read(
                 state.audio.as_ref(),
                 state.microphone.as_ref(),
                 state.keyboard_light.as_ref(),
             );
+            readings.keyboard_layout = state.keyboard_layout.clone();
             let now = Instant::now();
             let accessories = state.accessories.clone();
             state.feedback.observe(now, readings);
@@ -171,6 +179,9 @@ enum ItemLayout {
         input_id: u32,
     },
     KeyboardLight,
+    KeyboardLayout {
+        name: String,
+    },
     KeepAwake {
         remaining: String,
     },
@@ -206,6 +217,7 @@ impl ItemLayout {
                 input_id: reading.input_id,
             },
             OverlayItem::KeyboardLight { .. } => Self::KeyboardLight,
+            OverlayItem::KeyboardLayout { name } => Self::KeyboardLayout { name: name.clone() },
             OverlayItem::KeepAwake { remaining } => Self::KeepAwake {
                 remaining: remaining.clone(),
             },
@@ -340,6 +352,9 @@ fn build_pill(
                 let keyboard_light = KeyboardLightControls::new(*percent, commands);
                 pill.append(&keyboard_light.container);
                 controls.keyboard_light = Some(keyboard_light);
+            }
+            OverlayItem::KeyboardLayout { name } => {
+                pill.append(&keyboard_layout_item(name));
             }
             OverlayItem::KeepAwake { remaining } => {
                 pill.append(&keep_awake_item(remaining, commands));
@@ -915,6 +930,19 @@ fn accessory_item(
         let _ = commands.try_send(ApplicationCommand::Focus(FocusTarget::Monitoring));
     });
     button
+}
+
+/// The new keyboard layout's short name.
+fn keyboard_layout_item(name: &str) -> gtk::Box {
+    let item = gtk::Box::new(Orientation::Horizontal, 4);
+    let icon = gtk::Image::from_icon_name("input-keyboard-symbolic");
+    icon.set_valign(Align::Center);
+    item.append(&icon);
+    let label = gtk::Label::new(Some(name));
+    label.set_valign(Align::Center);
+    item.append(&label);
+    item.update_property(&[Property::Label(&format!("Keyboard layout {name}"))]);
+    item
 }
 
 fn alert_item(message: &str, commands: &Sender<ApplicationCommand>) -> gtk::Button {
