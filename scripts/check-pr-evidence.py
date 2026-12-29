@@ -56,7 +56,9 @@ def problems(body: str, changed: list[str], labels: list[str]) -> list[str]:
         if not IMAGE.search(section(body, "Screenshots")):
             found.append(
                 "This change can affect what is on screen: add a screenshot "
-                "under a '## Screenshots' heading."
+                "under a '## Screenshots' heading, or, for a small visible "
+                "change, say what you saw under Testing and ask a maintainer "
+                f"for the '{WAIVER_LABEL}' label."
             )
     return found
 
