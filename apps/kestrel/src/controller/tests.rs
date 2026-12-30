@@ -207,36 +207,12 @@ fn monitor_ticks_are_inert_while_the_feature_is_disabled() {
 #[test]
 fn the_event_driven_keyboard_layout_module_keeps_the_tick_idle() {
     use kestrel_core::{CapabilityReport, CapabilityStatus, OverlayConfiguration};
+    use kestrel_platform::keyboard_layout::{DetectionEnvironment, KeyboardLayoutDetection};
     use std::{
-        ffi::OsString,
         io::{Read, Write},
         os::unix::net::{UnixListener, UnixStream},
-        sync::Mutex,
         thread,
     };
-
-    static SWAYSOCK_ENV: Mutex<()> = Mutex::new(());
-
-    struct SwaySockEnv {
-        previous: Option<OsString>,
-    }
-
-    impl SwaySockEnv {
-        fn set(path: &std::path::Path) -> Self {
-            let previous = std::env::var_os("SWAYSOCK");
-            std::env::set_var("SWAYSOCK", path);
-            Self { previous }
-        }
-    }
-
-    impl Drop for SwaySockEnv {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(previous) => std::env::set_var("SWAYSOCK", previous),
-                None => std::env::remove_var("SWAYSOCK"),
-            }
-        }
-    }
 
     const INPUTS: &str = r#"[{"type":"keyboard","xkb_layout_names":["English (US)","German"],"xkb_active_layout_index":0,"xkb_active_layout_name":"English (US)"}]"#;
 
@@ -294,33 +270,32 @@ fn the_event_driven_keyboard_layout_module_keeps_the_tick_idle() {
         keep_awake: false,
         ..OverlayConfiguration::default()
     };
-    let runtime = {
-        let _lock = SWAYSOCK_ENV
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = SwaySockEnv::set(&socket);
-        let mut runtime = kestrel::ApplicationRuntime::new_with_host(
-            &configuration,
-            kestrel::HostCapabilities {
-                status_notifier: CapabilityReport::new(
-                    kestrel::STATUS_NOTIFIER_ID,
-                    CapabilityStatus::Unsupported {
-                        reason: "not tested".to_owned(),
-                    },
-                    "Not tested.",
-                ),
-                overlay: CapabilityReport::new(
-                    kestrel::OVERLAY_ID,
-                    CapabilityStatus::Supported,
-                    "Test overlay placement.",
-                ),
-            },
-            None,
-        )
-        .expect("runtime builds");
-        runtime.start();
-        runtime
-    };
+    let detection_socket = socket.clone();
+    let mut runtime = kestrel::ApplicationRuntime::new_with_host(
+        &configuration,
+        kestrel::HostCapabilities {
+            status_notifier: CapabilityReport::new(
+                kestrel::STATUS_NOTIFIER_ID,
+                CapabilityStatus::Unsupported {
+                    reason: "not tested".to_owned(),
+                },
+                "Not tested.",
+            ),
+            overlay: CapabilityReport::new(
+                kestrel::OVERLAY_ID,
+                CapabilityStatus::Supported,
+                "Test overlay placement.",
+            ),
+        },
+        None,
+    )
+    .expect("runtime builds");
+    runtime.set_keyboard_layout_detection(move || {
+        KeyboardLayoutDetection::detect_in(&DetectionEnvironment::from_sway_socket(
+            detection_socket.clone(),
+        ))
+    });
+    runtime.start();
     let (refresh_results, _refresh_receiver) = async_channel::unbounded();
     let (controller, _tick_receiver) =
         controller_with_runtime(runtime, &configuration, refresh_results);
