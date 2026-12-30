@@ -12,8 +12,8 @@ use zbus::blocking::connection::Builder;
 
 type Serve = Box<dyn FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send>;
 
-pub(crate) struct PrivateBus {
-    pub(crate) address: String,
+pub struct PrivateBus {
+    pub address: String,
     stop: Arc<AtomicBool>,
     daemon: Child,
     thread: Option<thread::JoinHandle<()>>,
@@ -23,7 +23,7 @@ impl PrivateBus {
     /// Starts a bus on which a connection owning `name` serves what `serve`
     /// adds; `None` when `dbus-daemon` is missing. The bus owns the daemon
     /// from the moment it spawns, so a start that fails part-way stops it.
-    pub(crate) fn start(
+    pub fn start(
         name: &'static str,
         serve: impl FnOnce(Builder<'static>) -> zbus::Result<Builder<'static>> + Send + 'static,
     ) -> Option<Self> {
