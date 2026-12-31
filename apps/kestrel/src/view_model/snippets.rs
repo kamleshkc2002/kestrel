@@ -178,16 +178,14 @@ impl SnippetsViewModel {
             })
             .collect::<Vec<_>>();
         let total = presentation.library.len();
+        let folders = presentation.library.folders();
 
         Self {
             running: presentation.running,
             status: if presentation.running {
                 let mut status = format!("{} of {total} snippets shown", items.len());
-                if !presentation.library.folders().is_empty() {
-                    status.push_str(&format!(
-                        " · {} folders",
-                        presentation.library.folders().len()
-                    ));
+                if !folders.is_empty() {
+                    status.push_str(&format!(" · {} folders", folders.len()));
                 }
                 status.push_str(&format!(
                     " · content bound {}",

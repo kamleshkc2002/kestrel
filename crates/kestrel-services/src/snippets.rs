@@ -11,6 +11,7 @@ use std::{
 
 use kestrel_core::{Snippet, SnippetError, SnippetVariable};
 use kestrel_platform::snippets::{InsertionBackend, InsertionError, InsertionProvider, LocalTime};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::paste::{
     FocusHandoff, HandoffAbandonReason, HandoffStage, PasteFailure, PasteObservation,
@@ -163,6 +164,26 @@ pub struct SnippetMatch {
     pub variables: Vec<SnippetVariable>,
 }
 
+/// Ordering key that folds case and accents, with the exact text as a stable
+/// tie-break for names that differ only by case or accents.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NameKey {
+    folded: String,
+    exact: String,
+}
+
+fn name_key(name: &str) -> NameKey {
+    let folded = name
+        .nfd()
+        .filter(|character| !is_combining_mark(*character))
+        .flat_map(char::to_lowercase)
+        .collect();
+    NameKey {
+        folded,
+        exact: name.to_owned(),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnippetLibrary {
     snippets: Vec<Snippet>,
@@ -196,7 +217,7 @@ impl SnippetLibrary {
             .collect()
     }
 
-    /// Folders in first-appearance order, followed by ungrouped snippets.
+    /// Folders in alphabetical order, case- and accent-insensitively.
     pub fn folders(&self) -> Vec<String> {
         let mut folders: Vec<String> = Vec::new();
         for snippet in &self.snippets {
@@ -206,6 +227,7 @@ impl SnippetLibrary {
                 }
             }
         }
+        folders.sort_by_cached_key(|folder| name_key(folder));
         folders
     }
 
@@ -265,10 +287,13 @@ impl SnippetLibrary {
         Ok(self.snippets.remove(index))
     }
 
+    /// Searches names, folders, triggers, and content, returning matches
+    /// ordered alphabetically by name (case- and accent-insensitively).
     pub fn search(&self, query: &str, limit: usize, policy: SnippetPolicy) -> Vec<SnippetMatch> {
         let needle = query.trim().to_lowercase();
         let limit = limit.clamp(1, 100);
-        self.snippets
+        let mut matching = self
+            .snippets
             .iter()
             .filter(|snippet| {
                 needle.is_empty()
@@ -283,6 +308,10 @@ impl SnippetLibrary {
                         .is_some_and(|trigger| trigger.to_lowercase().contains(&needle))
                     || snippet.content.to_lowercase().contains(&needle)
             })
+            .collect::<Vec<_>>();
+        matching.sort_by_cached_key(|snippet| name_key(&snippet.name));
+        matching
+            .into_iter()
             .take(limit)
             .map(|snippet| {
                 let rendered = render(snippet, policy, &RenderContext::preview());
@@ -793,6 +822,78 @@ mod tests {
         );
         assert!(library.remove("Reply").is_ok());
         assert_eq!(library.len(), 1);
+    }
+
+    #[test]
+    fn library_orders_snippets_and_folders_alphabetically_without_moving_on_save() {
+        let policy = SnippetPolicy::default();
+        let mut library = SnippetLibrary::default();
+        for (name, folder, content) in [
+            ("Zebra", None, "common"),
+            ("Banana", Some("Work"), "common"),
+            ("émile", Some("Work"), "common"),
+            ("Emile", Some("Work"), "common"),
+            ("apple", None, "other"),
+            ("cherry", Some("Équipe"), "common"),
+        ] {
+            library
+                .upsert(
+                    Snippet::new(name, folder.map(str::to_owned), None, content),
+                    policy,
+                )
+                .expect("snippet is valid");
+        }
+
+        let names = |library: &SnippetLibrary, query: &str| -> Vec<String> {
+            library
+                .search(query, 100, policy)
+                .into_iter()
+                .map(|matched| matched.name)
+                .collect()
+        };
+        let expected = vec!["apple", "Banana", "cherry", "Emile", "émile", "Zebra"];
+        assert_eq!(
+            names(&library, ""),
+            expected,
+            "snippets sort alphabetically by name regardless of folder or insertion order"
+        );
+        assert_eq!(library.folders(), vec!["Équipe", "Work"]);
+        assert_eq!(
+            names(&library, "common"),
+            vec!["Banana", "cherry", "Emile", "émile", "Zebra"],
+            "search results keep the same order"
+        );
+        assert_eq!(
+            library
+                .search("common", 2, policy)
+                .iter()
+                .map(|matched| matched.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Banana", "cherry"],
+            "the limit applies after ordering"
+        );
+
+        library
+            .upsert(
+                Snippet::new("Banana", Some("Work".to_owned()), None, "updated"),
+                policy,
+            )
+            .expect("saving the same name replaces in place");
+        assert_eq!(
+            names(&library, ""),
+            expected,
+            "saving without a rename keeps position"
+        );
+
+        library.remove("Zebra").expect("the snippet exists");
+        library
+            .upsert(Snippet::new("aardvark", None, None, "common"), policy)
+            .expect("the renamed snippet is valid");
+        assert_eq!(
+            names(&library, ""),
+            vec!["aardvark", "apple", "Banana", "cherry", "Emile", "émile"],
+            "a rename moves the snippet to its new alphabetical place"
+        );
     }
 
     #[test]
