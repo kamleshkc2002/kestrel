@@ -185,6 +185,10 @@ impl ApplicationRuntime {
                 "Install the checked AppImage and restart into it",
                 "update.install",
                 &["update", "install", "restart", "appimage"],
+            )
+            .with_destructive(
+                "Install update and restart",
+                "Replaces this AppImage with the checked update and restarts Kestrel. A running recording is saved and stopped.",
             )],
             InstallPhase::Installed { .. } | InstallPhase::Failed(_) => Vec::new(),
         }
@@ -323,13 +327,14 @@ impl ApplicationRuntime {
             );
         }
         if shelf_running {
-            for (id, title, subtitle, action, keywords) in [
+            for (id, title, subtitle, action, keywords, destructive) in [
                 (
                     "kestrel:shelf-open",
                     "Open shelf",
                     "Keep files, text, and links ready to drag into another app",
                     "shelf.open",
                     &["shelf", "floating", "files", "links", "drop"][..],
+                    None,
                 ),
                 (
                     "kestrel:shelf-page",
@@ -337,6 +342,7 @@ impl ApplicationRuntime {
                     "Open the shelf's page in the main window",
                     "shelf.page",
                     &["shelf", "page", "settings", "files", "links"][..],
+                    None,
                 ),
                 (
                     "kestrel:shelf-add-clipboard",
@@ -344,6 +350,7 @@ impl ApplicationRuntime {
                     "Add the current clipboard text, link, or files to the shelf",
                     "shelf.add-clipboard",
                     &["shelf", "clipboard", "paste", "copy"][..],
+                    None,
                 ),
                 (
                     "kestrel:shelf-clear",
@@ -351,18 +358,25 @@ impl ApplicationRuntime {
                     "Remove every unpinned shelf entry",
                     "shelf.clear",
                     &["shelf", "clear", "empty", "remove"][..],
+                    Some((
+                        "Clear shelf",
+                        "Removes every unpinned shelf entry. This cannot be undone.",
+                    )),
                 ),
             ] {
-                items.push(
-                    CommandItem::new(
-                        id,
-                        CommandSource::Kestrel,
-                        title,
-                        subtitle,
-                        kestrel_services::command_bar::CommandAction::Kestrel(action.to_owned()),
-                    )
-                    .with_keywords(keywords.iter().copied()),
-                );
+                let item = CommandItem::new(
+                    id,
+                    CommandSource::Kestrel,
+                    title,
+                    subtitle,
+                    kestrel_services::command_bar::CommandAction::Kestrel(action.to_owned()),
+                )
+                .with_keywords(keywords.iter().copied());
+                let item = match destructive {
+                    Some((action, effect)) => item.with_destructive(action, effect),
+                    None => item,
+                };
+                items.push(item);
             }
         }
         if keep_awake_running {
@@ -987,6 +1001,20 @@ mod tests {
                 .is_some_and(|item| item.keywords.iter().any(|keyword| keyword == "ocr")),
             "OCR keyword is attached to the text tool"
         );
+        assert!(
+            present
+                .iter()
+                .find(|item| item.id == "kestrel:shelf-clear")
+                .is_some_and(|item| item.destructive.is_some()),
+            "clearing the shelf asks before removing entries"
+        );
+        assert!(
+            present
+                .iter()
+                .find(|item| item.id == "kestrel:shelf-open")
+                .is_some_and(|item| item.destructive.is_none()),
+            "opening the shelf runs immediately"
+        );
     }
 
     #[test]
@@ -1153,6 +1181,10 @@ mod tests {
             CommandAction::Kestrel("update.get".to_owned())
         );
         assert!(
+            idle[0].destructive.is_none(),
+            "downloading an update asks nothing"
+        );
+        assert!(
             ApplicationRuntime::update_items_for(&InstallPhase::Idle, Some("0.6.0"), false)
                 .is_empty(),
             "a copy that cannot install itself offers no download"
@@ -1176,6 +1208,10 @@ mod tests {
                 items[0].action,
                 CommandAction::Kestrel("update.cancel".to_owned())
             );
+            assert!(
+                items[0].destructive.is_none(),
+                "stopping a download asks nothing"
+            );
         }
 
         let ready = ApplicationRuntime::update_items_for(
@@ -1190,6 +1226,16 @@ mod tests {
         assert_eq!(
             ready[0].action,
             CommandAction::Kestrel("update.install".to_owned())
+        );
+        let confirmation = ready[0]
+            .destructive
+            .as_ref()
+            .expect("installing and restarting asks first");
+        assert_eq!(confirmation.action, "Install update and restart");
+        assert!(
+            confirmation.effect.contains("restarts Kestrel"),
+            "the confirmation names the restart: {}",
+            confirmation.effect
         );
 
         for phase in [

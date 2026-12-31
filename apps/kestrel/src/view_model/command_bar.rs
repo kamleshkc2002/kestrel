@@ -80,6 +80,8 @@ pub struct CommandResultViewModel {
     pub uses: u32,
     pub action_label: &'static str,
     pub swatch: Option<[u8; 3]>,
+    /// Set when the bar asks before running this result.
+    pub destructive: Option<kestrel_services::command_bar::DestructiveAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +197,7 @@ impl CommandBarViewModel {
                 uses: result.usage,
                 action_label: command_action_label(&result.item.action),
                 swatch: result.item.swatch,
+                destructive: result.item.destructive.clone(),
             })
             .collect::<Vec<_>>();
 

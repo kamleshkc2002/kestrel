@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "commands.bar"
+text = "Destructive actions run from the command bar now ask for confirmation in the bar and ignore a held Return until it is released and pressed again."
+
+[[change]]
 feature = "snippets.text"
 text = "The snippet library on the Notes page now lists saved snippets alphabetically by name."
 
