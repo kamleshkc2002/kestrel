@@ -32,6 +32,10 @@ pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: Clipboar
             controller.start_clipboard_paste(*item_id, *plain_text);
             return;
         }
+        ClipboardCommand::PastePlainText { item_id } => {
+            controller.start_clipboard_plain_paste(*item_id);
+            return;
+        }
         ClipboardCommand::History(_) => (Route::Clipboard, "kestrel-clipboard"),
         ClipboardCommand::Search(_) => (Route::Clipboard, "kestrel-clipboard-search"),
         ClipboardCommand::Preview(_) => (Route::Clipboard, "kestrel-clipboard-preview"),
@@ -98,6 +102,29 @@ impl ApplicationController {
             "kestrel-clipboard-paste",
         );
     }
+
+    /// Starts a plain-text paste that restores the previous clipboard.
+    fn start_clipboard_plain_paste(self: &Rc<Self>, item_id: u64) {
+        let unavailable = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runtime
+            .clipboard_paste_unavailable();
+        if let Some(reason) = unavailable {
+            self.show_message(&format!("Paste as plain text is unavailable: {reason}"));
+            return;
+        }
+        if self.refreshing.get() {
+            self.show_message("Another operation is still running");
+            return;
+        }
+        self.paste_pending.set(true);
+        self.request_clipboard_operation(
+            ControllerOperation::Clipboard(ClipboardCommand::PastePlainText { item_id }),
+            "kestrel-clipboard-paste",
+        );
+    }
 }
 
 impl ControllerState {
@@ -136,6 +163,26 @@ impl ControllerState {
                             "paste did not start: {error:?}"
                         );
                         return Err(format!("Paste failed: {error}"));
+                    }
+                    None => {
+                        return Err(
+                            "Clipboard history is not running; enable clipboard.history first"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            ClipboardCommand::PastePlainText { item_id } => {
+                match self.runtime.execute_clipboard_command(
+                    ClipboardServiceCommand::PastePlainTextItem { item_id },
+                ) {
+                    Some(Ok(_)) => String::new(),
+                    Some(Err(error)) => {
+                        log::debug!(
+                            target: "clipboard.history",
+                            "plain-text paste did not start: {error:?}"
+                        );
+                        return Err(error.to_string());
                     }
                     None => {
                         return Err(
@@ -377,6 +424,7 @@ fn clipboard_command_summary(command: &ClipboardServiceCommand) -> &'static str 
         ClipboardServiceCommand::Refresh => "Clipboard refresh",
         ClipboardServiceCommand::CopyItem { .. } => "Clipboard copy",
         ClipboardServiceCommand::PasteItem { .. } => "Clipboard paste",
+        ClipboardServiceCommand::PastePlainTextItem { .. } => "Clipboard plain-text paste",
         ClipboardServiceCommand::DeleteItems { .. } => "Clipboard delete",
         ClipboardServiceCommand::SetPinned { .. } => "Clipboard pin",
         ClipboardServiceCommand::ReplaceText { .. } => "Clipboard edit",

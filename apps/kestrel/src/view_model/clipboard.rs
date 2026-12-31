@@ -82,6 +82,7 @@ pub struct ClipboardItemViewModel {
     pub highlights: Vec<(usize, usize)>,
     pub pinned: bool,
     pub is_image: bool,
+    pub is_text: bool,
     /// How this entry relates to the saved-pin store.
     pub pin_save: kestrel_services::clipboard::PinSaveState,
 }
@@ -265,6 +266,7 @@ impl ClipboardViewModel {
                     pinned: metadata.as_ref().is_some_and(|item| item.pinned),
                     is_image: matched.kind
                         == kestrel_platform::clipboard::ClipboardEntryKind::Image,
+                    is_text: matched.kind == kestrel_platform::clipboard::ClipboardEntryKind::Text,
                     pin_save: metadata
                         .as_ref()
                         .map(|item| item.pin_save)
@@ -835,6 +837,9 @@ mod tests {
         );
         assert_eq!(clipboard.items[0].preview, "matched text");
         assert!(clipboard.items[0].pinned);
+        assert!(clipboard.items[0].is_text);
+        assert!(!clipboard.items[1].is_text);
+        assert!(!clipboard.items[1].is_image);
         assert!(clipboard.items[1].detail.contains("2 files"));
         assert_eq!(clipboard.search_query, "match");
         assert_eq!(clipboard.total_items, 2);

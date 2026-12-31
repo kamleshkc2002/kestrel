@@ -5,6 +5,10 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "clipboard.history"
+text = "Text entries in clipboard history now offer Paste as plain text, which strips escape sequences and trailing whitespace and restores what the clipboard held before the paste without moving the entry in history."
+
+[[change]]
 feature = "commands.bar"
 text = "Destructive actions run from the command bar now ask for confirmation in the bar and ignore a held Return until it is released and pressed again."
 

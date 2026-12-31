@@ -651,6 +651,11 @@ pub enum ClipboardCommand {
         item_id: u64,
         plain_text: bool,
     },
+    /// Pastes a text entry as plain text into the previous application, then
+    /// puts back the clipboard content from before the paste.
+    PastePlainText {
+        item_id: u64,
+    },
     /// The keystroke a paste sends.
     SetPasteKeys(ClipboardPasteKeys),
     /// Bounded clipboard search.

@@ -7,15 +7,38 @@ use std::{
     env,
     error::Error,
     fmt,
-    io::Read,
+    fs::File,
+    io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use arboard::Clipboard;
 use kestrel_core::{CapabilityEvidence, CapabilityReport, CapabilityStatus};
+use wayland_client::{
+    Connection as WaylandConnection, Dispatch as WaylandDispatch, Proxy as WaylandProxy,
+    QueueHandle as WaylandQueueHandle, delegate_noop, event_created_child,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_registry, wl_seat},
+};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self as ext_device, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::ExtDataControlManagerV1,
+    ext_data_control_offer_v1::ExtDataControlOfferV1,
+    ext_data_control_source_v1::{self as ext_source, ExtDataControlSourceV1},
+};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self as wlr_device, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+    zwlr_data_control_source_v1::{self as wlr_source, ZwlrDataControlSourceV1},
+};
 use wl_clipboard_rs::{
     copy::{
         ClipboardType as WaylandCopyClipboardType, MimeSource, MimeType, Options, Source, clear,
@@ -242,6 +265,16 @@ pub enum OwnedSelection {
     Files(Vec<String>),
 }
 
+impl OwnedSelection {
+    pub fn kind(&self) -> ClipboardEntryKind {
+        match self {
+            Self::Text(_) => ClipboardEntryKind::Text,
+            Self::ImagePng(_) => ClipboardEntryKind::Image,
+            Self::Files(_) => ClipboardEntryKind::Files,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardErrorKind {
     Unavailable,
@@ -392,6 +425,35 @@ pub fn temporary_write(types: &[String], hint: Option<&str>) -> bool {
     hint.is_none_or(|value| value.trim().eq_ignore_ascii_case(KDE_PASSWORD_HINT_SECRET))
 }
 
+/// A handle to the number of reads another client made of the selection
+/// Kestrel staged. `None` means the backend cannot report reads, so callers
+/// fall back to a bounded delay.
+#[derive(Clone, Debug, Default)]
+pub struct SelectionReadWatch {
+    reads: Option<Arc<AtomicU64>>,
+}
+
+impl SelectionReadWatch {
+    pub fn unobservable() -> Self {
+        Self { reads: None }
+    }
+
+    pub fn counted(reads: Arc<AtomicU64>) -> Self {
+        Self { reads: Some(reads) }
+    }
+
+    pub fn is_observable(&self) -> bool {
+        self.reads.is_some()
+    }
+
+    /// Reads observed so far; `0` when the backend cannot report them.
+    pub fn reads(&self) -> u64 {
+        self.reads
+            .as_ref()
+            .map_or(0, |reads| reads.load(Ordering::Acquire))
+    }
+}
+
 pub trait ClipboardBackend: Send + 'static {
     fn provider(&self) -> ClipboardProvider;
 
@@ -430,6 +492,43 @@ pub trait ClipboardBackend: Send + 'static {
     /// cannot be recognised.
     fn offered_types(&mut self) -> Result<Option<Vec<String>>, ClipboardError> {
         Ok(None)
+    }
+
+    /// Whether this backend can confirm and put back a previous selection
+    /// after a temporary write, so a plain-text paste can restore it.
+    fn supports_selection_restore(&self) -> bool {
+        true
+    }
+
+    /// Stages `text` and, when the backend can observe it, returns a watch that
+    /// counts reads of the staged selection by other clients.
+    ///
+    /// The default writes the text unobserved; a backend that observes reads
+    /// overrides this.
+    fn stage_text_observing_reads(
+        &mut self,
+        text: &str,
+    ) -> Result<SelectionReadWatch, ClipboardError> {
+        self.write_text(text)?;
+        Ok(SelectionReadWatch::unobservable())
+    }
+
+    /// Replaces the live selection with `replacement` only while it still
+    /// matches `expected`, so a restore never overwrites a newer copy.
+    fn replace_if_matches(
+        &mut self,
+        expected: &OwnedSelection,
+        replacement: &OwnedSelection,
+    ) -> Result<bool, ClipboardError> {
+        if !self.owns_selection(expected)? {
+            return Ok(false);
+        }
+        match replacement {
+            OwnedSelection::Text(text) => self.write_text(text)?,
+            OwnedSelection::ImagePng(bytes) => self.write_image_png(bytes)?,
+            OwnedSelection::Files(paths) => self.write_file_list(paths)?,
+        }
+        Ok(true)
     }
 
     /// The password-manager hint payload, when the selection offers one.
@@ -481,14 +580,446 @@ pub trait ClipboardBackend: Send + 'static {
 struct ServedSelection {
     owned: OwnedSelection,
     handle: Option<JoinHandle<()>>,
+    /// Set as soon as the compositor cancels an observed source, before its
+    /// serving thread has unwound.
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl ServedSelection {
     fn is_alive(&self) -> bool {
-        self.handle
+        self.cancelled
             .as_ref()
-            .is_some_and(|handle| !handle.is_finished())
+            .is_none_or(|cancelled| !cancelled.load(Ordering::Acquire))
+            && self
+                .handle
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
     }
+
+    /// The served text, when this selection is text.
+    fn text(&self) -> Option<String> {
+        match &self.owned {
+            OwnedSelection::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// How long one clipboard read may take to drain into its pipe.
+const SEND_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Writes `bytes` to a non-blocking clipboard pipe, bounded in time and
+/// cancellation. Returns whether the complete payload was written.
+fn write_selection_pipe(bytes: &[u8], fd: OwnedFd, cancelled: &AtomicBool) -> bool {
+    let raw = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    let mut file = File::from(fd);
+    let deadline = Instant::now() + SEND_WRITE_TIMEOUT;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        match file.write(&bytes[written..]) {
+            Ok(0) => return false,
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let remaining = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, 100) as i32;
+                let mut descriptor = libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut descriptor, 1, remaining) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return false;
+                }
+                if ready == 0 {
+                    continue;
+                }
+                if descriptor.revents & libc::POLLOUT == 0 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// One selection source Kestrel serves with data-control, counting reads.
+struct ObservedServeState {
+    mimes: Vec<(String, Arc<[u8]>)>,
+    reads: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    should_quit: bool,
+}
+
+impl ObservedServeState {
+    fn serve(&self, mime_type: &str, fd: OwnedFd) {
+        if self.should_quit || self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((_, bytes)) = self.mimes.iter().find(|(mime, _)| mime == mime_type) else {
+            return;
+        };
+        let bytes = Arc::clone(bytes);
+        let reads = Arc::clone(&self.reads);
+        let cancelled = Arc::clone(&self.cancelled);
+        let spawned = thread::Builder::new()
+            .name("kestrel-clipboard-send".to_string())
+            .spawn(move || {
+                if write_selection_pipe(&bytes, fd, &cancelled) {
+                    reads.fetch_add(1, Ordering::Release);
+                }
+            });
+        if spawned.is_err() {
+            log::debug!(target: FEATURE_ID, "clipboard send thread could not start");
+        }
+    }
+
+    #[cfg(test)]
+    fn serve_inline(&self, mime_type: &str, fd: OwnedFd) -> bool {
+        if self.should_quit || self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some((_, bytes)) = self.mimes.iter().find(|(mime, _)| mime == mime_type) else {
+            return false;
+        };
+        if write_selection_pipe(bytes, fd, &self.cancelled) {
+            self.reads.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl WaylandDispatch<wl_registry::WlRegistry, GlobalListContents> for ObservedServeState {
+    fn event(
+        state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _connection: &WaylandConnection,
+        _queue: &WaylandQueueHandle<Self>,
+    ) {
+        let _ = state;
+    }
+}
+
+delegate_noop!(ObservedServeState : ignore wl_seat::WlSeat);
+delegate_noop!(ObservedServeState : ignore ExtDataControlManagerV1);
+delegate_noop!(ObservedServeState : ignore ZwlrDataControlManagerV1);
+delegate_noop!(ObservedServeState : ignore ExtDataControlOfferV1);
+delegate_noop!(ObservedServeState : ignore ZwlrDataControlOfferV1);
+
+impl WaylandDispatch<ExtDataControlDeviceV1, ()> for ObservedServeState {
+    fn event(
+        state: &mut Self,
+        _device: &ExtDataControlDeviceV1,
+        event: ext_device::Event,
+        _data: &(),
+        _connection: &WaylandConnection,
+        _queue: &WaylandQueueHandle<Self>,
+    ) {
+        match event {
+            ext_device::Event::DataOffer { id } => id.destroy(),
+            ext_device::Event::Finished => {
+                state.cancelled.store(true, Ordering::Release);
+                state.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ObservedServeState, ExtDataControlDeviceV1, [
+        ext_device::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl WaylandDispatch<ZwlrDataControlDeviceV1, ()> for ObservedServeState {
+    fn event(
+        state: &mut Self,
+        _device: &ZwlrDataControlDeviceV1,
+        event: wlr_device::Event,
+        _data: &(),
+        _connection: &WaylandConnection,
+        _queue: &WaylandQueueHandle<Self>,
+    ) {
+        match event {
+            wlr_device::Event::DataOffer { id } => id.destroy(),
+            wlr_device::Event::Finished => {
+                state.cancelled.store(true, Ordering::Release);
+                state.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(ObservedServeState, ZwlrDataControlDeviceV1, [
+        wlr_device::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl WaylandDispatch<ExtDataControlSourceV1, ()> for ObservedServeState {
+    fn event(
+        state: &mut Self,
+        source: &ExtDataControlSourceV1,
+        event: ext_source::Event,
+        _data: &(),
+        _connection: &WaylandConnection,
+        _queue: &WaylandQueueHandle<Self>,
+    ) {
+        match event {
+            ext_source::Event::Send { mime_type, fd } => state.serve(&mime_type, fd),
+            ext_source::Event::Cancelled => {
+                state.cancelled.store(true, Ordering::Release);
+                source.destroy();
+                state.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl WaylandDispatch<ZwlrDataControlSourceV1, ()> for ObservedServeState {
+    fn event(
+        state: &mut Self,
+        source: &ZwlrDataControlSourceV1,
+        event: wlr_source::Event,
+        _data: &(),
+        _connection: &WaylandConnection,
+        _queue: &WaylandQueueHandle<Self>,
+    ) {
+        match event {
+            wlr_source::Event::Send { mime_type, fd } => state.serve(&mime_type, fd),
+            wlr_source::Event::Cancelled => {
+                state.cancelled.store(true, Ordering::Release);
+                source.destroy();
+                state.should_quit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+enum ObservedManager {
+    Ext(ExtDataControlManagerV1),
+    Wlr(ZwlrDataControlManagerV1),
+}
+
+impl ObservedManager {
+    fn create_source(&self, queue: &WaylandQueueHandle<ObservedServeState>) -> ObservedSource {
+        match self {
+            Self::Ext(manager) => ObservedSource::Ext(manager.create_data_source(queue, ())),
+            Self::Wlr(manager) => ObservedSource::Wlr(manager.create_data_source(queue, ())),
+        }
+    }
+
+    fn data_device(
+        &self,
+        seat: &wl_seat::WlSeat,
+        queue: &WaylandQueueHandle<ObservedServeState>,
+    ) -> ObservedDevice {
+        match self {
+            Self::Ext(manager) => ObservedDevice::Ext(manager.get_data_device(seat, queue, ())),
+            Self::Wlr(manager) => ObservedDevice::Wlr(manager.get_data_device(seat, queue, ())),
+        }
+    }
+}
+
+enum ObservedSource {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+}
+
+impl ObservedSource {
+    fn offer(&self, mime: String) {
+        match self {
+            Self::Ext(source) => source.offer(mime),
+            Self::Wlr(source) => source.offer(mime),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ext(source) => source.is_alive(),
+            Self::Wlr(source) => source.is_alive(),
+        }
+    }
+}
+
+enum ObservedDevice {
+    Ext(ExtDataControlDeviceV1),
+    Wlr(ZwlrDataControlDeviceV1),
+}
+
+impl ObservedDevice {
+    fn set_selection(&self, source: Option<&ObservedSource>) {
+        match (self, source) {
+            (Self::Ext(device), Some(ObservedSource::Ext(source))) => {
+                device.set_selection(Some(source))
+            }
+            (Self::Ext(device), _) => device.set_selection(None),
+            (Self::Wlr(device), Some(ObservedSource::Wlr(source))) => {
+                device.set_selection(Some(source))
+            }
+            (Self::Wlr(device), _) => device.set_selection(None),
+        }
+    }
+}
+
+fn selection_mimes(owned: &OwnedSelection) -> Vec<(String, Arc<[u8]>)> {
+    match owned {
+        OwnedSelection::Text(text) => TEXT_MIMES
+            .iter()
+            .map(|mime| ((*mime).to_string(), Arc::<[u8]>::from(text.as_bytes())))
+            .collect(),
+        OwnedSelection::ImagePng(bytes) => {
+            vec![(PNG_MIME.to_string(), Arc::from(bytes.as_slice()))]
+        }
+        OwnedSelection::Files(paths) => vec![(
+            URI_LIST_MIME.to_string(),
+            Arc::from(encode_uri_list(paths).into_bytes()),
+        )],
+    }
+}
+
+/// Serves `owned` through a data-control source and counts each client send.
+fn serve_observed(
+    owned: &OwnedSelection,
+) -> Result<(JoinHandle<()>, SelectionReadWatch, Arc<AtomicBool>), ClipboardError> {
+    let mimes = selection_mimes(owned);
+    let reads = Arc::new(AtomicU64::new(0));
+    let watch = SelectionReadWatch::counted(Arc::clone(&reads));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_for_thread = Arc::clone(&cancelled);
+    let (ready_sender, ready_receiver) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("kestrel-clipboard-observe".to_string())
+        .spawn(move || {
+            let result = run_observed_serve(
+                mimes,
+                reads,
+                Arc::clone(&cancelled_for_thread),
+                ready_sender.clone(),
+            );
+            cancelled_for_thread.store(true, Ordering::Release);
+            if let Err(message) = result {
+                let _ = ready_sender.send(Err(message));
+            }
+        })
+        .map_err(|error| {
+            ClipboardError::new(
+                ClipboardErrorKind::WriteFailed,
+                format!("clipboard serving thread failed to start: {error}"),
+            )
+        })?;
+    match ready_receiver.recv() {
+        Ok(Ok(())) => Ok((handle, watch, cancelled)),
+        Ok(Err(message)) => {
+            let _ = handle.join();
+            Err(ClipboardError::new(
+                ClipboardErrorKind::WriteFailed,
+                message,
+            ))
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err(ClipboardError::new(
+                ClipboardErrorKind::WriteFailed,
+                "clipboard ownership failed before the selection was offered",
+            ))
+        }
+    }
+}
+
+fn run_observed_serve(
+    mimes: Vec<(String, Arc<[u8]>)>,
+    reads: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    ready: mpsc::Sender<Result<(), String>>,
+) -> Result<(), String> {
+    let connection = WaylandConnection::connect_to_env()
+        .map_err(|error| format!("clipboard ownership failed: {error}"))?;
+    let (globals, mut queue) = registry_queue_init::<ObservedServeState>(&connection)
+        .map_err(|error| format!("clipboard ownership failed: {error}"))?;
+    let queue_handle = queue.handle();
+    let manager = if let Ok(manager) =
+        globals.bind::<ExtDataControlManagerV1, ObservedServeState, _>(&queue_handle, 1..=1, ())
+    {
+        ObservedManager::Ext(manager)
+    } else if let Ok(manager) =
+        globals.bind::<ZwlrDataControlManagerV1, ObservedServeState, _>(&queue_handle, 1..=1, ())
+    {
+        ObservedManager::Wlr(manager)
+    } else {
+        return Err(
+            "clipboard ownership failed: the compositor offers no data-control protocol".to_owned(),
+        );
+    };
+    let registry = globals.registry().clone();
+    let seats: Vec<wl_seat::WlSeat> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|global| {
+                global.interface == wl_seat::WlSeat::interface().name && global.version >= 2
+            })
+            .map(|global| registry.bind::<wl_seat::WlSeat, _, _>(global.name, 2, &queue_handle, ()))
+            .collect()
+    });
+    if seats.is_empty() {
+        return Err("clipboard ownership failed: the compositor advertises no seat".to_owned());
+    }
+    let mut devices = Vec::with_capacity(seats.len());
+    let mut sources = Vec::with_capacity(seats.len());
+    for seat in seats {
+        let device = manager.data_device(&seat, &queue_handle);
+        let source = manager.create_source(&queue_handle);
+        for (mime, _) in &mimes {
+            source.offer(mime.clone());
+        }
+        device.set_selection(Some(&source));
+        devices.push(device);
+        sources.push(source);
+    }
+    connection
+        .flush()
+        .map_err(|error| format!("clipboard ownership failed: {error}"))?;
+    let _ = ready.send(Ok(()));
+    let mut state = ObservedServeState {
+        mimes,
+        reads,
+        cancelled,
+        should_quit: false,
+    };
+    while !state.should_quit {
+        queue
+            .blocking_dispatch(&mut state)
+            .map_err(|error| format!("clipboard ownership failed: {error}"))?;
+        if sources.iter().all(|source| !source.is_alive()) {
+            break;
+        }
+    }
+    let _ = devices;
+    Ok(())
 }
 
 pub struct ArboardClipboardBackend {
@@ -555,19 +1086,51 @@ impl ArboardClipboardBackend {
     /// no empty selection in between: the new source takes over, so the
     /// compositor cancels the previous one and its loop ends.
     fn replace_served(&mut self, owned: OwnedSelection) -> Result<(), ClipboardError> {
+        self.replace_served_with(owned, false).map(|_| ())
+    }
+
+    /// Replaces the served selection while counting reads by other clients.
+    fn replace_served_observing(
+        &mut self,
+        owned: OwnedSelection,
+    ) -> Result<SelectionReadWatch, ClipboardError> {
+        self.replace_served_with(owned, true)
+    }
+
+    fn replace_served_with(
+        &mut self,
+        owned: OwnedSelection,
+        observe_reads: bool,
+    ) -> Result<SelectionReadWatch, ClipboardError> {
         let previous = self.served.take();
-        if let Err(error) = self.serve(owned) {
-            self.served = previous;
-            return Err(error);
-        }
+        let watch = match self.serve(owned, observe_reads) {
+            Ok(watch) => watch,
+            Err(error) => {
+                self.served = previous;
+                return Err(error);
+            }
+        };
         if let Some(handle) = previous.and_then(|mut previous| previous.handle.take()) {
             reap_serving(handle);
         }
-        Ok(())
+        Ok(watch)
     }
 
     /// Serves `owned` until another source replaces the selection.
-    fn serve(&mut self, owned: OwnedSelection) -> Result<(), ClipboardError> {
+    fn serve(
+        &mut self,
+        owned: OwnedSelection,
+        observe_reads: bool,
+    ) -> Result<SelectionReadWatch, ClipboardError> {
+        if observe_reads {
+            let (handle, watch, cancelled) = serve_observed(&owned)?;
+            self.served = Some(ServedSelection {
+                owned,
+                handle: Some(handle),
+                cancelled: Some(cancelled),
+            });
+            return Ok(watch);
+        }
         let mut options = Options::new();
         options.foreground(true);
         let prepared = match &owned {
@@ -610,8 +1173,9 @@ impl ArboardClipboardBackend {
         self.served = Some(ServedSelection {
             owned,
             handle: Some(handle),
+            cancelled: None,
         });
-        Ok(())
+        Ok(SelectionReadWatch::unobservable())
     }
 
     /// Bounded read of one MIME type from the regular clipboard.
@@ -675,6 +1239,43 @@ impl ArboardClipboardBackend {
         })
     }
 
+    /// Reads the live selection without consulting Kestrel's served cache, so
+    /// a restore can confirm an external copy has not taken the clipboard.
+    fn live_selection_matches(
+        &mut self,
+        expected: &OwnedSelection,
+    ) -> Result<bool, ClipboardError> {
+        match expected {
+            OwnedSelection::Text(text) => match self.clipboard.get_text() {
+                Ok(current) => Ok(current == *text),
+                Err(arboard::Error::ContentNotAvailable) => Ok(false),
+                Err(error) => Err(ClipboardError::new(
+                    ClipboardErrorKind::ReadFailed,
+                    format!("clipboard text read failed: {error}"),
+                )),
+            },
+            OwnedSelection::ImagePng(bytes) => match self.read_mime(PNG_MIME, bytes.len().max(1)) {
+                Ok(Some(live)) => Ok(live == *bytes),
+                Ok(None) => Ok(false),
+                Err(error) if error.kind == ClipboardErrorKind::Oversize => Ok(false),
+                Err(error) => Err(error),
+            },
+            OwnedSelection::Files(paths) => {
+                let bound = paths.len().max(1).saturating_mul(4096);
+                match self.read_mime(URI_LIST_MIME, bound) {
+                    Ok(Some(payload)) => {
+                        let live =
+                            parse_uri_list(&String::from_utf8_lossy(&payload), paths.len().max(1));
+                        Ok(live == *paths)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) if error.kind == ClipboardErrorKind::Oversize => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
     /// Releases a matching rich selection Kestrel still owns.
     fn clear_served_if_matches(
         &mut self,
@@ -713,6 +1314,14 @@ impl ClipboardBackend for ArboardClipboardBackend {
     }
 
     fn read_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        // Reuse the text Kestrel is serving instead of reading it back over a
+        // second data-control connection; that self-read would look like a
+        // destination read of a plain-text paste's staged selection.
+        if self.provider == ClipboardProvider::WaylandDataControl {
+            if let Some(served) = self.served.as_ref().filter(|served| served.is_alive()) {
+                return Ok(served.text());
+            }
+        }
         match self.clipboard.get_text() {
             Ok(text) => Ok(Some(text)),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
@@ -736,6 +1345,17 @@ impl ClipboardBackend for ArboardClipboardBackend {
         })?;
         self.record_x11_owner();
         Ok(())
+    }
+
+    fn stage_text_observing_reads(
+        &mut self,
+        text: &str,
+    ) -> Result<SelectionReadWatch, ClipboardError> {
+        if self.provider == ClipboardProvider::WaylandDataControl {
+            return self.replace_served_observing(OwnedSelection::Text(text.to_owned()));
+        }
+        self.write_text(text)?;
+        Ok(SelectionReadWatch::unobservable())
     }
 
     fn offered_kind(&mut self) -> Result<Option<ClipboardEntryKind>, ClipboardError> {
@@ -866,6 +1486,51 @@ impl ClipboardBackend for ArboardClipboardBackend {
                     return Err(x11_owner_error());
                 };
                 Ok(self.x11_live_owner()? == Some(recorded))
+            }
+        }
+    }
+
+    fn replace_if_matches(
+        &mut self,
+        expected: &OwnedSelection,
+        replacement: &OwnedSelection,
+    ) -> Result<bool, ClipboardError> {
+        match self.provider {
+            ClipboardProvider::WaylandDataControl => {
+                // The live served source is the ownership guard: a newer copy
+                // or another owner replaced it. `is_alive` also checks the
+                // immediate cancellation flag set on the source's Cancelled
+                // event, before the serving thread unwinds.
+                let matches = self
+                    .served
+                    .as_ref()
+                    .is_some_and(|served| served.is_alive() && served.owned == *expected);
+                if !matches {
+                    return Ok(false);
+                }
+                // A cancellation may still be queued in the store: confirm
+                // against the compositor's live selection before overwriting.
+                if !self.live_selection_matches(expected)? {
+                    return Ok(false);
+                }
+                self.replace_served(replacement.clone())?;
+                Ok(true)
+            }
+            ClipboardProvider::X11 => {
+                let OwnedSelection::Text(expected_text) = expected else {
+                    return Ok(false);
+                };
+                if !self.owns_selection(expected)? {
+                    return Ok(false);
+                }
+                if self.read_text()?.as_deref() != Some(expected_text.as_str()) {
+                    return Ok(false);
+                }
+                let OwnedSelection::Text(text) = replacement else {
+                    return Err(unsupported_kind(replacement.kind(), self.provider));
+                };
+                self.write_text(text)?;
+                Ok(true)
             }
         }
     }
@@ -1732,5 +2397,75 @@ mod tests {
                 .iter()
                 .any(|item| item.key == "sandbox" && item.value == "clipboard-access")
         );
+    }
+
+    #[test]
+    fn a_broken_clipboard_pipe_does_not_count_as_a_served_read() {
+        use std::{
+            os::fd::{FromRawFd, OwnedFd},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicU64, Ordering},
+            },
+        };
+
+        use super::ObservedServeState;
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let state = ObservedServeState {
+            mimes: vec![("text/plain".to_string(), Arc::<[u8]>::from(&b"payload"[..]))],
+            reads: Arc::clone(&reads),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            should_quit: false,
+        };
+        let mut descriptors = [0; 2];
+        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+        unsafe { libc::close(descriptors[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+
+        assert!(!state.serve_inline("text/plain", write_fd));
+        assert_eq!(
+            reads.load(Ordering::Acquire),
+            0,
+            "an early-closed pipe is not a completed destination read"
+        );
+    }
+
+    #[test]
+    fn a_live_served_text_is_read_without_contacting_the_compositor() {
+        use std::{
+            sync::{Arc, atomic::AtomicBool},
+            thread,
+        };
+
+        use super::{OwnedSelection, ServedSelection};
+
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let _ = receiver.recv();
+        });
+        let served = ServedSelection {
+            owned: OwnedSelection::Text("staged".to_string()),
+            handle: Some(handle),
+            cancelled: None,
+        };
+        assert!(served.is_alive());
+        assert_eq!(served.text().as_deref(), Some("staged"));
+
+        let (sender_for_cancelled, receiver_for_cancelled) = std::sync::mpsc::channel::<()>();
+        let cancelled_handle = thread::spawn(move || {
+            let _ = receiver_for_cancelled.recv();
+        });
+        let cancelled = ServedSelection {
+            owned: OwnedSelection::Text("staged".to_string()),
+            handle: Some(cancelled_handle),
+            cancelled: Some(Arc::new(AtomicBool::new(true))),
+        };
+        assert!(
+            !cancelled.is_alive(),
+            "a cancelled source cannot serve a cached read"
+        );
+        drop(sender);
+        drop(sender_for_cancelled);
     }
 }

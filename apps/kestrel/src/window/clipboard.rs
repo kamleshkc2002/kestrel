@@ -76,6 +76,12 @@ fn paste_entry(commands: &Sender<ApplicationCommand>, item_id: u64, plain_text: 
     }));
 }
 
+fn paste_plain_entry(commands: &Sender<ApplicationCommand>, item_id: u64) {
+    let _ = commands.try_send(ApplicationCommand::Clipboard(
+        ClipboardCommand::PastePlainText { item_id },
+    ));
+}
+
 pub(super) fn build_clipboard_panel(
     clipboard: &kestrel::ClipboardViewModel,
     commands: &Sender<ApplicationCommand>,
@@ -791,6 +797,24 @@ fn entry_controls(
     let sender = commands.clone();
     paste.connect_clicked(move |_| paste_entry(&sender, id, false));
     controls.append(&paste);
+
+    if item.is_text {
+        let paste_plain = button(
+            "Paste as plain text",
+            "edit-paste-symbolic",
+            format!(
+                "Paste entry {id} as plain text into the previous application and restore the \
+                 clipboard"
+            ),
+        );
+        paste_plain.set_sensitive(paste_unavailable.is_none());
+        if let Some(reason) = paste_unavailable {
+            paste_plain.set_tooltip_text(Some(reason));
+        }
+        let sender = commands.clone();
+        paste_plain.connect_clicked(move |_| paste_plain_entry(&sender, id));
+        controls.append(&paste_plain);
+    }
 
     if !item.is_image {
         let plain = button(
