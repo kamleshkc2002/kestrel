@@ -572,7 +572,7 @@ impl ApplicationRuntime {
             Err(error) => {
                 // The connection is not reused; a capability refresh reconnects.
                 self.window_provider = None;
-                self.window_switcher.reset_provider_sequence();
+                self.window_switcher.reset_provider_history();
                 self.window_provider_unavailable =
                     Some(kestrel_platform::windows::WindowProviderUnavailable {
                         summary: format!("The window list stopped responding: {error}"),

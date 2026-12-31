@@ -1423,7 +1423,7 @@ impl ApplicationRuntime {
         if !needed {
             self.window_provider = None;
             self.window_provider_unavailable = None;
-            self.window_switcher.reset_provider_sequence();
+            self.window_switcher.reset_provider_history();
             return;
         }
         if self.window_provider.is_some() || self.window_provider_unavailable.is_some() {

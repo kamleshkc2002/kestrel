@@ -75,7 +75,7 @@ impl ApplicationRuntime {
             Err(error) => {
                 // The connection is not reused; a capability refresh reconnects.
                 self.window_provider = None;
-                self.window_switcher.reset_provider_sequence();
+                self.window_switcher.reset_provider_history();
                 let unavailable = WindowProviderUnavailable {
                     summary: format!("The window list stopped responding: {error}"),
                     remediation: "Refresh capabilities to reconnect.".to_owned(),

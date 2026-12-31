@@ -213,8 +213,10 @@ impl FocusHistory {
         self.prune(now);
     }
 
-    /// Resets the provider-local sequence watermark after a provider reconnect.
-    pub fn reset_provider_sequence(&mut self) {
+    /// Drops provider-local focus records and sequence state after a disconnect
+    /// or reconnect, since new Wayland providers allocate window handles from 1.
+    pub fn reset_provider_history(&mut self) {
+        self.records.clear();
         self.last_provider_sequence = 0;
     }
 
@@ -323,9 +325,9 @@ impl SwitcherSession {
         self.history.observe(windows);
     }
 
-    /// Resets the provider sequence watermark when a window provider disconnects.
-    pub fn reset_provider_sequence(&mut self) {
-        self.history.reset_provider_sequence();
+    /// Clears provider-local focus history when a window provider disconnects.
+    pub fn reset_provider_history(&mut self) {
+        self.history.reset_provider_history();
     }
 
     /// Opens the switcher, or refreshes an open one while keeping a valid
@@ -1193,5 +1195,48 @@ mod tests {
         let entry = WindowSwitcherEntry::from(window);
         assert!(entry.fullscreen);
         assert_eq!(entry.window_count, 1);
+    }
+
+    #[test]
+    fn provider_reset_drops_stale_records_when_reconnected_handles_reuse_ids() {
+        let mut session = SwitcherSession::new();
+        let mut old_one = window(1, "Old Terminal", Some("org.example.Term"), false);
+        old_one.focus_sequence = Some(10);
+        let mut old_two = window(2, "Old Editor", Some("org.example.Editor"), false);
+        old_two.focus_sequence = Some(5);
+        session.open(
+            &[old_one, old_two],
+            options(SwitcherMode::AllWindows),
+            availability(),
+        );
+        assert_eq!(handles(&session), [1, 2]);
+        assert_eq!(session.focus_history().len(), 2);
+
+        // Provider disconnects and reconnects, allocating handles from 1 again.
+        session.reset_provider_history();
+        assert!(session.focus_history().is_empty());
+
+        // New handle 1 is an unrelated window with no focus history yet; new
+        // handle 2 has the fresh sequence 1 from the new provider connection.
+        let new_one = window(1, "Unrelated Browser", Some("org.example.Browser"), false);
+        let mut new_two = window(2, "Fresh Notes", Some("org.example.Notes"), false);
+        new_two.focus_sequence = Some(1);
+        session.open(
+            &[new_one, new_two],
+            options(SwitcherMode::AllWindows),
+            availability(),
+        );
+        assert_eq!(
+            handles(&session),
+            [2, 1],
+            "the reconnected provider's sequence 1 must outrank an unrelated window that reused handle 1"
+        );
+        assert_eq!(
+            session
+                .focus_history()
+                .app_sequence(Some("org.example.Term")),
+            None,
+            "stale app_id records from the previous provider must not survive reset"
+        );
     }
 }
