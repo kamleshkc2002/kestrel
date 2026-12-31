@@ -25,6 +25,7 @@ const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROTOCOL_STATE_BYTES: usize = 4;
 const ACTIVE_STATE: u32 = 2;
 const MINIMIZED_STATE: u32 = 1;
+const FULLSCREEN_STATE: u32 = 3;
 
 struct Entry {
     foreign: Option<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1>,
@@ -34,6 +35,8 @@ struct Entry {
     app_id: Option<String>,
     active: bool,
     minimized: bool,
+    fullscreen: bool,
+    focus_sequence: Option<u64>,
     closed: bool,
 }
 
@@ -44,6 +47,7 @@ struct State {
     seat: Option<wl_seat::WlSeat>,
     entries: Vec<Entry>,
     next: u64,
+    next_focus_sequence: u64,
     app_id_only: bool,
 }
 
@@ -56,6 +60,7 @@ impl Default for State {
             seat: None,
             entries: Vec::new(),
             next: 1,
+            next_focus_sequence: 0,
             app_id_only: false,
         }
     }
@@ -245,6 +250,8 @@ fn snapshot(state: &State) -> Vec<WindowInfo> {
             app_id: entry.app_id.clone(),
             active: entry.active,
             minimized: entry.minimized,
+            fullscreen: entry.fullscreen,
+            focus_sequence: entry.focus_sequence,
         })
         .collect()
 }
@@ -261,6 +268,27 @@ fn active_app_id(state: &State) -> Option<String> {
         .iter()
         .find(|entry| !entry.closed && entry.active)
         .and_then(|entry| entry.app_id.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagementRequest {
+    Unminimize,
+    Activate,
+    Minimize,
+}
+
+/// The management requests for activating or minimizing a window. Restoring
+/// a minimized window unminimizes it before activating it.
+fn management_requests(activate: bool, minimized: bool) -> Vec<ManagementRequest> {
+    if activate {
+        if minimized {
+            vec![ManagementRequest::Unminimize, ManagementRequest::Activate]
+        } else {
+            vec![ManagementRequest::Activate]
+        }
+    } else {
+        vec![ManagementRequest::Minimize]
+    }
 }
 
 fn request_action(state: &State, handle: WindowHandle, activate: bool) -> Result<(), WindowError> {
@@ -283,12 +311,36 @@ fn request_action(state: &State, handle: WindowHandle, activate: bool) -> Result
         .cosmic
         .as_ref()
         .ok_or_else(|| WindowError::new(WindowErrorKind::Backend, "COSMIC handle is not ready"))?;
-    if activate {
-        manager.activate(cosmic, seat);
-    } else {
-        manager.set_minimized(cosmic);
+    for request in management_requests(activate, entry.minimized) {
+        match request {
+            ManagementRequest::Unminimize => manager.unset_minimized(cosmic),
+            ManagementRequest::Activate => manager.activate(cosmic, seat),
+            ManagementRequest::Minimize => manager.set_minimized(cosmic),
+        }
     }
     Ok(())
+}
+
+/// Applies a COSMIC toplevel state event and advances focus on activation.
+fn apply_state(entry: &mut Entry, states: &[u8], next_focus_sequence: &mut u64) {
+    let was_active = entry.active;
+    entry.active = false;
+    entry.minimized = false;
+    entry.fullscreen = false;
+    for state_value in states
+        .as_chunks::<MAX_PROTOCOL_STATE_BYTES>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_ne_bytes(*bytes))
+    {
+        entry.active |= state_value == ACTIVE_STATE;
+        entry.minimized |= state_value == MINIMIZED_STATE;
+        entry.fullscreen |= state_value == FULLSCREEN_STATE;
+    }
+    if entry.active && !was_active {
+        *next_focus_sequence = next_focus_sequence.saturating_add(1);
+        entry.focus_sequence = Some(*next_focus_sequence);
+    }
 }
 
 /// Confirms the compositor applied a minimize request.
@@ -389,6 +441,8 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
                 app_id: None,
                 active: false,
                 minimized: false,
+                fullscreen: false,
+                focus_sequence: None,
                 closed: false,
             });
             state.entries.len() - 1
@@ -455,23 +509,17 @@ impl Dispatch<zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1, ()> for State
         {
             entry.cosmic = Some(cosmic.clone());
         }
-        if let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.cosmic.as_ref() == Some(cosmic))
-        {
-            if let zcosmic_toplevel_handle_v1::Event::State { state: states } = event {
-                entry.active = false;
-                entry.minimized = false;
-                for state_value in states
-                    .as_chunks::<MAX_PROTOCOL_STATE_BYTES>()
-                    .0
-                    .iter()
-                    .map(|bytes| u32::from_ne_bytes(*bytes))
-                {
-                    entry.active |= state_value == ACTIVE_STATE;
-                    entry.minimized |= state_value == MINIMIZED_STATE;
-                }
+        if let zcosmic_toplevel_handle_v1::Event::State { state: states } = event {
+            let State {
+                entries,
+                next_focus_sequence,
+                ..
+            } = state;
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.cosmic.as_ref() == Some(cosmic))
+            {
+                apply_state(entry, &states, next_focus_sequence);
             }
         }
     }
@@ -490,8 +538,17 @@ mod tests {
             app_id: None,
             active: false,
             minimized,
+            fullscreen: false,
+            focus_sequence: None,
             closed,
         }
+    }
+
+    fn states(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
     }
 
     #[test]
@@ -511,6 +568,7 @@ mod tests {
             seat: None,
             entries: vec![inactive, active, closed],
             next: 4,
+            next_focus_sequence: 0,
             app_id_only: false,
         };
         assert_eq!(active_app_id(&state), Some("org.example.Active".to_owned()));
@@ -556,6 +614,74 @@ mod tests {
         assert_eq!(
             minimize_outcome(None).unwrap_err().kind,
             WindowErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn state_events_parse_fullscreen_and_advance_focus_on_activation() {
+        let mut entry = test_entry(false, false);
+        let mut next = 0;
+        apply_state(
+            &mut entry,
+            &states(&[FULLSCREEN_STATE, ACTIVE_STATE]),
+            &mut next,
+        );
+        assert!(entry.active && entry.fullscreen && !entry.minimized);
+        assert_eq!(entry.focus_sequence, Some(1));
+
+        apply_state(&mut entry, &states(&[ACTIVE_STATE]), &mut next);
+        assert_eq!(
+            entry.focus_sequence,
+            Some(1),
+            "same active state does not advance"
+        );
+
+        apply_state(&mut entry, &states(&[MINIMIZED_STATE]), &mut next);
+        assert!(!entry.active && entry.minimized && !entry.fullscreen);
+        assert_eq!(
+            entry.focus_sequence,
+            Some(1),
+            "losing focus keeps the last sequence"
+        );
+
+        apply_state(&mut entry, &states(&[ACTIVE_STATE]), &mut next);
+        assert_eq!(
+            entry.focus_sequence,
+            Some(2),
+            "returning to active advances"
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_fullscreen_and_focus_sequence() {
+        let mut entry = test_entry(false, false);
+        entry.title = "Game".to_owned();
+        entry.fullscreen = true;
+        entry.focus_sequence = Some(4);
+        let state = State {
+            entries: vec![entry],
+            next_focus_sequence: 4,
+            ..State::default()
+        };
+        let snapshot = snapshot(&state);
+        assert_eq!(snapshot.len(), 1);
+        assert!(snapshot[0].fullscreen);
+        assert_eq!(snapshot[0].focus_sequence, Some(4));
+    }
+
+    #[test]
+    fn activating_a_minimized_window_unminimizes_before_activating() {
+        assert_eq!(
+            management_requests(true, true),
+            [ManagementRequest::Unminimize, ManagementRequest::Activate]
+        );
+        assert_eq!(
+            management_requests(true, false),
+            [ManagementRequest::Activate]
+        );
+        assert_eq!(
+            management_requests(false, true),
+            [ManagementRequest::Minimize]
         );
     }
 }

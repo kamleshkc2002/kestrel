@@ -85,6 +85,8 @@ mod tests {
             app_id: Some("org.example.editor".to_owned()),
             active: true,
             minimized: false,
+            fullscreen: false,
+            focus_sequence: None,
         };
         let windows = [window.clone()];
         assert_eq!(

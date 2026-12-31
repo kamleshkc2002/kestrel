@@ -124,7 +124,7 @@ use kestrel_services::{
     },
     speed_test::{SpeedTestPolicy, SpeedTestService, SpeedTestSnapshot},
     system_monitor::{RefreshOutcome, SystemMonitorService, SystemSnapshot},
-    window_switcher::{SwitcherSession, WindowSwitcherEntry},
+    window_switcher::SwitcherSession,
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeaturePreset {
@@ -283,6 +283,7 @@ pub struct ApplicationRuntime {
         Arc<dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync>,
     last_external_active: Option<WindowHandle>,
     window_switcher: SwitcherSession,
+    window_switcher_settings: kestrel_core::WindowSwitcherSettings,
     system_monitor: SystemMonitorService<ProcSysMonitor>,
     /// The OS reports external-power changes; the listener starts with the feature.
     power_source_events: bool,
@@ -774,6 +775,7 @@ impl ApplicationRuntime {
             window_provider_discovery,
             last_external_active: None,
             window_switcher: SwitcherSession::new(),
+            window_switcher_settings: configuration.window_switcher,
             system_monitor: SystemMonitorService::new(
                 monitor_source,
                 Duration::from_millis(configuration.monitoring.refresh_interval_millis),
@@ -996,6 +998,7 @@ impl ApplicationRuntime {
         self.shelf_policy = configuration.shelf;
         self.shelf.set_limits(configuration.shelf.limits());
         self.shelf_keep = configuration.shelf.keep_across_restarts;
+        self.window_switcher_settings = configuration.window_switcher;
         let desired = self
             .registry
             .registrations()
@@ -1420,6 +1423,7 @@ impl ApplicationRuntime {
         if !needed {
             self.window_provider = None;
             self.window_provider_unavailable = None;
+            self.window_switcher.reset_provider_history();
             return;
         }
         if self.window_provider.is_some() || self.window_provider_unavailable.is_some() {

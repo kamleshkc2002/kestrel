@@ -25,6 +25,7 @@ mod snippets;
 mod speed_test;
 mod updates;
 mod url_cleanup;
+mod window_switcher;
 
 pub(crate) use paths::{clipboard_pins_path, clipboard_pins_token_path, state_directory};
 pub use paths::{configuration_path, recordings_path};

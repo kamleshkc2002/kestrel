@@ -63,8 +63,9 @@ pub use kestrel_services::quick_toggles::QuickToggleCommand;
 pub use kestrel_services::screen_tools::Selection;
 pub use kestrel_services::snippets::{InsertionReport, SnippetMatch};
 pub use kestrel_services::window_switcher::{
-    FEATURE_ID as WINDOW_SWITCHER_ID, SwitcherCommit, SwitcherDirection, SwitcherSession,
-    WindowSwitcherEntry, WindowSwitcherSnapshot,
+    FEATURE_ID as WINDOW_SWITCHER_ID, FocusHistory, SwitcherAvailability, SwitcherCommit,
+    SwitcherDirection, SwitcherMode, SwitcherOptions, SwitcherSession, WindowSwitcherEntry,
+    WindowSwitcherSnapshot,
 };
 pub use runtime::{
     ApplicationRuntime, ApplicationWindowDecision, CleanLinkOutcome, FeaturePreset,

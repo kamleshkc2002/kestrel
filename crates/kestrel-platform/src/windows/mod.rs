@@ -70,6 +70,21 @@ impl WindowBackend {
     pub fn can_activate(self) -> bool {
         !matches!(self, Self::ExtForeignToplevelList)
     }
+
+    /// Returns whether activating a minimized window restores it first.
+    pub fn can_restore_minimized(self) -> bool {
+        self.can_activate()
+    }
+
+    /// Returns whether the provider reports a window's workspace.
+    pub fn supports_workspace_filter(self) -> bool {
+        false
+    }
+
+    /// Returns whether the provider reports which display holds a window.
+    pub fn supports_display_filter(self) -> bool {
+        false
+    }
 }
 
 /// Stable identifier for a window owned by a provider.
@@ -89,6 +104,10 @@ pub struct WindowInfo {
     pub active: bool,
     /// Whether the window is minimized.
     pub minimized: bool,
+    /// Whether the window is fullscreen.
+    pub fullscreen: bool,
+    /// Monotonic focus sequence when the provider reports focus events.
+    pub focus_sequence: Option<u64>,
 }
 
 /// Category of a window operation failure.
@@ -354,11 +373,47 @@ mod x11 {
     const X11_MINIMIZE_SOURCE: u32 = 3;
     const X11_ACTIVE_DATA: [u32; 5] = [X11_ACTIVE_SOURCE, 0, 0, 0, 0];
     const X11_MINIMIZE_DATA: [u32; 5] = [X11_MINIMIZE_SOURCE, 0, 0, 0, 0];
+    const X11_STATE_REMOVE: u32 = 0;
+    const X11_STATE_SOURCE: u32 = 2;
 
     pub struct X11Provider {
         connection: Arc<RustConnection>,
         root: Window,
         atoms: Atoms,
+        focus: FocusTracker,
+    }
+
+    /// Monotonic focus history tracked from observed active-window changes.
+    #[derive(Debug, Default)]
+    pub(super) struct FocusTracker {
+        last_active: Window,
+        sequence: u64,
+        history: std::collections::HashMap<Window, u64>,
+    }
+
+    impl FocusTracker {
+        pub(super) fn observe(&mut self, active: Window) {
+            if active == self.last_active {
+                return;
+            }
+            self.last_active = active;
+            if active != 0 {
+                self.sequence = self.sequence.saturating_add(1);
+                self.history.insert(active, self.sequence);
+            }
+        }
+
+        pub(super) fn sequence_for(&self, window: Window, active: Window) -> Option<u64> {
+            if window == active && self.sequence > 0 {
+                Some(self.sequence)
+            } else {
+                self.history.get(&window).copied()
+            }
+        }
+
+        fn retain(&mut self, windows: &[Window]) {
+            self.history.retain(|window, _| windows.contains(window));
+        }
     }
 
     struct Atoms {
@@ -372,6 +427,7 @@ mod x11 {
         utf8: Atom,
         net_active: Atom,
         wm_change_state: Atom,
+        fullscreen: Atom,
     }
 
     fn atom<C: x11rb::connection::Connection>(
@@ -417,6 +473,7 @@ mod x11 {
                 utf8: atom(&connection, b"UTF8_STRING")?,
                 net_active: atom(&connection, b"_NET_ACTIVE_WINDOW")?,
                 wm_change_state: atom(&connection, b"WM_CHANGE_STATE")?,
+                fullscreen: atom(&connection, b"_NET_WM_STATE_FULLSCREEN")?,
             };
             let supported = connection
                 .get_property(
@@ -441,10 +498,13 @@ mod x11 {
                     "_NET_CLIENT_LIST is absent from _NET_SUPPORTED",
                 ));
             }
+            let mut focus = FocusTracker::default();
+            focus.observe(active_window(&connection, root, atoms.active));
             Ok(Self {
                 connection: Arc::new(connection),
                 root,
                 atoms,
+                focus,
             })
         }
 
@@ -474,6 +534,15 @@ mod x11 {
                 .collect()
         }
 
+        fn active_window(&self) -> Window {
+            active_window(&self.connection, self.root, self.atoms.active)
+        }
+
+        fn has_state(&self, window: Window, state: Atom) -> bool {
+            self.property(window, self.atoms.state, AtomEnum::ATOM.into())
+                .is_some_and(|value| state_contains_atom(&value, state))
+        }
+
         fn title(&self, window: Window) -> String {
             self.property(window, self.atoms.wm_name, self.atoms.utf8)
                 .or_else(|| {
@@ -495,24 +564,45 @@ mod x11 {
 
         fn info(&self, window: Window, active_window: Window) -> WindowInfo {
             let app_id = self.app_id(window);
-            let minimized = self
-                .property(window, self.atoms.state, AtomEnum::ATOM.into())
-                .map(|value| {
-                    value
-                        .as_chunks::<X11_WORD_BYTES>()
-                        .0
-                        .iter()
-                        .any(|bytes| u32::from_ne_bytes(*bytes) == self.atoms.hidden)
-                })
-                .unwrap_or(false);
             WindowInfo {
                 handle: WindowHandle(window as u64),
                 title: self.title(window),
                 app_id,
                 active: window == active_window,
-                minimized,
+                minimized: self.has_state(window, self.atoms.hidden),
+                fullscreen: self.has_state(window, self.atoms.fullscreen),
+                focus_sequence: self.focus.sequence_for(window, active_window),
             }
         }
+    }
+
+    /// Reads `_NET_ACTIVE_WINDOW` from the root window.
+    fn active_window(connection: &RustConnection, root: Window, active: Atom) -> Window {
+        connection
+            .get_property(false, root, active, AtomEnum::WINDOW, 0, 1)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                reply
+                    .value
+                    .get(..X11_WORD_BYTES)
+                    .map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether an `_NET_WM_STATE` atom list contains `state`.
+    pub(super) fn state_contains_atom(value: &[u8], state: Atom) -> bool {
+        value
+            .as_chunks::<X11_WORD_BYTES>()
+            .0
+            .iter()
+            .any(|bytes| u32::from_ne_bytes(*bytes) == state)
+    }
+
+    /// The `_NET_WM_STATE` removal payload for `_NET_WM_STATE_HIDDEN`.
+    pub(super) fn state_removal_data(hidden: Atom) -> [u32; 5] {
+        [X11_STATE_REMOVE, hidden, 0, X11_STATE_SOURCE, 0]
     }
 
     impl WindowProvider for X11Provider {
@@ -521,16 +611,11 @@ mod x11 {
         }
 
         fn windows(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
-            let active_window = self
-                .property(self.root, self.atoms.active, AtomEnum::WINDOW.into())
-                .and_then(|value| {
-                    value
-                        .get(..X11_WORD_BYTES)
-                        .map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                })
-                .unwrap_or(0);
-            Ok(self
-                .list()
+            let list = self.list();
+            let active_window = self.active_window();
+            self.focus.observe(active_window);
+            self.focus.retain(&list);
+            Ok(list
                 .into_iter()
                 .take(MAX_WINDOWS)
                 .map(|window| self.info(window, active_window))
@@ -538,14 +623,8 @@ mod x11 {
         }
 
         fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
-            let active_window = self
-                .property(self.root, self.atoms.active, AtomEnum::WINDOW.into())
-                .and_then(|value| {
-                    value
-                        .get(..X11_WORD_BYTES)
-                        .map(|bytes| u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                })
-                .unwrap_or(0);
+            let active_window = self.active_window();
+            self.focus.observe(active_window);
             if active_window == 0 {
                 return Ok(None);
             }
@@ -553,6 +632,23 @@ mod x11 {
         }
 
         fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError> {
+            let minimized = self.has_state(window.0 as u32, self.atoms.hidden);
+            let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            if minimized {
+                let message = ClientMessageEvent {
+                    response_type: X11_CLIENT_MESSAGE_RESPONSE_TYPE,
+                    format: X11_CLIENT_MESSAGE_FORMAT,
+                    sequence: 0,
+                    window: window.0 as u32,
+                    type_: self.atoms.state,
+                    data: ClientMessageData::from(state_removal_data(self.atoms.hidden)),
+                };
+                self.connection
+                    .send_event(false, self.root, mask, message)
+                    .map_err(|error| {
+                        WindowError::new(WindowErrorKind::Backend, error.to_string())
+                    })?;
+            }
             let message = ClientMessageEvent {
                 response_type: X11_CLIENT_MESSAGE_RESPONSE_TYPE,
                 format: X11_CLIENT_MESSAGE_FORMAT,
@@ -562,12 +658,7 @@ mod x11 {
                 data: ClientMessageData::from(X11_ACTIVE_DATA),
             };
             self.connection
-                .send_event(
-                    false,
-                    self.root,
-                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                    message,
-                )
+                .send_event(false, self.root, mask, message)
                 .map_err(|error| WindowError::new(WindowErrorKind::Backend, error.to_string()))?;
             self.connection
                 .flush()
@@ -619,5 +710,67 @@ mod tests {
         );
         assert_eq!(x11::wm_class_app_id(b"\0Kitty\0"), None);
         assert_eq!(x11::wm_class_app_id(b""), None);
+    }
+
+    #[test]
+    fn x11_state_lists_parse_hidden_and_fullscreen_atoms() {
+        let hidden = 31_u32;
+        let fullscreen = 47_u32;
+        let mut value = hidden.to_ne_bytes().to_vec();
+        value.extend_from_slice(&fullscreen.to_ne_bytes());
+        assert!(x11::state_contains_atom(&value, hidden));
+        assert!(x11::state_contains_atom(&value, fullscreen));
+        assert!(!x11::state_contains_atom(&value, 99));
+        assert!(!x11::state_contains_atom(&[], hidden));
+        assert_eq!(
+            x11::state_removal_data(31),
+            [0, 31, 0, 2, 0],
+            "the payload removes _NET_WM_STATE_HIDDEN with a pager source"
+        );
+    }
+
+    #[test]
+    fn x11_focus_sequence_advances_only_on_active_window_changes() {
+        let mut focus = x11::FocusTracker::default();
+        focus.observe(0);
+        assert_eq!(focus.sequence_for(10, 0), None);
+        focus.observe(10);
+        assert_eq!(focus.sequence_for(10, 10), Some(1));
+        focus.observe(10);
+        assert_eq!(
+            focus.sequence_for(10, 10),
+            Some(1),
+            "same active is no transition"
+        );
+        focus.observe(20);
+        assert_eq!(focus.sequence_for(20, 20), Some(2));
+        assert_eq!(
+            focus.sequence_for(10, 20),
+            Some(1),
+            "history keeps earlier focus"
+        );
+        focus.observe(0);
+        focus.observe(10);
+        assert_eq!(
+            focus.sequence_for(10, 10),
+            Some(3),
+            "returning to focus advances"
+        );
+    }
+
+    #[test]
+    fn backend_capabilities_report_filters_and_restore_honestly() {
+        for backend in [
+            WindowBackend::X11Ewmh,
+            WindowBackend::WlrForeignToplevel,
+            WindowBackend::CosmicToplevel,
+            WindowBackend::ExtForeignToplevelList,
+        ] {
+            assert!(!backend.supports_workspace_filter());
+            assert!(!backend.supports_display_filter());
+            assert_eq!(backend.can_restore_minimized(), backend.can_activate());
+        }
+        assert!(WindowBackend::CosmicToplevel.can_restore_minimized());
+        assert!(!WindowBackend::ExtForeignToplevelList.can_restore_minimized());
     }
 }

@@ -167,6 +167,8 @@ fn snapshot(data: &Data) -> Vec<WindowInfo> {
             app_id: entry.app_id.clone(),
             active: false,
             minimized: false,
+            fullscreen: false,
+            focus_sequence: None,
         })
         .collect()
 }
