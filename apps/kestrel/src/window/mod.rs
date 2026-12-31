@@ -518,7 +518,10 @@ impl WindowView {
 
     pub fn focus(&self, target: FocusTarget) -> bool {
         match target {
-            FocusTarget::QuickPanel | FocusTarget::CommandBar | FocusTarget::ShelfFloat => false,
+            FocusTarget::QuickPanel
+            | FocusTarget::CommandBar
+            | FocusTarget::WindowSwitcher
+            | FocusTarget::ShelfFloat => false,
             FocusTarget::Overview => {
                 self.select_page(SidebarPage::Overview);
                 true

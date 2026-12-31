@@ -647,7 +647,10 @@ fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
     let hub_fallbacks: Vec<&str> = ALL_QUICK_TOGGLES
         .into_iter()
         .map(|toggle| toggle.feature_id())
-        .chain([kestrel::STATUS_NOTIFIER_ID])
+        .chain([
+            kestrel::STATUS_NOTIFIER_ID,
+            kestrel_services::window_switcher::FEATURE_ID,
+        ])
         .collect();
 
     let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)

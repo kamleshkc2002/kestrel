@@ -44,6 +44,7 @@ pub use kestrel_platform::uninstall::{
     BinaryInstallation, Uninstall, UninstallItem, UninstallItemKind, UninstallPreview,
 };
 pub use kestrel_platform::upower::{PeripheralCharge, PeripheralKind};
+pub use kestrel_platform::windows::WindowHandle;
 pub use kestrel_services::audio::{AudioCommand, AudioCycleDirection};
 pub use kestrel_services::camera::CameraFrameSlot;
 pub use kestrel_services::capture::{
@@ -61,9 +62,14 @@ pub use kestrel_services::microphone::MicrophoneCommand;
 pub use kestrel_services::quick_toggles::QuickToggleCommand;
 pub use kestrel_services::screen_tools::Selection;
 pub use kestrel_services::snippets::{InsertionReport, SnippetMatch};
+pub use kestrel_services::window_switcher::{
+    FEATURE_ID as WINDOW_SWITCHER_ID, SwitcherCommit, SwitcherDirection, SwitcherSession,
+    WindowSwitcherEntry, WindowSwitcherSnapshot,
+};
 pub use runtime::{
     ApplicationRuntime, ApplicationWindowDecision, CleanLinkOutcome, FeaturePreset,
-    HostCapabilities, OVERLAY_ID, SCRATCHPAD_ID, SnippetSaveError, run_process_action,
+    HostCapabilities, OVERLAY_ID, SCRATCHPAD_ID, SnippetSaveError, WindowSwitcherCommitOutcome,
+    run_process_action,
 };
 pub use snippets::{load_snippets, save_snippets, snippet_path};
 pub use status_notifier::{
@@ -84,7 +90,8 @@ pub use view_model::{
     SetupViewModel, ShortcutsViewModel, SnippetDraft, SnippetDraftError, SnippetDraftField,
     SnippetDraftViewModel, SnippetsViewModel, SpeedTestViewModel, TurnOnViewModel, UpdateAction,
     UpdateInstallViewModel, UpdateOfferViewModel, UpdatePhaseViewModel, UpdatesViewModel,
-    WhatsNewSection, WhatsNewViewModel, output_icon, shortcut_label,
+    WhatsNewSection, WhatsNewViewModel, WindowSwitcherEntryViewModel, WindowSwitcherViewModel,
+    output_icon, shortcut_label,
 };
 
 /// Command-bar actions from the window, settings, and ranked results.
@@ -104,6 +111,17 @@ pub enum CommandBarCommand {
     SetResultLimit(u32),
     /// Enables or disables a result provider.
     SetProvider(CommandProviderSwitch),
+}
+
+/// Window switcher actions from the floating surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSwitcherCommand {
+    /// Moves the highlight forward or backward, wrapping around.
+    Move(SwitcherDirection),
+    /// Switches to the selected window, or one clicked in the list.
+    Commit { handle: Option<WindowHandle> },
+    /// Closes the switcher without switching.
+    Cancel,
 }
 
 /// Command-bar provider switch.
@@ -521,6 +539,8 @@ pub enum FocusTarget {
     Overview,
     CommandBar,
     QuickPanel,
+    /// The floating window switcher surface.
+    WindowSwitcher,
     Clipboard,
     /// The Shelf page, where entries are listed.
     Shelf,
@@ -906,6 +926,8 @@ pub enum ApplicationCommand {
     /// Command bar queries, ranked results, ranking, and providers.
     CommandBar(CommandBarCommand),
     QuickPanel(QuickPanelCommand),
+    /// Window switcher selection, commit, and cancel.
+    WindowSwitcher(WindowSwitcherCommand),
 
     Capture(CaptureCommand),
     /// Removes the chosen Kestrel-owned paths after stopping services, then

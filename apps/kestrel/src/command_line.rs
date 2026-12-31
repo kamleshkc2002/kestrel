@@ -23,7 +23,7 @@ use kestrel_services::{
 use crate::{
     ApplicationCommand, CaptureCommand, ClipboardCommand, DesktopEntryCommand, FeaturePreset,
     FeaturesCommand, FocusTarget, KeepAwakeCommand, RecordingCommand, RecordingRequest,
-    ScreenToolRequest, ScreenToolsCommand, ShelfCommand, SpeedTestCommand,
+    ScreenToolRequest, ScreenToolsCommand, ShelfCommand, SpeedTestCommand, WINDOW_SWITCHER_ID,
 };
 
 const TOGGLE_PREFIX: &str = "toggle.";
@@ -40,6 +40,7 @@ pub enum CommandLineAction {
     ShowWindow,
     OpenCommandBar,
     OpenQuickPanel,
+    OpenWindowSwitcher,
     QuickPaste,
     ScratchpadOpen,
     ShelfOpen,
@@ -74,10 +75,11 @@ pub enum CommandLineAction {
     StopKeepAwake,
 }
 
-const FIXED_ACTIONS: [CommandLineAction; 44] = [
+const FIXED_ACTIONS: [CommandLineAction; 45] = [
     CommandLineAction::ShowWindow,
     CommandLineAction::OpenCommandBar,
     CommandLineAction::OpenQuickPanel,
+    CommandLineAction::OpenWindowSwitcher,
     CommandLineAction::QuickPaste,
     CommandLineAction::ProcessesOpen,
     CommandLineAction::ScratchpadOpen,
@@ -148,6 +150,7 @@ impl CommandLineAction {
             Self::ShowWindow => "window.show",
             Self::OpenCommandBar => "command-bar.open",
             Self::OpenQuickPanel => "quick-panel.open",
+            Self::OpenWindowSwitcher => "windows.switcher",
             Self::QuickPaste => "clipboard.quick-paste",
             Self::ProcessesOpen => "processes.open",
             Self::ScratchpadOpen => "scratchpad.open",
@@ -193,6 +196,7 @@ impl CommandLineAction {
             Self::ShowWindow => "Open the Kestrel window".to_owned(),
             Self::OpenCommandBar => "Open the command bar".to_owned(),
             Self::OpenQuickPanel => "Open the quick panel".to_owned(),
+            Self::OpenWindowSwitcher => "Switch to an open window".to_owned(),
             Self::QuickPaste => "Search clipboard history to copy an entry".to_owned(),
             Self::ProcessesOpen => "Open the process inspector".to_owned(),
             Self::ScratchpadOpen => "Open the scratchpad editor".to_owned(),
@@ -284,6 +288,7 @@ impl CommandLineAction {
             | Self::UndoPreset => None,
             Self::OpenQuickPanel => None,
             Self::OpenCommandBar => Some(COMMAND_BAR_ID),
+            Self::OpenWindowSwitcher => Some(WINDOW_SWITCHER_ID),
             Self::ProcessesOpen => Some(kestrel_platform::processes::FEATURE_ID),
             Self::QuickPaste | Self::WipeClipboard | Self::ClearClipboardSelection => {
                 Some(CLIPBOARD_HISTORY_ID)
@@ -315,6 +320,7 @@ impl CommandLineAction {
             Self::ShowWindow => ApplicationCommand::PresentWindow,
             Self::OpenCommandBar => ApplicationCommand::Focus(FocusTarget::CommandBar),
             Self::OpenQuickPanel => ApplicationCommand::Focus(FocusTarget::QuickPanel),
+            Self::OpenWindowSwitcher => ApplicationCommand::Focus(FocusTarget::WindowSwitcher),
             Self::ProcessesOpen => ApplicationCommand::Focus(FocusTarget::Processes),
             Self::ScratchpadOpen => ApplicationCommand::Focus(FocusTarget::Scratchpad),
             Self::ShelfOpen => ApplicationCommand::Focus(FocusTarget::ShelfFloat),
@@ -826,6 +832,10 @@ mod tests {
             (
                 "quick-panel.open",
                 ApplicationCommand::Focus(FocusTarget::QuickPanel),
+            ),
+            (
+                "windows.switcher",
+                ApplicationCommand::Focus(FocusTarget::WindowSwitcher),
             ),
         ] {
             assert_eq!(

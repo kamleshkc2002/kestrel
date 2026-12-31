@@ -107,6 +107,13 @@ Entering commands from a terminal uses `flatpak run io.github.kamleshkc2002.Kest
 - Computed answers: arithmetic (numbers may group thousands with a space or an apostrophe and use a comma or period decimal), unit conversion (`12 in to cm`, `12 inches in cm`, `5kg as lb`, or `8 fl oz to ml`: units by abbreviation, name, or plural in American or British spelling, joined by `to`, `in`, or `as`; a unit may be written as two words, accented spellings such as `kilomètres` are folded to plain letters, and the fluid ounce is the US fluid ounce, which the copyable answer says), dates and times, `feb 29` or `days until dec 25`, and colors in `#rrggbb`, `rgb()`, or `hsl()` notation with a swatch.
 - The bar is a wlr-layer-shell overlay where the compositor offers the protocol and the build uses gtk4-layer-shell (the AppImage bundles it); elsewhere it is a normal undecorated window. The command bar panel shows which placement is in use and why.
 
+## Window switcher — `windows.switcher`
+
+- **Default:** disabled.
+- `kestrel --command windows.switcher` opens a floating list of open windows without raising the main window. Tab or Down selects the next window, Shift+Tab or Up the previous, Return or a row click switches to the selected window and closes, and Escape closes without switching. Reopening while it is open refreshes the list and keeps a valid selection; closing or losing focus switches nothing.
+- Windows come from COSMIC toplevel management, wlroots foreign-toplevel management (Sway, Hyprland, labwc), the generic Wayland foreign-toplevel list, or EWMH on X11. GNOME exposes no window list to applications, so the feature is unavailable there and says why. Where the desktop only offers the generic Wayland list, the switcher lists windows but committing says activation is not supported.
+- The surface is a layer-shell overlay where the desktop offers one and a normal undecorated window elsewhere. It never reads input devices or takes a global keyboard grab: keys go only to its own focused surface, focus loss closes it, and window titles are never logged.
+
 ## Quick panel
 
 - **Configuration:** `[quick_panel] favorites`, up to 24 command IDs from `kestrel --list-commands`, also editable on the Command bar page.

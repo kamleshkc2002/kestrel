@@ -311,7 +311,10 @@ fn main() -> glib::ExitCode {
                     if !command_line.is_remote() {
                         log::warn!("{message}");
                     }
-                    if action == CommandLineAction::OpenCommandBar {
+                    if matches!(
+                        action,
+                        CommandLineAction::OpenCommandBar | CommandLineAction::OpenWindowSwitcher
+                    ) {
                         // The surface opens in its remediation state.
                         let _ = command_line_commands.try_send(action.to_command());
                     } else {

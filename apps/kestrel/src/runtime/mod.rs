@@ -21,7 +21,7 @@ use crate::{
         ScreenToolGate, ScreenToolsPresentation, ScreenToolsViewModel, ShelfPresentation,
         ShelfViewModel, ShortcutsPresentation, ShortcutsViewModel, SnippetQuery,
         SnippetsPresentation, SpeedTestPresentation, SpeedTestViewModel, UpdatesViewModel,
-        WhatsNewViewModel,
+        WhatsNewViewModel, WindowSwitcherPresentation, WindowSwitcherViewModel,
     },
     whats_new::{self, Change},
 };
@@ -79,7 +79,8 @@ use kestrel_platform::{
     system_monitor::{FEATURE_ID as SYSTEM_MONITOR_ID, ProcSysMonitor},
     upower::UPowerPowerSourceWatch,
     windows::{
-        WindowErrorKind, WindowHandle, WindowInfo, WindowProvider, discover_window_provider,
+        WindowErrorKind, WindowHandle, WindowInfo, WindowProvider, WindowProviderUnavailable,
+        discover_window_provider, probe_window_backend,
     },
 };
 use kestrel_services::{
@@ -123,6 +124,7 @@ use kestrel_services::{
     },
     speed_test::{SpeedTestPolicy, SpeedTestService, SpeedTestSnapshot},
     system_monitor::{RefreshOutcome, SystemMonitorService, SystemSnapshot},
+    window_switcher::{SwitcherSession, WindowSwitcherEntry},
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeaturePreset {
@@ -188,6 +190,8 @@ const fn quick_toggle_cost(id: QuickToggleId) -> ResourceCost {
 pub const SNIPPETS_ID: &str = "snippets.text";
 /// The stable feature identifier for the command bar.
 pub const COMMAND_BAR_ID: &str = "commands.bar";
+/// Stable feature identifier for the window switcher.
+pub const WINDOW_SWITCHER_ID: &str = kestrel_services::window_switcher::FEATURE_ID;
 /// Stable feature identifier for the private scratchpad.
 pub const SCRATCHPAD_ID: &str = "notes.scratchpad";
 /// Stable feature identifier for the staging shelf.
@@ -200,6 +204,24 @@ pub struct HostCapabilities {
     pub status_notifier: CapabilityReport,
     /// Whether a top-centre overlay surface can be placed.
     pub overlay: CapabilityReport,
+}
+
+/// The window backend probe and provider discovery, replaceable in tests.
+pub(super) struct WindowAccess {
+    pub(super) probe: Arc<dyn Fn() -> CapabilityReport + Send + Sync>,
+    pub(super) discover:
+        Arc<dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync>,
+}
+
+impl WindowAccess {
+    fn platform() -> Self {
+        let probe: Arc<dyn Fn() -> CapabilityReport + Send + Sync> =
+            Arc::new(|| probes::window_switcher_capability(probe_window_backend()));
+        let discover: Arc<
+            dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync,
+        > = Arc::new(discover_window_provider);
+        Self { probe, discover }
+    }
 }
 
 pub struct ApplicationRuntime {
@@ -256,8 +278,11 @@ pub struct ApplicationRuntime {
     command_max_results: usize,
     command_launcher: Option<ExternalLauncher>,
     window_provider: Option<Box<dyn WindowProvider>>,
-    window_provider_unavailable: Option<kestrel_platform::windows::WindowProviderUnavailable>,
+    window_provider_unavailable: Option<WindowProviderUnavailable>,
+    window_provider_discovery:
+        Arc<dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync>,
     last_external_active: Option<WindowHandle>,
+    window_switcher: SwitcherSession,
     system_monitor: SystemMonitorService<ProcSysMonitor>,
     /// The OS reports external-power changes; the listener starts with the feature.
     power_source_events: bool,
@@ -350,10 +375,28 @@ impl ApplicationRuntime {
         host: HostCapabilities,
         update_state_path: Option<PathBuf>,
     ) -> Result<Self, RegistryError> {
+        Self::build(
+            configuration,
+            host,
+            update_state_path,
+            WindowAccess::platform(),
+        )
+    }
+
+    fn build(
+        configuration: &ApplicationConfiguration,
+        host: HostCapabilities,
+        update_state_path: Option<PathBuf>,
+        window_access: WindowAccess,
+    ) -> Result<Self, RegistryError> {
         let HostCapabilities {
             status_notifier: status_notifier_capability,
             overlay: overlay_capability,
         } = host;
+        let WindowAccess {
+            probe: window_switcher_probe,
+            discover: window_provider_discovery,
+        } = window_access;
         let mut registry = FeatureRegistry::default();
         // The sandbox only offers saved pins through the Secret portal; native
         // builds keep the Secret Service. The probe is one read-only property
@@ -514,6 +557,17 @@ impl ApplicationRuntime {
             command_bar,
             configuration.feature_enabled(COMMAND_BAR_ID),
             CommandBarProbe::new(configuration.command_bar.clone()),
+        )?;
+        let window_switcher = FeatureSpec::new(
+            WINDOW_SWITCHER_ID,
+            "Window switcher",
+            CapabilityStatus::Supported,
+        )
+        .with_cost(cost(CostLevel::None, CostLevel::Low, CostLevel::None));
+        registry.register_probe(
+            window_switcher,
+            configuration.feature_enabled(WINDOW_SWITCHER_ID),
+            WindowSwitcherProbe::new(window_switcher_probe),
         )?;
         let snippets = FeatureSpec::new(SNIPPETS_ID, "Snippets", CapabilityStatus::Supported)
             .with_cost(cost(CostLevel::None, CostLevel::Moderate, CostLevel::None));
@@ -717,7 +771,9 @@ impl ApplicationRuntime {
             command_launcher,
             window_provider: None,
             window_provider_unavailable: None,
+            window_provider_discovery,
             last_external_active: None,
+            window_switcher: SwitcherSession::new(),
             system_monitor: SystemMonitorService::new(
                 monitor_source,
                 Duration::from_millis(configuration.monitoring.refresh_interval_millis),
@@ -764,6 +820,31 @@ impl ApplicationRuntime {
         runtime.configure_audio_preferences(&configuration.audio);
         runtime.refresh_desktop_entry();
         Ok(runtime)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_window_access_for_tests(
+        configuration: &ApplicationConfiguration,
+        window_access: WindowAccess,
+    ) -> Result<Self, RegistryError> {
+        Self::build(
+            configuration,
+            HostCapabilities {
+                status_notifier: unavailable_capability(
+                    "StatusNotifierItem registration was not attempted.",
+                ),
+                overlay: CapabilityReport::new(
+                    OVERLAY_ID,
+                    CapabilityStatus::Unsupported {
+                        reason: "overlay placement was not checked".to_owned(),
+                    },
+                    "The status overlay needs a desktop session.",
+                )
+                .with_remediation("The window, tray, and shortcuts work without it."),
+            },
+            None,
+            window_access,
+        )
     }
 
     pub fn start(&mut self) {
@@ -1214,6 +1295,7 @@ impl ApplicationRuntime {
             SystemTime::now(),
         );
         model.desktop_entry = self.desktop_entry_view_model();
+        model.window_switcher = self.window_switcher_view_model();
         model
     }
 
@@ -1326,10 +1408,16 @@ impl ApplicationRuntime {
         }
     }
 
-    /// The window list lives while the command bar runs with window results on;
-    /// discovery is read-only and retried only after a capability refresh.
+    /// The window list lives while the command bar runs with window results on
+    /// or the window switcher runs; discovery is read-only and retried only
+    /// after a capability refresh. Closing the switcher drops its state.
     fn reconcile_window_provider(&mut self) {
-        if !self.command_bar_running() || !self.command_providers.windows {
+        if !self.window_switcher_running() {
+            self.window_switcher.cancel();
+        }
+        let needed = self.window_switcher_running()
+            || (self.command_bar_running() && self.command_providers.windows);
+        if !needed {
             self.window_provider = None;
             self.window_provider_unavailable = None;
             return;
@@ -1337,7 +1425,7 @@ impl ApplicationRuntime {
         if self.window_provider.is_some() || self.window_provider_unavailable.is_some() {
             return;
         }
-        match discover_window_provider() {
+        match (self.window_provider_discovery)() {
             Ok(provider) => self.window_provider = Some(provider),
             Err(unavailable) => self.window_provider_unavailable = Some(unavailable),
         }
@@ -1453,18 +1541,20 @@ mod system;
 mod test_support;
 mod updates;
 mod window_decision;
+mod window_switcher;
 
 use capture::capture_directory;
 pub use clipboard::CleanLinkOutcome;
 pub use probes::CommandBarProbe;
 use probes::{
-    ScreenToolProbe, SharedCaptureProbe, SharedRecordingProbe, ShelfProbe,
+    ScreenToolProbe, SharedCaptureProbe, SharedRecordingProbe, ShelfProbe, WindowSwitcherProbe,
     clipboard_ocr_unavailable, ocr_recognizer,
 };
 pub use processes::run_process_action;
 pub use snippets::SnippetSaveError;
 pub use window_decision::ApplicationWindowDecision;
 use window_decision::{decide_application_window_action, is_kestrel_window};
+pub use window_switcher::WindowSwitcherCommitOutcome;
 
 #[cfg(test)]
 mod tests {

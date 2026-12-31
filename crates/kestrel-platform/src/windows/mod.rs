@@ -65,6 +65,11 @@ impl WindowBackend {
     pub fn can_minimize(self) -> bool {
         !matches!(self, Self::ExtForeignToplevelList)
     }
+
+    /// Returns whether the backend can activate windows.
+    pub fn can_activate(self) -> bool {
+        !matches!(self, Self::ExtForeignToplevelList)
+    }
 }
 
 /// Stable identifier for a window owned by a provider.
@@ -275,24 +280,66 @@ fn discover_window_provider_with(
                         .into(),
                 });
         }
-        return Err(WindowProviderUnavailable {
-            summary: "No supported Wayland window-list global observed (COSMIC info + management, wlroots manager, ext foreign list).".into(),
-            remediation: "GNOME Shell exposes no window list to ordinary applications; use a compositor extension or X11 session.".into(),
-        });
+        return Err(no_wayland_window_list());
     }
     if std::env::var_os("DISPLAY").is_some() {
         return x11::X11Provider::connect()
             .map(|provider| Box::new(provider) as Box<dyn WindowProvider>)
-            .map_err(|error| WindowProviderUnavailable {
-                summary: error.message,
-                remediation:
-                    "The window manager must advertise _NET_CLIENT_LIST in _NET_SUPPORTED.".into(),
-            });
+            .map_err(x11_discovery_error);
     }
-    Err(WindowProviderUnavailable {
+    Err(no_graphical_session())
+}
+
+fn no_wayland_window_list() -> WindowProviderUnavailable {
+    WindowProviderUnavailable {
+        summary: "No supported Wayland window-list global observed (COSMIC info + management, \
+                  wlroots manager, ext foreign list)."
+            .into(),
+        remediation: "GNOME Shell exposes no window list to ordinary applications; use a \
+                      compositor extension or X11 session."
+            .into(),
+    }
+}
+
+fn no_graphical_session() -> WindowProviderUnavailable {
+    WindowProviderUnavailable {
         summary: "No WAYLAND_DISPLAY or DISPLAY observed".into(),
         remediation: "Start a graphical session.".into(),
-    })
+    }
+}
+
+fn x11_discovery_error(error: WindowError) -> WindowProviderUnavailable {
+    WindowProviderUnavailable {
+        summary: error.message,
+        remediation: "The window manager must advertise _NET_CLIENT_LIST in _NET_SUPPORTED.".into(),
+    }
+}
+
+/// Reports which window backend the session exposes without keeping a connection.
+///
+/// It inspects the Wayland registry once or checks the X11 EWMH support atom
+/// and drops the connection, so capability probes add no long-lived resources.
+pub fn probe_window_backend() -> Result<WindowBackend, WindowProviderUnavailable> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let globals = wayland_globals()?;
+        let has_global = |name: &str| globals.iter().any(|global| global == name);
+        if has_global("zcosmic_toplevel_info_v1") && has_global("zcosmic_toplevel_manager_v1") {
+            return Ok(WindowBackend::CosmicToplevel);
+        }
+        if has_global("zwlr_foreign_toplevel_manager_v1") {
+            return Ok(WindowBackend::WlrForeignToplevel);
+        }
+        if has_global("ext_foreign_toplevel_list_v1") {
+            return Ok(WindowBackend::ExtForeignToplevelList);
+        }
+        return Err(no_wayland_window_list());
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        return x11::X11Provider::connect()
+            .map(|_| WindowBackend::X11Ewmh)
+            .map_err(x11_discovery_error);
+    }
+    Err(no_graphical_session())
 }
 
 mod x11 {

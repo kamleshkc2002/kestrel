@@ -25,6 +25,7 @@ pub mod speed_test;
 pub mod system_monitor;
 pub mod update_install;
 pub mod updates;
+pub mod window_switcher;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceLifecycle {
