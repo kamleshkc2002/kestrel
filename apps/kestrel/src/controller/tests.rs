@@ -409,6 +409,173 @@ fn command_runs_render_the_whole_window_and_queries_stay_targeted() {
 }
 
 #[test]
+fn a_confirmed_bar_wipe_runs_once_and_a_cancelled_one_runs_nothing() {
+    use kestrel_platform::applications::FEATURE_ID as COMMAND_BAR_ID;
+    use kestrel_services::command_bar::{
+        ConfirmKey, ConfirmationInput, ConfirmationOutcome, ConfirmationState,
+    };
+
+    let mut configuration = ApplicationConfiguration::default();
+    configuration
+        .set_feature_enabled(COMMAND_BAR_ID, true)
+        .expect("the command bar feature ID is valid");
+
+    let (refresh_results, refresh_receiver) = async_channel::unbounded();
+    let (controller, _tick_receiver) = controller_for(&configuration, refresh_results);
+    controller.request_command_operation(
+        ControllerOperation::CommandBar(kestrel::CommandBarCommand::Query(
+            "wipe clipboard".to_owned(),
+        )),
+        "kestrel-command-query",
+    );
+    let Ok((view, _)) = refresh_receiver
+        .recv_blocking()
+        .expect("the query publishes a result")
+    else {
+        panic!("the query must succeed")
+    };
+    controller.refreshing.set(false);
+    let result = view
+        .command_bar
+        .results
+        .iter()
+        .find(|result| result.id == "kestrel:wipe-clipboard")
+        .expect("wipe clipboard is offered");
+    let destructive = result
+        .destructive
+        .clone()
+        .expect("wiping clipboard history asks first");
+    let usage_before = controller
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .runtime
+        .command_ranking()
+        .usage("kestrel:wipe-clipboard");
+
+    let mut machine = ConfirmationState::default();
+    assert_eq!(
+        machine.feed(ConfirmationInput::KeyPressed {
+            key: ConfirmKey::Return,
+            id: Some(&result.id),
+            destructive: Some(&destructive),
+        }),
+        ConfirmationOutcome::Ask {
+            id: result.id.clone(),
+            destructive: destructive.clone(),
+        }
+    );
+    assert_eq!(
+        machine.feed(ConfirmationInput::KeyPressed {
+            key: ConfirmKey::Return,
+            id: Some(&result.id),
+            destructive: Some(&destructive),
+        }),
+        ConfirmationOutcome::Ignored,
+        "a repeat while Return is held dispatches nothing"
+    );
+    assert_eq!(
+        machine.feed(ConfirmationInput::KeyReleased(ConfirmKey::Return)),
+        ConfirmationOutcome::Ignored
+    );
+    let ConfirmationOutcome::Run(id) = machine.feed(ConfirmationInput::KeyPressed {
+        key: ConfirmKey::Return,
+        id: Some(&result.id),
+        destructive: Some(&destructive),
+    }) else {
+        panic!("a fresh Return press confirms the wipe");
+    };
+
+    controller.request_command_operation(
+        ControllerOperation::CommandBar(kestrel::CommandBarCommand::Run(id)),
+        "kestrel-command-run",
+    );
+    let Ok((_view, message)) = refresh_receiver
+        .recv_blocking()
+        .expect("the run publishes a result")
+    else {
+        panic!("the confirmed wipe must dispatch")
+    };
+    controller.refreshing.set(false);
+    assert!(
+        message.contains("Clipboard history is not running"),
+        "the wipe command reached the clipboard service: {message}"
+    );
+    assert_eq!(
+        controller
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runtime
+            .command_ranking()
+            .usage("kestrel:wipe-clipboard"),
+        usage_before + 1,
+        "the confirmed wipe dispatches once"
+    );
+
+    let (cancel_results, cancel_receiver) = async_channel::unbounded();
+    let (cancelled, _cancel_tick) = controller_for(&configuration, cancel_results);
+    cancelled.request_command_operation(
+        ControllerOperation::CommandBar(kestrel::CommandBarCommand::Query(
+            "wipe clipboard".to_owned(),
+        )),
+        "kestrel-command-query",
+    );
+    let Ok((view, _)) = cancel_receiver
+        .recv_blocking()
+        .expect("the query publishes a result")
+    else {
+        panic!("the query must succeed")
+    };
+    cancelled.refreshing.set(false);
+    let result = view
+        .command_bar
+        .results
+        .iter()
+        .find(|result| result.id == "kestrel:wipe-clipboard")
+        .expect("wipe clipboard is offered");
+    let destructive = result
+        .destructive
+        .clone()
+        .expect("wiping clipboard history asks first");
+    let usage_before = cancelled
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .runtime
+        .command_ranking()
+        .usage("kestrel:wipe-clipboard");
+
+    let mut machine = ConfirmationState::default();
+    assert!(matches!(
+        machine.feed(ConfirmationInput::Activated {
+            id: &result.id,
+            destructive: Some(&destructive),
+        }),
+        ConfirmationOutcome::Ask { .. }
+    ));
+    assert_eq!(
+        machine.feed(ConfirmationInput::CancelClicked),
+        ConfirmationOutcome::Cancelled
+    );
+    assert!(
+        cancel_receiver.try_recv().is_err(),
+        "cancelling dispatches no operation"
+    );
+    assert_eq!(
+        cancelled
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runtime
+            .command_ranking()
+            .usage("kestrel:wipe-clipboard"),
+        usage_before,
+        "the cancelled wipe runs nothing"
+    );
+}
+
+#[test]
 fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
     use kestrel::ApplicationRuntime;
     use kestrel::FocusTarget;

@@ -124,6 +124,15 @@ pub enum CommandAction {
     OpenUrl(String),
 }
 
+/// A command that discards or replaces something the user cares about.
+///
+/// Before the command runs, the bar names `action` and explains `effect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestructiveAction {
+    pub action: String,
+    pub effect: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandItem {
     /// Stable identifier used for pins and usage counts.
@@ -136,6 +145,8 @@ pub struct CommandItem {
     pub trigger: Option<String>,
     pub action: CommandAction,
     pub swatch: Option<[u8; 3]>,
+    /// Set when the bar must ask before the action runs.
+    pub destructive: Option<DestructiveAction>,
 }
 
 impl CommandItem {
@@ -155,11 +166,25 @@ impl CommandItem {
             trigger: None,
             action,
             swatch: None,
+            destructive: None,
         }
     }
 
     pub fn with_swatch(mut self, rgb: [u8; 3]) -> Self {
         self.swatch = Some(rgb);
+        self
+    }
+
+    /// Marks the command as destructive and gives the confirmation its text.
+    pub fn with_destructive(
+        mut self,
+        action: impl Into<String>,
+        effect: impl Into<String>,
+    ) -> Self {
+        self.destructive = Some(DestructiveAction {
+            action: action.into(),
+            effect: effect.into(),
+        });
         self
     }
 
@@ -203,6 +228,179 @@ impl CommandItem {
             }
         }
         best
+    }
+}
+
+/// The Return or keypad Enter key whose presses the bar tracks for repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmKey {
+    Return,
+    KeypadEnter,
+}
+
+/// One input on the command bar, fed to [`ConfirmationState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmationInput<'a> {
+    /// Return or keypad Enter was pressed while `id` was selected.
+    KeyPressed {
+        key: ConfirmKey,
+        id: Option<&'a str>,
+        destructive: Option<&'a DestructiveAction>,
+    },
+    /// Return or keypad Enter was released.
+    KeyReleased(ConfirmKey),
+    /// A result was activated with the pointer.
+    Activated {
+        id: &'a str,
+        destructive: Option<&'a DestructiveAction>,
+    },
+    /// The confirm control was clicked.
+    ConfirmClicked,
+    /// The cancel control was clicked.
+    CancelClicked,
+    Escape,
+    /// The search query changed.
+    QueryChanged,
+    /// The bar lost focus.
+    FocusLost,
+    /// The bar closed.
+    Closed,
+}
+
+/// What the bar does in response to one input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmationOutcome {
+    /// The input changed nothing; a key press that produced this is consumed.
+    Ignored,
+    /// Not the confirmation state's to handle; the bar proceeds as usual.
+    PassThrough,
+    /// Runs this result immediately.
+    Run(String),
+    /// Asks before running this result.
+    Ask {
+        id: String,
+        destructive: DestructiveAction,
+    },
+    /// Closes an open confirmation without running anything.
+    Cancelled,
+}
+
+/// The bar's confirmation state: whether a destructive result waits for a
+/// fresh press, and whether each confirm key is still held down.
+///
+/// GTK has no repeat flag on key events, so a press seen while the same key is
+/// still down is a repeat. The press that opens a confirmation is therefore
+/// held until its release arrives; only a later fresh press runs the action.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfirmationState {
+    /// The result whose confirmation is open.
+    confirming: Option<String>,
+    return_down: bool,
+    keypad_enter_down: bool,
+}
+
+impl ConfirmationState {
+    pub fn is_confirming(&self) -> bool {
+        self.confirming.is_some()
+    }
+
+    pub fn feed(&mut self, input: ConfirmationInput<'_>) -> ConfirmationOutcome {
+        match input {
+            ConfirmationInput::KeyPressed {
+                key,
+                id,
+                destructive,
+            } => {
+                let down = self.key_down(key);
+                if self.confirming.is_some() {
+                    if down {
+                        return ConfirmationOutcome::Ignored;
+                    }
+                    self.set_key_down(key, true);
+                    let id = self
+                        .confirming
+                        .take()
+                        .expect("a confirming result is stored");
+                    return ConfirmationOutcome::Run(id);
+                }
+                // A destructive action entered by a held key waits for a release.
+                if destructive.is_some() && down {
+                    return ConfirmationOutcome::Ignored;
+                }
+                self.set_key_down(key, true);
+                match (id, destructive) {
+                    (Some(id), Some(destructive)) => {
+                        self.confirming = Some(id.to_owned());
+                        ConfirmationOutcome::Ask {
+                            id: id.to_owned(),
+                            destructive: destructive.clone(),
+                        }
+                    }
+                    (Some(id), None) => ConfirmationOutcome::Run(id.to_owned()),
+                    (None, _) => ConfirmationOutcome::Ignored,
+                }
+            }
+            ConfirmationInput::KeyReleased(key) => {
+                self.set_key_down(key, false);
+                ConfirmationOutcome::Ignored
+            }
+            ConfirmationInput::Activated { id, destructive } => {
+                if self.confirming.is_some() {
+                    return ConfirmationOutcome::Ignored;
+                }
+                match destructive {
+                    Some(destructive) => {
+                        self.confirming = Some(id.to_owned());
+                        ConfirmationOutcome::Ask {
+                            id: id.to_owned(),
+                            destructive: destructive.clone(),
+                        }
+                    }
+                    None => ConfirmationOutcome::Run(id.to_owned()),
+                }
+            }
+            ConfirmationInput::ConfirmClicked => self
+                .confirming
+                .take()
+                .map_or(ConfirmationOutcome::Ignored, ConfirmationOutcome::Run),
+            ConfirmationInput::CancelClicked | ConfirmationInput::QueryChanged => {
+                if self.confirming.take().is_some() {
+                    ConfirmationOutcome::Cancelled
+                } else {
+                    ConfirmationOutcome::Ignored
+                }
+            }
+            ConfirmationInput::Escape => {
+                if self.confirming.take().is_some() {
+                    ConfirmationOutcome::Cancelled
+                } else {
+                    ConfirmationOutcome::PassThrough
+                }
+            }
+            ConfirmationInput::FocusLost | ConfirmationInput::Closed => {
+                self.return_down = false;
+                self.keypad_enter_down = false;
+                if self.confirming.take().is_some() {
+                    ConfirmationOutcome::Cancelled
+                } else {
+                    ConfirmationOutcome::Ignored
+                }
+            }
+        }
+    }
+
+    fn key_down(&self, key: ConfirmKey) -> bool {
+        match key {
+            ConfirmKey::Return => self.return_down,
+            ConfirmKey::KeypadEnter => self.keypad_enter_down,
+        }
+    }
+
+    fn set_key_down(&mut self, key: ConfirmKey, down: bool) {
+        match key {
+            ConfirmKey::Return => self.return_down = down,
+            ConfirmKey::KeypadEnter => self.keypad_enter_down = down,
+        }
     }
 }
 
@@ -1780,7 +1978,11 @@ fn kestrel_commands() -> Vec<CommandItem> {
             "Clear the live selection and every retained entry",
             CommandAction::Kestrel("wipe_clipboard".to_string()),
         )
-        .with_keywords(["clipboard", "clear", "privacy"]),
+        .with_keywords(["clipboard", "clear", "privacy"])
+        .with_destructive(
+            "Wipe clipboard history",
+            "Clears the live selection and every retained clipboard entry, including saved pins. This cannot be undone.",
+        ),
         CommandItem::new(
             "kestrel:clear-selection",
             CommandSource::Kestrel,
@@ -1804,7 +2006,11 @@ fn kestrel_commands() -> Vec<CommandItem> {
             "Drop pins and learned counts",
             CommandAction::Kestrel("reset_ranking".to_string()),
         )
-        .with_keywords(["forget", "learning", "usage", "privacy"]),
+        .with_keywords(["forget", "learning", "usage", "privacy"])
+        .with_destructive(
+            "Reset command ranking",
+            "Deletes every pinned command and learned usage count. This cannot be undone.",
+        ),
         CommandItem::new(
             "kestrel:microphone_toggle",
             CommandSource::Kestrel,
@@ -1824,16 +2030,23 @@ fn kestrel_commands() -> Vec<CommandItem> {
     ];
 
     for toggle in kestrel_platform::quick_toggles::ALL_QUICK_TOGGLES {
-        commands.push(
-            CommandItem::new(
-                format!("kestrel:toggle:{}", toggle.feature_id()),
-                CommandSource::Kestrel,
-                format!("Toggle {}", toggle.label()),
-                toggle.requirement().to_string(),
-                CommandAction::Kestrel(format!("toggle:{}", toggle.feature_id())),
+        let item = CommandItem::new(
+            format!("kestrel:toggle:{}", toggle.feature_id()),
+            CommandSource::Kestrel,
+            format!("Toggle {}", toggle.label()),
+            toggle.requirement().to_string(),
+            CommandAction::Kestrel(format!("toggle:{}", toggle.feature_id())),
+        )
+        .with_keywords(["toggle", "switch"]);
+        let item = if toggle == kestrel_platform::quick_toggles::QuickToggleId::EmptyTrash {
+            item.with_destructive(
+                "Empty Trash",
+                "Permanently removes every item in the current user's local Trash. Remote Trash is excluded.",
             )
-            .with_keywords(["toggle", "switch"]),
-        );
+        } else {
+            item
+        };
+        commands.push(item);
     }
     commands
 }
@@ -2859,5 +3072,268 @@ mod tests {
             results[0].item.action,
             CommandAction::Kestrel("clean_link".to_string())
         );
+    }
+
+    fn press<'a>(
+        key: ConfirmKey,
+        id: Option<&'a str>,
+        destructive: Option<&'a DestructiveAction>,
+    ) -> ConfirmationInput<'a> {
+        ConfirmationInput::KeyPressed {
+            key,
+            id,
+            destructive,
+        }
+    }
+
+    fn wipe_action() -> DestructiveAction {
+        DestructiveAction {
+            action: "Wipe clipboard history".to_owned(),
+            effect: "Clears the live selection and every retained clipboard entry, including saved pins. This cannot be undone.".to_owned(),
+        }
+    }
+
+    #[test]
+    fn destructive_catalog_entries_are_marked_with_confirmation_text() {
+        let builtins = kestrel_commands();
+        let item = |id: &str| {
+            builtins
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap_or_else(|| panic!("missing built-in {id}"))
+        };
+
+        let wipe = item("kestrel:wipe-clipboard")
+            .destructive
+            .as_ref()
+            .expect("wiping history asks first");
+        assert_eq!(wipe.action, "Wipe clipboard history");
+        assert!(wipe.effect.contains("every retained clipboard entry"));
+        assert!(
+            item("kestrel:reset-command-ranking")
+                .destructive
+                .as_ref()
+                .is_some_and(|destructive| destructive.effect.contains("pinned command")),
+            "resetting command ranking asks first"
+        );
+        let trash = item(&format!(
+            "kestrel:toggle:{}",
+            kestrel_platform::quick_toggles::QuickToggleId::EmptyTrash.feature_id()
+        ));
+        assert!(trash.destructive.is_some(), "emptying Trash asks first");
+        let bluetooth_toggle = format!(
+            "kestrel:toggle:{}",
+            kestrel_platform::quick_toggles::QuickToggleId::Bluetooth.feature_id()
+        );
+        for safe in [
+            "kestrel:refresh",
+            "kestrel:clear-selection",
+            "kestrel:clean-link",
+            "kestrel:microphone_toggle",
+            "kestrel:speed_test",
+            bluetooth_toggle.as_str(),
+        ] {
+            assert!(
+                item(safe).destructive.is_none(),
+                "{safe} runs without a confirmation"
+            );
+        }
+    }
+
+    #[test]
+    fn non_destructive_bar_activations_run_immediately() {
+        let mut state = ConfirmationState::default();
+        assert_eq!(
+            state.feed(ConfirmationInput::Activated {
+                id: "kestrel:refresh",
+                destructive: None,
+            }),
+            ConfirmationOutcome::Run("kestrel:refresh".to_owned())
+        );
+        assert_eq!(
+            state.feed(press(ConfirmKey::Return, Some("kestrel:refresh"), None)),
+            ConfirmationOutcome::Run("kestrel:refresh".to_owned())
+        );
+        assert!(!state.is_confirming());
+    }
+
+    #[test]
+    fn held_return_never_confirms_and_a_fresh_press_runs_once() {
+        let action = wipe_action();
+        let mut state = ConfirmationState::default();
+        assert_eq!(
+            state.feed(press(
+                ConfirmKey::Return,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Ask {
+                id: "kestrel:wipe-clipboard".to_owned(),
+                destructive: action.clone(),
+            }
+        );
+        assert!(state.is_confirming());
+
+        for _ in 0..3 {
+            assert_eq!(
+                state.feed(press(
+                    ConfirmKey::Return,
+                    Some("kestrel:wipe-clipboard"),
+                    Some(&action)
+                )),
+                ConfirmationOutcome::Ignored,
+                "repeats while Return stays down are ignored"
+            );
+            assert!(state.is_confirming());
+        }
+
+        assert_eq!(
+            state.feed(ConfirmationInput::KeyReleased(ConfirmKey::Return)),
+            ConfirmationOutcome::Ignored
+        );
+        assert!(state.is_confirming(), "releasing confirms nothing");
+        assert_eq!(
+            state.feed(press(
+                ConfirmKey::Return,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Run("kestrel:wipe-clipboard".to_owned())
+        );
+        assert!(!state.is_confirming());
+        assert_eq!(
+            state.feed(ConfirmationInput::ConfirmClicked),
+            ConfirmationOutcome::Ignored,
+            "the confirmation is gone after running once"
+        );
+    }
+
+    #[test]
+    fn keypad_enter_follows_the_same_release_then_fresh_press_rule() {
+        let action = wipe_action();
+        let mut state = ConfirmationState::default();
+        assert!(matches!(
+            state.feed(press(
+                ConfirmKey::KeypadEnter,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Ask { .. }
+        ));
+        assert_eq!(
+            state.feed(press(
+                ConfirmKey::KeypadEnter,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Ignored
+        );
+        assert_eq!(
+            state.feed(ConfirmationInput::KeyReleased(ConfirmKey::KeypadEnter)),
+            ConfirmationOutcome::Ignored
+        );
+        assert_eq!(
+            state.feed(press(
+                ConfirmKey::KeypadEnter,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Run("kestrel:wipe-clipboard".to_owned())
+        );
+    }
+
+    #[test]
+    fn clicking_confirm_runs_the_action_once() {
+        let action = wipe_action();
+        let mut state = ConfirmationState::default();
+        assert!(matches!(
+            state.feed(ConfirmationInput::Activated {
+                id: "kestrel:wipe-clipboard",
+                destructive: Some(&action),
+            }),
+            ConfirmationOutcome::Ask { .. }
+        ));
+        assert_eq!(
+            state.feed(ConfirmationInput::ConfirmClicked),
+            ConfirmationOutcome::Run("kestrel:wipe-clipboard".to_owned())
+        );
+        assert_eq!(
+            state.feed(ConfirmationInput::ConfirmClicked),
+            ConfirmationOutcome::Ignored
+        );
+        assert!(!state.is_confirming());
+    }
+
+    #[test]
+    fn cancel_escape_query_change_close_and_focus_loss_never_run() {
+        let action = wipe_action();
+        assert_eq!(
+            ConfirmationState::default().feed(ConfirmationInput::Escape),
+            ConfirmationOutcome::PassThrough,
+            "Escape closes the bar when no confirmation is open"
+        );
+        for input in [
+            ConfirmationInput::CancelClicked,
+            ConfirmationInput::Escape,
+            ConfirmationInput::QueryChanged,
+            ConfirmationInput::FocusLost,
+            ConfirmationInput::Closed,
+        ] {
+            let mut state = ConfirmationState::default();
+            assert!(matches!(
+                state.feed(ConfirmationInput::Activated {
+                    id: "kestrel:wipe-clipboard",
+                    destructive: Some(&action),
+                }),
+                ConfirmationOutcome::Ask { .. }
+            ));
+            let label = format!("{input:?}");
+            assert_eq!(
+                state.feed(input),
+                ConfirmationOutcome::Cancelled,
+                "{label} closes the confirmation"
+            );
+            assert!(!state.is_confirming());
+            assert_eq!(
+                state.feed(ConfirmationInput::ConfirmClicked),
+                ConfirmationOutcome::Ignored,
+                "{label} leaves nothing to confirm"
+            );
+            assert_eq!(
+                state.feed(press(
+                    ConfirmKey::Return,
+                    Some("kestrel:wipe-clipboard"),
+                    Some(&action)
+                )),
+                ConfirmationOutcome::Ask {
+                    id: "kestrel:wipe-clipboard".to_owned(),
+                    destructive: action.clone(),
+                },
+                "{label} runs nothing; a later activation asks again"
+            );
+        }
+
+        // Losing focus while Return is held clears the key-down state.
+        let mut held = ConfirmationState::default();
+        assert!(matches!(
+            held.feed(press(
+                ConfirmKey::Return,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Ask { .. }
+        ));
+        assert_eq!(
+            held.feed(ConfirmationInput::FocusLost),
+            ConfirmationOutcome::Cancelled
+        );
+        assert!(matches!(
+            held.feed(press(
+                ConfirmKey::Return,
+                Some("kestrel:wipe-clipboard"),
+                Some(&action)
+            )),
+            ConfirmationOutcome::Ask { .. }
+        ));
     }
 }
