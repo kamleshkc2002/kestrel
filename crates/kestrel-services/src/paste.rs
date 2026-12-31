@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use kestrel_core::{ClipboardPasteKeys, DEFAULT_SNIPPET_CONTENT_BYTES, PasteKeyOverride};
 use kestrel_platform::clipboard::{
-    ClipboardBackend, ClipboardError, ClipboardErrorKind, OwnedSelection,
+    ClipboardBackend, ClipboardError, ClipboardErrorKind, OwnedSelection, SelectionReadWatch,
 };
 use kestrel_platform::snippets::{InsertionBackend, InsertionProvider};
 
@@ -19,6 +19,10 @@ pub const DEFAULT_FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_MODIFIER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the worker waits for the paste target before using the default.
 pub const DEFAULT_TARGET_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long a plain-text paste waits for the destination to read the staged
+/// selection before restoring the previous clipboard anyway. Backends that
+/// cannot observe reads always wait this long.
+pub const DEFAULT_RESTORE_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Application IDs that paste with Ctrl+Shift+V, from Wayland `app_id` and X11
 /// `WM_CLASS` values. Matching is case-insensitive, so `XTerm` needs no separate
@@ -225,13 +229,8 @@ pub enum PasteAbandonReason {
 impl PasteAbandonReason {
     pub const fn message(self) -> &'static str {
         match self {
-            Self::FocusTimeout => {
-                "The window kept the focus, so nothing was pasted; the entry stays on the clipboard."
-            }
-            Self::ModifiersHeld => {
-                "Modifier keys were still held, so nothing was pasted; the entry stays on the \
-                 clipboard."
-            }
+            Self::FocusTimeout => "The window kept the focus, so nothing was pasted.",
+            Self::ModifiersHeld => "Modifier keys were still held, so nothing was pasted.",
             Self::ClipboardChanged => {
                 "The clipboard changed before the paste, so nothing was typed; the newer copy is \
                  untouched."
@@ -372,6 +371,12 @@ pub struct PasteOperation {
     /// Keys and target chosen by a reply or deadline, waiting for focus and
     /// modifiers to clear again.
     pending_delivery: Option<ClipboardPasteKeys>,
+    /// Read watch for a plain-text paste's staged selection, when the backend
+    /// reports reads.
+    restore_watch: Option<SelectionReadWatch>,
+    /// Reads observed just before the keystroke was sent; later reads come
+    /// from the destination application.
+    restore_baseline: Option<u64>,
 }
 
 impl PasteOperation {
@@ -382,6 +387,28 @@ impl PasteOperation {
         staged: OwnedSelection,
         settings: PasteSettings,
         now: Instant,
+    ) -> Self {
+        Self::staged_inner(item_id, staged, settings, now, None)
+    }
+
+    /// Starts a plain-text paste whose staged selection is watched for the
+    /// destination's first read, so the caller can restore the clipboard.
+    pub fn staged_observing_reads(
+        item_id: u64,
+        staged: OwnedSelection,
+        watch: SelectionReadWatch,
+        settings: PasteSettings,
+        now: Instant,
+    ) -> Self {
+        Self::staged_inner(item_id, staged, settings, now, Some(watch))
+    }
+
+    fn staged_inner(
+        item_id: u64,
+        staged: OwnedSelection,
+        settings: PasteSettings,
+        now: Instant,
+        watch: Option<SelectionReadWatch>,
     ) -> Self {
         let default_keys = settings.keys;
         let handoff = FocusHandoff::new(now, settings.modifier_timeout, settings.focus_timeout);
@@ -395,6 +422,8 @@ impl PasteOperation {
             generation: 0,
             target_deadline: None,
             pending_delivery: None,
+            restore_watch: watch,
+            restore_baseline: None,
         }
     }
 
@@ -417,6 +446,8 @@ impl PasteOperation {
             generation: 0,
             target_deadline: None,
             pending_delivery: None,
+            restore_watch: None,
+            restore_baseline: None,
         }
     }
 
@@ -454,6 +485,12 @@ impl PasteOperation {
     /// The worker revision that tags a target lookup for this paste.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Reads observed just before this paste's keystroke was sent, if a
+    /// keystroke was sent for a watched selection.
+    pub fn restore_baseline(&self) -> Option<u64> {
+        self.restore_baseline
     }
 
     pub fn set_generation(&mut self, generation: u64) {
@@ -719,6 +756,11 @@ impl PasteOperation {
         let keys = self.chord_keys(self.settings.keys);
         match holds_staged(backend, staged, &self.settings) {
             Ok(true) => {
+                if let Some(watch) = self.restore_watch.as_ref() {
+                    // Kestrel's own confirmation read is complete; only reads
+                    // from now on come from the paste target.
+                    self.restore_baseline = Some(watch.reads());
+                }
                 self.stage = PasteStage::Sending;
                 self.stage = match provider.press_keys(keys) {
                     Ok(()) => PasteStage::Done(keys),

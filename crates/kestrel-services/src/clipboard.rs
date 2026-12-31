@@ -20,8 +20,8 @@ use std::{
 use kestrel_core::{ClipboardPasteKeys, PasteKeyOverride, UrlRules, clean_url, single_http_link};
 use kestrel_platform::clipboard::{
     ChangeWatchCancel, ClipboardBackend, ClipboardEntryKind, ClipboardError, ClipboardKindSupport,
-    ClipboardProvider, ClipboardWatchMode, OwnedSelection, PrivacyEventSource, SessionPrivacyEvent,
-    kind_from_types, png_dimensions, temporary_write,
+    ClipboardProvider, ClipboardWatchMode, OwnedSelection, PrivacyEventSource, SelectionReadWatch,
+    SessionPrivacyEvent, kind_from_types, png_dimensions, temporary_write,
 };
 use kestrel_platform::pin_store::{self, PinStoreError, SavedPin};
 use kestrel_platform::secret_service::{PinKeyError, PinKeyStore};
@@ -78,6 +78,13 @@ pub struct ClipboardPolicy {
     /// How long a chord paste waits for the target application before the
     /// default shortcut.
     pub paste_target_timeout: Duration,
+    /// How long a paste waits for focused modifiers before abandoning.
+    pub paste_modifier_timeout: Duration,
+    /// How long a paste waits for the window focus to leave before abandoning.
+    pub paste_focus_timeout: Duration,
+    /// How long a plain-text paste waits for the destination to read its
+    /// staged selection before restoring the previous clipboard.
+    pub paste_restore_timeout: Duration,
     /// Replaces a single copied link with its cleaned form.
     pub clean_links: bool,
     /// The same local rules the manual preview uses.
@@ -111,6 +118,9 @@ impl Default for ClipboardPolicy {
             paste_key_overrides: Vec::new(),
             type_text_max_bytes: kestrel_core::DEFAULT_SNIPPET_CONTENT_BYTES as usize,
             paste_target_timeout: crate::paste::DEFAULT_TARGET_TIMEOUT,
+            paste_modifier_timeout: crate::paste::DEFAULT_MODIFIER_TIMEOUT,
+            paste_focus_timeout: crate::paste::DEFAULT_FOCUS_TIMEOUT,
+            paste_restore_timeout: crate::paste::DEFAULT_RESTORE_TIMEOUT,
             clean_links: false,
             url_rules: UrlRules::default(),
             keep_pinned: false,
@@ -163,6 +173,14 @@ impl ClipboardPolicy {
                     .to_string(),
             ));
         }
+        if self.paste_modifier_timeout.is_zero()
+            || self.paste_focus_timeout.is_zero()
+            || self.paste_restore_timeout.is_zero()
+        {
+            return Err(ClipboardServiceError::InvalidPolicy(
+                "paste timeouts must be non-zero".to_string(),
+            ));
+        }
         if self.keep_pinned && self.pin_file.is_none() {
             return Err(ClipboardServiceError::InvalidPolicy(
                 "keeping pinned entries across restarts needs a store path".to_string(),
@@ -195,6 +213,9 @@ impl ClipboardPolicy {
             paste_key_overrides: configuration.paste_key_overrides.clone(),
             type_text_max_bytes: defaults.type_text_max_bytes,
             paste_target_timeout: defaults.paste_target_timeout,
+            paste_modifier_timeout: defaults.paste_modifier_timeout,
+            paste_focus_timeout: defaults.paste_focus_timeout,
+            paste_restore_timeout: defaults.paste_restore_timeout,
             clean_links: url_cleanup.automatic,
             url_rules: UrlRules::from_configuration(url_cleanup),
             keep_pinned: configuration.keep_pinned,
@@ -690,6 +711,11 @@ pub enum ClipboardCommand {
         item_id: u64,
         plain_text: bool,
     },
+    /// Pastes a text entry as plain text, then puts back the clipboard
+    /// content from before the paste.
+    PastePlainTextItem {
+        item_id: u64,
+    },
     DeleteItems {
         item_ids: Vec<u64>,
     },
@@ -736,6 +762,9 @@ pub enum ClipboardServiceError {
     PasteInProgress,
     /// No usable insertion provider, with the discovery reason.
     PasteUnavailable(String),
+    /// The clipboard content from before a plain-text paste cannot be
+    /// restored, so nothing was staged or sent.
+    PlainPasteUnavailable(String),
     /// Type the text cannot type an image or file entry.
     TypeTextUnsupported {
         kind: ClipboardEntryKind,
@@ -764,6 +793,21 @@ impl fmt::Display for ClipboardServiceError {
                 "Type the text types at most {maximum} bytes and this entry has {bytes}; copy it \
                  and paste by hand."
             ),
+            Self::PlainTextUnavailable { kind } => write!(
+                formatter,
+                "Paste as plain text is for text entries only; this {} entry was not pasted.",
+                kind.label()
+            ),
+            Self::PlainPasteUnavailable(reason) => write!(
+                formatter,
+                "Paste as plain text is unavailable: {reason}; nothing was pasted."
+            ),
+            Self::PasteInProgress => {
+                formatter.write_str("Another paste is still waiting; try again when it finishes.")
+            }
+            Self::PasteUnavailable(reason) => {
+                write!(formatter, "Paste is unavailable: {reason}")
+            }
             _ => write!(formatter, "{self:?}"),
         }
     }
@@ -2122,6 +2166,25 @@ fn match_preview(text: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
+/// A plain-text paste that must put back the clipboard content from before it.
+struct PlainPaste {
+    /// Kestrel-owned selection that was live before the staged text replaced it.
+    previous: OwnedSelection,
+    /// The plain text Kestrel staged, kept for the ownership guard.
+    staged: OwnedSelection,
+    /// Reads of the staged selection, when the backend reports them.
+    watch: SelectionReadWatch,
+    /// Read count sampled just before the paste keystroke.
+    baseline: Option<u64>,
+    /// When a paste waiting for a read restores the previous content anyway.
+    deadline: Option<Instant>,
+    /// The paste keystroke was sent, so a read or the deadline ends the wait.
+    sent: bool,
+}
+
+/// How often a watched plain-text paste checks for the destination's read.
+const PLAIN_RESTORE_POLL: Duration = Duration::from_millis(10);
+
 struct WorkerState<B, P> {
     policy: ClipboardPolicy,
     backend: B,
@@ -2158,6 +2221,9 @@ struct WorkerState<B, P> {
     commands: Sender<WorkerCommand>,
     /// The active or last paste; only one runs at a time.
     paste: Option<PasteOperation>,
+    /// A plain-text paste whose previous clipboard content is put back after
+    /// the destination reads the staged text or the wait bound passes.
+    plain: Option<PlainPaste>,
     /// Content held before a temporary write, while it may return.
     returned: Option<ReturnWindow>,
     /// The encrypted store shared with the service.
@@ -2252,6 +2318,7 @@ fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
         paste_target_lookup_slot,
         commands,
         paste: None,
+        plain: None,
         returned: None,
         pins,
         pins_loaded: false,
@@ -2375,11 +2442,11 @@ fn run_worker<B: ClipboardBackend, P: PrivacyEventSource>(
         if state.poll_privacy_if_due(&snapshot) {
             break;
         }
-        state.tick();
         if state.watch_mode == ClipboardWatchMode::Polling || state.selection_pending {
             state.selection_pending = false;
             state.poll_selection(Instant::now());
         }
+        state.tick();
         state.publish(&snapshot, ClipboardLifecycle::Running);
     }
 }
@@ -2584,6 +2651,16 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         {
             timeout = timeout.min(deadline.saturating_duration_since(now));
         }
+        if let Some(plain) = self.plain.as_ref() {
+            if plain.sent {
+                if let Some(deadline) = plain.deadline {
+                    timeout = timeout.min(deadline.saturating_duration_since(now));
+                }
+                if plain.watch.is_observable() {
+                    timeout = timeout.min(PLAIN_RESTORE_POLL);
+                }
+            }
+        }
         if let Some(deadline) = self.selection_clear_deadline() {
             timeout = timeout.min(deadline.saturating_duration_since(now));
         }
@@ -2615,6 +2692,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         let now = Instant::now();
         self.poll_pins(now);
         self.tick_paste(now);
+        self.tick_plain_restore(now);
         self.history.prune(now);
         self.auto_clear_selection(now);
         self.sync_pin_revision();
@@ -2680,14 +2758,19 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         let Some(content) = content else {
             return;
         };
+        let matches_observed = self
+            .observed
+            .as_ref()
+            .is_some_and(|observed| observed.matches_content(&content));
+        if !matches_observed {
+            // A genuinely different selection ends any plain-text restore so
+            // the newer copy is never overwritten by the previous one.
+            self.plain = None;
+        }
         if self.restore_if_returned(&content, now) {
             return;
         }
-        if self
-            .observed
-            .as_ref()
-            .is_some_and(|observed| observed.matches_content(&content))
-        {
+        if matches_observed {
             return;
         }
         if self.policy.clean_links && self.clean_copied_link(&content, now) {
@@ -2746,6 +2829,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
 
     /// Skips a temporary write and remembers what it replaced.
     fn skip_temporary_write(&mut self, now: Instant) {
+        self.plain = None;
         self.history.skipped_temporary_writes =
             self.history.skipped_temporary_writes.saturating_add(1);
         // Only an explicitly temporary write starts the return window.
@@ -2954,12 +3038,330 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         PasteSettings {
             keys: self.policy.paste_keys,
             paste_key_overrides: self.policy.paste_key_overrides.clone(),
-            focus_timeout: crate::paste::DEFAULT_FOCUS_TIMEOUT,
-            modifier_timeout: crate::paste::DEFAULT_MODIFIER_TIMEOUT,
+            focus_timeout: self.policy.paste_focus_timeout,
+            modifier_timeout: self.policy.paste_modifier_timeout,
             max_image_bytes: self.policy.max_image_bytes,
             max_file_entries: self.policy.max_file_entries,
             type_text_max_bytes: self.policy.type_text_max_bytes,
         }
+    }
+
+    /// Finishes a plain-text paste's restore: either the destination read the
+    /// staged text, the wait bound elapsed, or the paste ended before sending.
+    fn tick_plain_restore(&mut self, now: Instant) {
+        let Some(plain) = self.plain.as_ref() else {
+            return;
+        };
+        if !plain.sent {
+            let Some(stage) = self.paste.as_ref().map(|paste| paste.stage().clone()) else {
+                self.plain = None;
+                return;
+            };
+            if !stage.is_terminal() {
+                return;
+            }
+            match stage {
+                PasteStage::Done(_) => {
+                    let baseline = self
+                        .paste
+                        .as_ref()
+                        .and_then(PasteOperation::restore_baseline);
+                    let Some(plain) = self.plain.as_mut() else {
+                        return;
+                    };
+                    plain.sent = true;
+                    plain.baseline = Some(baseline.unwrap_or_else(|| plain.watch.reads()));
+                    plain.deadline = Some(now + self.policy.paste_restore_timeout);
+                }
+                PasteStage::Abandoned(PasteAbandonReason::Wiped) => {
+                    self.plain = None;
+                    return;
+                }
+                PasteStage::Abandoned(_) | PasteStage::Failed(_) => {
+                    // Nothing was pasted, so put back the selection from before
+                    // the failed attempt when it is still the live one.
+                    self.restore_plain_previous(now);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        let Some(plain) = self.plain.as_ref() else {
+            return;
+        };
+        if !plain.sent {
+            return;
+        }
+        let read = plain
+            .baseline
+            .is_some_and(|baseline| plain.watch.is_observable() && plain.watch.reads() > baseline);
+        let due = plain.deadline.is_some_and(|deadline| now >= deadline);
+        if read || due {
+            self.restore_plain_previous(now);
+        }
+    }
+
+    /// Puts the selection from before a plain-text paste back only while the
+    /// staged text is still live; a newer copy is left alone.
+    fn restore_plain_previous(&mut self, now: Instant) {
+        let Some(plain) = self.plain.take() else {
+            return;
+        };
+        match self
+            .backend
+            .replace_if_matches(&plain.staged, &plain.previous)
+        {
+            Ok(true) => {
+                self.observed = Some(ObservedSelection::from_owned(&plain.previous));
+                self.owned = Some(plain.previous);
+                self.owned_since = Some(now);
+                self.last_error = None;
+                log::debug!(
+                    target: "clipboard.history",
+                    "restored the previous clipboard after a plain-text paste"
+                );
+            }
+            Ok(false) => {
+                log::debug!(
+                    target: "clipboard.history",
+                    "kept the newer clipboard content after a plain-text paste"
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "clipboard.history",
+                    "the previous clipboard could not be restored after a plain-text paste: {}",
+                    error.message
+                );
+                self.last_error = Some(error.message);
+            }
+        }
+    }
+
+    /// Stages the plain form of a text entry and returns the staged selection
+    /// and its read watch, without promoting the entry in history.
+    fn stage_plain_paste(
+        &mut self,
+        item_id: u64,
+        now: Instant,
+    ) -> Result<(OwnedSelection, SelectionReadWatch), ClipboardServiceError> {
+        let content = self
+            .history
+            .content(item_id)
+            .ok_or(ClipboardServiceError::UnknownItem { item_id })?;
+        let ClipboardEntryContent::Text(text) = content else {
+            return Err(ClipboardServiceError::PlainTextUnavailable {
+                kind: content.kind(),
+            });
+        };
+        let payload = crate::clipboard::plain_text(text);
+        let watch = self
+            .backend
+            .stage_text_observing_reads(&payload)
+            .map_err(ClipboardServiceError::Backend)?;
+        let staged = OwnedSelection::Text(payload.to_string());
+        self.observed = Some(ObservedSelection::Text(payload));
+        self.owned = Some(staged.clone());
+        self.owned_since = Some(now);
+        self.last_error = None;
+        Ok((staged, watch))
+    }
+
+    /// Reads the live selection and returns it as the previous selection only
+    /// when it exactly matches a retained history entry. This allows a
+    /// duplicate re-copy of the newest entry to be restored even though
+    /// Kestrel did not re-own that copy.
+    fn retained_live_previous(&mut self) -> Result<OwnedSelection, ClipboardServiceError> {
+        let unretained = || {
+            ClipboardServiceError::PlainPasteUnavailable(
+                "the previous clipboard content is no longer on the clipboard".to_owned(),
+            )
+        };
+        let unreadable = || {
+            ClipboardServiceError::PlainPasteUnavailable(
+                "the clipboard backend could not confirm the previous clipboard content".to_owned(),
+            )
+        };
+        let listed = self.backend.offered_types().map_err(|_| unreadable())?;
+        let (offered, enumerated) = match listed.as_deref() {
+            Some(types) => (kind_from_types(types), true),
+            None => match self.backend.offered_kind() {
+                Ok(offered) => (offered, false),
+                Err(_) => return Err(unreadable()),
+            },
+        };
+        let kind = match offered {
+            Some(kind) if self.support.supports(kind) => kind,
+            Some(_) => return Err(unretained()),
+            None if !enumerated && !self.support.image && !self.support.files => {
+                ClipboardEntryKind::Text
+            }
+            None => return Err(unretained()),
+        };
+        let content = match kind {
+            ClipboardEntryKind::Text => match self.backend.read_text() {
+                Ok(Some(text)) if !text.is_empty() => {
+                    ClipboardEntryContent::Text(Zeroizing::new(text))
+                }
+                Ok(_) => return Err(unretained()),
+                Err(_) => return Err(unreadable()),
+            },
+            ClipboardEntryKind::Image => {
+                match self.backend.read_image_png(self.policy.max_image_bytes) {
+                    Ok(Some(bytes)) if !bytes.is_empty() => ClipboardEntryContent::ImagePng {
+                        dimensions: png_dimensions(&bytes),
+                        bytes: Zeroizing::new(bytes),
+                    },
+                    Ok(_) => return Err(unretained()),
+                    Err(error)
+                        if error.kind
+                            == kestrel_platform::clipboard::ClipboardErrorKind::Oversize =>
+                    {
+                        return Err(unretained());
+                    }
+                    Err(_) => return Err(unreadable()),
+                }
+            }
+            ClipboardEntryKind::Files => {
+                match self.backend.read_file_list(self.policy.max_file_entries) {
+                    Ok(Some(paths)) if !paths.is_empty() => {
+                        ClipboardEntryContent::Files(Zeroizing::new(paths))
+                    }
+                    Ok(_) => return Err(unretained()),
+                    Err(error)
+                        if error.kind
+                            == kestrel_platform::clipboard::ClipboardErrorKind::Oversize =>
+                    {
+                        return Err(unretained());
+                    }
+                    Err(_) => return Err(unreadable()),
+                }
+            }
+        };
+        if !self
+            .history
+            .items
+            .iter()
+            .any(|item| item.content.same_content(&content))
+        {
+            return Err(unretained());
+        }
+        Ok(content.to_owned_selection())
+    }
+
+    /// Starts a plain-text paste: checks that the previous selection can be
+    /// restored before anything is staged, then stages the plain text without
+    /// changing its history position.
+    fn start_plain_paste(
+        &mut self,
+        item_id: u64,
+        now: Instant,
+    ) -> Result<(), ClipboardServiceError> {
+        let Some(content) = self.history.content(item_id) else {
+            return Err(ClipboardServiceError::UnknownItem { item_id });
+        };
+        if content.kind() != ClipboardEntryKind::Text {
+            return Err(ClipboardServiceError::PlainTextUnavailable {
+                kind: content.kind(),
+            });
+        }
+        if !self.backend.supports_selection_restore() {
+            return Err(ClipboardServiceError::PlainPasteUnavailable(
+                "the clipboard backend cannot restore the previous clipboard content".to_owned(),
+            ));
+        }
+        if let Some(previous) = self.owned.as_ref() {
+            if !self.support.supports(previous.kind()) {
+                return Err(ClipboardServiceError::PlainPasteUnavailable(
+                    "the clipboard backend cannot restore the previous clipboard content"
+                        .to_owned(),
+                ));
+            }
+        }
+        let owned_matches = match self.owned.as_ref() {
+            Some(previous) => self.backend.owns_selection(previous).unwrap_or(false),
+            None => false,
+        };
+        let previous = if owned_matches {
+            self.owned
+                .take()
+                .expect("the previous selection was checked")
+        } else {
+            let previous = self.retained_live_previous()?;
+            if !self.support.supports(previous.kind()) {
+                return Err(ClipboardServiceError::PlainPasteUnavailable(
+                    "the clipboard backend cannot restore the previous clipboard content"
+                        .to_owned(),
+                ));
+            }
+            previous
+        };
+        let (staged, watch) = match self.stage_plain_paste(item_id, now) {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.owned = Some(previous);
+                return Err(error);
+            }
+        };
+        self.paste = Some(PasteOperation::staged_observing_reads(
+            item_id,
+            staged.clone(),
+            watch.clone(),
+            self.paste_settings(),
+            now,
+        ));
+        // Only replace the earlier pending restore once the new paste is ready.
+        self.plain = Some(PlainPaste {
+            previous,
+            staged,
+            watch,
+            baseline: None,
+            deadline: None,
+            sent: false,
+        });
+        self.paste_generation = self.paste_generation.wrapping_add(1);
+        if let Some(paste) = self.paste.as_mut() {
+            paste.set_generation(self.paste_generation);
+        }
+        self.paste_observation = PasteObservation::default();
+        log::debug!(
+            target: "clipboard.history",
+            "plain-text paste requested with {:?}",
+            self.policy.paste_keys
+        );
+        Ok(())
+    }
+
+    /// Holds the plain form of a text entry for typing without touching the
+    /// clipboard or changing its history position.
+    fn prepare_typed_plain_paste(
+        &mut self,
+        item_id: u64,
+        now: Instant,
+    ) -> Result<(), ClipboardServiceError> {
+        let text = match self
+            .history
+            .content(item_id)
+            .ok_or(ClipboardServiceError::UnknownItem { item_id })?
+        {
+            ClipboardEntryContent::Text(text) => crate::clipboard::plain_text(text),
+            other => {
+                return Err(ClipboardServiceError::PlainTextUnavailable { kind: other.kind() });
+            }
+        };
+        let bytes = text.len();
+        let maximum = self.policy.type_text_max_bytes;
+        if bytes > maximum {
+            return Err(ClipboardServiceError::TypeTextTooLarge { bytes, maximum });
+        }
+        self.paste = Some(PasteOperation::typed(
+            item_id,
+            Unlogged::new(text.to_string()),
+            self.paste_settings(),
+            now,
+        ));
+        log::debug!(target: "clipboard.history", "typed plain-text paste prepared");
+        Ok(())
     }
 
     fn read_text_content(&mut self) -> Option<ClipboardEntryContent> {
@@ -3018,6 +3420,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         let cleaned_text = cleaned.cleaned;
         match self.backend.write_text(&cleaned_text) {
             Ok(()) => {
+                self.plain = None;
                 self.observed = Some(ObservedSelection::Text(Zeroizing::new(
                     cleaned_text.clone(),
                 )));
@@ -3112,6 +3515,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
 
     /// Clears the live selection if Kestrel still owns it.
     fn clear_owned(&mut self) -> Result<bool, ClipboardError> {
+        self.plain = None;
         let Some(owned) = self.owned.take() else {
             self.owned_since = None;
             return Ok(false);
@@ -3134,8 +3538,9 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
         }
     }
 
-    /// Ends a pending paste without delivering it.
+    /// Ends a pending paste without delivering it and drops any queued restore.
     fn end_pending_paste(&mut self) {
+        self.plain = None;
         if let Some(paste) = self.paste.as_mut() {
             paste.abandon(PasteAbandonReason::Wiped);
         }
@@ -3218,6 +3623,9 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
                 (ObservedSelection::ImagePng(bytes.clone()), owned)
             }
         };
+        // The replacement selection is live now, so an earlier plain-paste
+        // restore must not overwrite it.
+        self.plain = None;
         self.observed = Some(observed);
         self.owned = Some(owned.clone());
         self.owned_since = Some(now);
@@ -3327,6 +3735,32 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
                 }
                 self.paste_observation = PasteObservation::default();
             }
+            ClipboardCommand::PastePlainTextItem { item_id } => {
+                if self
+                    .paste
+                    .as_ref()
+                    .is_some_and(|paste| !paste.is_terminal())
+                {
+                    return Err(ClipboardServiceError::PasteInProgress);
+                }
+                if self.paste_provider.is_none() {
+                    return Err(ClipboardServiceError::PasteUnavailable(
+                        self.paste_unavailable.clone().unwrap_or_else(|| {
+                            "no verified insertion provider was found".to_owned()
+                        }),
+                    ));
+                }
+                if self.policy.paste_keys == ClipboardPasteKeys::TypeText {
+                    self.prepare_typed_plain_paste(item_id, now)?;
+                } else {
+                    self.start_plain_paste(item_id, now)?;
+                }
+                self.paste_generation = self.paste_generation.wrapping_add(1);
+                if let Some(paste) = self.paste.as_mut() {
+                    paste.set_generation(self.paste_generation);
+                }
+                self.paste_observation = PasteObservation::default();
+            }
             ClipboardCommand::DeleteItems { item_ids } => {
                 let ids = item_ids.to_vec();
                 if ids.is_empty() {
@@ -3394,6 +3828,7 @@ impl<B: ClipboardBackend, P: PrivacyEventSource> WorkerState<B, P> {
                 self.backend
                     .write_text(text.expose())
                     .map_err(ClipboardServiceError::Backend)?;
+                self.plain = None;
                 // Observing the text keeps the next poll from retaining it.
                 self.observed = Some(ObservedSelection::Text(Zeroizing::new(
                     text.expose().clone(),
@@ -3463,7 +3898,7 @@ mod tests {
         path::PathBuf,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             mpsc::{Receiver, Sender},
         },
         thread,
@@ -3532,6 +3967,12 @@ mod tests {
         password_hint: Option<String>,
         /// Text reads the worker performed.
         reads: usize,
+        /// The backend cannot put a previous selection back.
+        restore_unsupported: bool,
+        /// Reads of a staged plain-text paste the fake reports.
+        reads_for_restore: Arc<AtomicU64>,
+        /// The fake cannot report reads, so restore waits for the bound.
+        unobservable_restore: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -3610,6 +4051,25 @@ mod tests {
             state.current = Some(FakeSelection::Text(text.to_string()));
             state.writes.push(FakeSelection::Text(text.to_string()));
             Ok(())
+        }
+
+        fn supports_selection_restore(&self) -> bool {
+            !self.state.lock().expect("fake state").restore_unsupported
+        }
+
+        fn stage_text_observing_reads(
+            &mut self,
+            text: &str,
+        ) -> Result<kestrel_platform::clipboard::SelectionReadWatch, ClipboardError> {
+            self.write_text(text)?;
+            let state = self.state.lock().expect("fake state");
+            if state.unobservable_restore {
+                Ok(kestrel_platform::clipboard::SelectionReadWatch::unobservable())
+            } else {
+                Ok(kestrel_platform::clipboard::SelectionReadWatch::counted(
+                    Arc::clone(&state.reads_for_restore),
+                ))
+            }
         }
 
         fn offered_kind(&mut self) -> Result<Option<ClipboardEntryKind>, ClipboardError> {
@@ -3734,6 +4194,9 @@ mod tests {
             paste_key_overrides: Vec::new(),
             type_text_max_bytes: 16,
             paste_target_timeout: Duration::from_secs(30),
+            paste_modifier_timeout: crate::paste::DEFAULT_MODIFIER_TIMEOUT,
+            paste_focus_timeout: crate::paste::DEFAULT_FOCUS_TIMEOUT,
+            paste_restore_timeout: Duration::from_millis(40),
             clean_links: false,
             url_rules: UrlRules::default(),
             keep_pinned: false,
@@ -4468,6 +4931,7 @@ mod tests {
                 sender
             },
             paste: None,
+            plain: None,
             returned: None,
             pins: super::PinSession::disabled(),
             pins_loaded: false,
@@ -6304,6 +6768,642 @@ mod tests {
             );
             service.stop();
         }
+    }
+
+    fn plain_paste_fixture(
+        policy: ClipboardPolicy,
+    ) -> (ClipboardHistoryService, Arc<Mutex<FakeState>>) {
+        let (service, state, _) = start_fake(
+            policy,
+            Some(FakeSelection::Text("\u{1b}[1mfirst\u{1b}[0m  ".to_string())),
+        );
+        wait_for_items(&service, 1);
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("previous".to_string()));
+        wait_for_items(&service, 2);
+        (service, state)
+    }
+
+    type PlainProviderHandles = (
+        Arc<Mutex<Vec<kestrel_core::ClipboardPasteKeys>>>,
+        Arc<Mutex<Vec<String>>>,
+    );
+
+    fn install_plain_provider(service: &ClipboardHistoryService) -> PlainProviderHandles {
+        let provider = FakeProvider::default();
+        let keys = Arc::clone(&provider.keys);
+        let texts = Arc::clone(&provider.texts);
+        service.set_paste_provider(Some(Box::new(provider)), None);
+        (keys, texts)
+    }
+
+    fn finish_plain_handoff(service: &ClipboardHistoryService) {
+        service.observe_paste(super::PasteObservation {
+            focus_released: false,
+            modifiers_released: true,
+        });
+        wait_for(service, |snapshot| {
+            snapshot.paste == Some(super::PasteStage::WaitingForFocus)
+        });
+        service.observe_paste(super::PasteObservation {
+            focus_released: true,
+            modifiers_released: true,
+        });
+        wait_for(service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| matches!(paste, super::PasteStage::Done(_)))
+        });
+    }
+
+    fn mark_plain_read(state: &Arc<Mutex<FakeState>>) {
+        state
+            .lock()
+            .expect("fake state")
+            .reads_for_restore
+            .fetch_add(1, Ordering::Release);
+    }
+
+    fn wait_for_plain_selection(state: &Arc<Mutex<FakeState>>, expected: Option<&str>) {
+        wait_until(|| {
+            let state = state.lock().expect("fake state");
+            match (expected, state.current.as_ref()) {
+                (Some(expected), Some(FakeSelection::Text(current))) => current == expected,
+                (None, None) => true,
+                _ => false,
+            }
+        });
+    }
+
+    fn item_ids(service: &ClipboardHistoryService) -> Vec<u64> {
+        service.latest().items.iter().map(|item| item.id).collect()
+    }
+
+    #[test]
+    fn plain_text_paste_stages_stripped_text_sends_keys_and_restores_after_read() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_secs(2);
+        let (mut service, state) = plain_paste_fixture(policy);
+        let (keys, texts) = install_plain_provider(&service);
+        let before = item_ids(&service);
+        let item_id = before[0];
+
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("first".to_string())),
+            "escapes and trailing whitespace are stripped before staging"
+        );
+        assert_eq!(
+            item_ids(&service),
+            before,
+            "starting a plain paste does not promote the entry"
+        );
+        assert!(
+            !format!("{:?}", service.latest()).contains("first"),
+            "the snapshot carries no clipboard text"
+        );
+
+        finish_plain_handoff(&service);
+        assert_eq!(
+            keys.lock().expect("fake keys").as_slice(),
+            [kestrel_core::ClipboardPasteKeys::CtrlV]
+        );
+        assert!(
+            texts.lock().expect("fake texts").is_empty(),
+            "a shortcut paste never types the text"
+        );
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("first".to_string())),
+            "the staged text stays until the destination reads it"
+        );
+        assert_eq!(item_ids(&service), before);
+
+        mark_plain_read(&state);
+        wait_for_plain_selection(&state, Some("previous"));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            item_ids(&service),
+            before,
+            "the pasted entry keeps its place and the restore adds no duplicate"
+        );
+        service.stop();
+    }
+
+    #[test]
+    fn plain_text_paste_restores_after_delivery_abandon_without_keys() {
+        let mut policy = long_lived();
+        policy.paste_focus_timeout = Duration::from_millis(40);
+        policy.paste_restore_timeout = Duration::from_secs(2);
+        let (mut service, state) = plain_paste_fixture(policy);
+        let (keys, texts) = install_plain_provider(&service);
+        let before = item_ids(&service);
+        let item_id = before[0];
+
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("first".to_string()))
+        );
+        service.observe_paste(super::PasteObservation {
+            focus_released: false,
+            modifiers_released: true,
+        });
+        wait_for(&service, |snapshot| {
+            snapshot.paste == Some(super::PasteStage::WaitingForFocus)
+        });
+        let snapshot = wait_for(&service, |snapshot| {
+            snapshot.paste.as_ref().is_some_and(|paste| {
+                matches!(
+                    paste,
+                    super::PasteStage::Abandoned(super::PasteAbandonReason::FocusTimeout)
+                )
+            })
+        });
+        assert!(
+            keys.lock().expect("fake keys").is_empty(),
+            "an abandoned destination timeout sends no keystroke"
+        );
+        assert!(texts.lock().expect("fake texts").is_empty());
+        wait_for_plain_selection(&state, Some("previous"));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("previous".to_string())),
+            "the previous clipboard is put back so the clipboard is unchanged"
+        );
+        assert_eq!(item_ids(&service), before);
+        assert!(snapshot.paste.is_some());
+        service.stop();
+    }
+
+    #[test]
+    fn plain_text_paste_is_unavailable_when_the_previous_clipboard_cannot_restore() {
+        let (mut service, state) = plain_paste_fixture(long_lived());
+        state.lock().expect("fake state").restore_unsupported = true;
+        let (keys, texts) = install_plain_provider(&service);
+        let item_id = item_ids(&service)[0];
+        let writes_before = state.lock().expect("fake state").writes.len();
+
+        let error = service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect_err("the backend cannot restore the previous clipboard");
+        assert!(matches!(
+            error,
+            super::ClipboardServiceError::PlainPasteUnavailable(ref reason)
+                if reason.contains("backend")
+        ));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("previous".to_string())),
+            "nothing was staged over the previous clipboard"
+        );
+        assert_eq!(
+            state.lock().expect("fake state").writes.len(),
+            writes_before
+        );
+        assert!(keys.lock().expect("fake keys").is_empty());
+        assert!(texts.lock().expect("fake texts").is_empty());
+        assert!(service.latest().paste.is_none());
+        service.stop();
+
+        let mut filtered_policy = long_lived();
+        filtered_policy.filter_sensitive = true;
+        let (mut service, state, _) = start_fake(
+            filtered_policy,
+            Some(FakeSelection::Text("ordinary".to_string())),
+        );
+        wait_for_items(&service, 1);
+        let item_id = service.latest().items[0].id;
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("password=hunter2secret".to_string()));
+        wait_until(|| service.latest().filtered_sensitive_items == 1);
+        let (keys, texts) = install_plain_provider(&service);
+        let writes_before = state.lock().expect("fake state").writes.len();
+
+        let error = service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect_err("a filtered previous selection is not restorable");
+        assert!(matches!(
+            error,
+            super::ClipboardServiceError::PlainPasteUnavailable(ref reason)
+                if reason.contains("no longer")
+        ));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("password=hunter2secret".to_string()))
+        );
+        assert_eq!(
+            state.lock().expect("fake state").writes.len(),
+            writes_before
+        );
+        assert!(keys.lock().expect("fake keys").is_empty());
+        assert!(texts.lock().expect("fake texts").is_empty());
+        service.stop();
+    }
+
+    #[test]
+    fn plain_text_paste_refuses_image_and_file_entries() {
+        for (current, kind) in [
+            (
+                FakeSelection::Image(PNG_2X2.to_vec()),
+                ClipboardEntryKind::Image,
+            ),
+            (
+                FakeSelection::Files(vec!["/tmp/file".to_string()]),
+                ClipboardEntryKind::Files,
+            ),
+        ] {
+            let (mut service, state, _) = start_fake(long_lived(), Some(current.clone()));
+            wait_for_items(&service, 1);
+            let item_id = service.latest().items[0].id;
+            let (keys, texts) = install_plain_provider(&service);
+            let writes_before = state.lock().expect("fake state").writes.len();
+            assert_eq!(
+                service
+                    .execute(ClipboardCommand::PastePlainTextItem { item_id })
+                    .expect_err("plain-text paste is for text entries only"),
+                super::ClipboardServiceError::PlainTextUnavailable { kind }
+            );
+            assert_eq!(state.lock().expect("fake state").current, Some(current));
+            assert_eq!(
+                state.lock().expect("fake state").writes.len(),
+                writes_before
+            );
+            assert!(keys.lock().expect("fake keys").is_empty());
+            assert!(texts.lock().expect("fake texts").is_empty());
+            service.stop();
+        }
+    }
+
+    #[test]
+    fn plain_text_paste_restores_an_image_or_file_previous_selection() {
+        for previous in [
+            FakeSelection::Image(PNG_2X2.to_vec()),
+            FakeSelection::Files(vec!["/tmp/previous".to_string()]),
+        ] {
+            let mut policy = long_lived();
+            policy.paste_restore_timeout = Duration::from_secs(2);
+            let (mut service, state, _) = start_fake(
+                policy,
+                Some(FakeSelection::Text("\u{1b}[1mfirst\u{1b}[0m  ".to_string())),
+            );
+            wait_for_items(&service, 1);
+            state.lock().expect("fake state").current = Some(previous.clone());
+            wait_for_items(&service, 2);
+            let before = item_ids(&service);
+            let (_keys, _texts) = install_plain_provider(&service);
+            service
+                .execute(ClipboardCommand::PastePlainTextItem { item_id: before[0] })
+                .expect("plain paste stages");
+            assert_eq!(
+                state.lock().expect("fake state").current,
+                Some(FakeSelection::Text("first".to_string()))
+            );
+            finish_plain_handoff(&service);
+            mark_plain_read(&state);
+            wait_until(|| state.lock().expect("fake state").current.as_ref() == Some(&previous));
+            assert_eq!(
+                state.lock().expect("fake state").current,
+                Some(previous),
+                "the exact previous image or file selection is put back"
+            );
+            assert_eq!(item_ids(&service), before);
+            service.stop();
+        }
+    }
+
+    #[test]
+    fn wipe_during_a_plain_text_paste_prevents_the_restore() {
+        for wipe_after_send in [false, true] {
+            let mut policy = long_lived();
+            policy.paste_restore_timeout = Duration::from_millis(60);
+            let (mut service, state) = plain_paste_fixture(policy);
+            let (keys, _texts) = install_plain_provider(&service);
+            let item_id = item_ids(&service)[0];
+            service
+                .execute(ClipboardCommand::PastePlainTextItem { item_id })
+                .expect("plain paste stages");
+            if wipe_after_send {
+                finish_plain_handoff(&service);
+                assert_eq!(keys.lock().expect("fake keys").len(), 1);
+            }
+            let snapshot = service
+                .execute(ClipboardCommand::Wipe)
+                .expect("wipe runs during the plain paste");
+            if !wipe_after_send {
+                assert_eq!(
+                    snapshot.paste,
+                    Some(super::PasteStage::Abandoned(
+                        super::PasteAbandonReason::Wiped
+                    ))
+                );
+            }
+            wait_for_plain_selection(&state, None);
+            mark_plain_read(&state);
+            service.observe_paste(super::PasteObservation {
+                focus_released: true,
+                modifiers_released: true,
+            });
+            thread::sleep(Duration::from_millis(120));
+            assert!(
+                state.lock().expect("fake state").current.is_none(),
+                "a wiped paste restores nothing (wipe after send: {wipe_after_send})"
+            );
+            assert!(
+                keys.lock().expect("fake keys").len() == usize::from(wipe_after_send),
+                "no keystroke follows a wipe (wipe after send: {wipe_after_send})"
+            );
+            assert!(service.latest().items.is_empty());
+            service.stop();
+        }
+    }
+
+    #[test]
+    fn a_new_copy_during_the_plain_restore_is_kept() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_millis(80);
+        let (mut service, state) = plain_paste_fixture(policy);
+        let (keys, _texts) = install_plain_provider(&service);
+        let item_id = item_ids(&service)[0];
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        finish_plain_handoff(&service);
+        assert_eq!(keys.lock().expect("fake keys").len(), 1);
+
+        state.lock().expect("fake state").current = Some(FakeSelection::Text("newer".to_string()));
+        wait_for_items(&service, 3);
+        mark_plain_read(&state);
+        thread::sleep(Duration::from_millis(140));
+        wait_for_plain_selection(&state, Some("newer"));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("newer".to_string())),
+            "the restore never overwrites a newer copy"
+        );
+        assert_eq!(item_ids(&service).len(), 3);
+        service.stop();
+    }
+
+    #[test]
+    fn a_new_copy_before_plain_delivery_sends_no_keystroke() {
+        let (mut service, state) = plain_paste_fixture(long_lived());
+        let (keys, texts) = install_plain_provider(&service);
+        let item_id = item_ids(&service)[0];
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        state.lock().expect("fake state").current = Some(FakeSelection::Text("newer".to_string()));
+        wait_for_items(&service, 3);
+        service.observe_paste(super::PasteObservation {
+            focus_released: true,
+            modifiers_released: true,
+        });
+        let snapshot = wait_for(&service, |snapshot| {
+            snapshot
+                .paste
+                .as_ref()
+                .is_some_and(|paste| paste.is_terminal())
+        });
+        assert_eq!(
+            snapshot.paste,
+            Some(super::PasteStage::Abandoned(
+                super::PasteAbandonReason::ClipboardChanged
+            ))
+        );
+        assert!(keys.lock().expect("fake keys").is_empty());
+        assert!(texts.lock().expect("fake texts").is_empty());
+        wait_for_plain_selection(&state, Some("newer"));
+        service.stop();
+    }
+
+    #[test]
+    fn plain_text_paste_restores_after_the_bound_when_reads_are_unobservable() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_millis(60);
+        let (mut service, state) = plain_paste_fixture(policy);
+        state.lock().expect("fake state").unobservable_restore = true;
+        let (_keys, _texts) = install_plain_provider(&service);
+        let item_id = item_ids(&service)[0];
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        finish_plain_handoff(&service);
+        mark_plain_read(&state);
+        wait_for_plain_selection(&state, Some("previous"));
+        service.stop();
+    }
+
+    #[test]
+    fn self_polling_during_the_plain_restore_is_not_a_destination_read() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_secs(2);
+        policy.poll_interval = Duration::from_millis(5);
+        let (mut service, state) = plain_paste_fixture(policy);
+        let (_keys, _texts) = install_plain_provider(&service);
+        let item_id = item_ids(&service)[0];
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        finish_plain_handoff(&service);
+        let reads_before = state.lock().expect("fake state").reads;
+        wait_until(|| state.lock().expect("fake state").reads > reads_before + 1);
+        assert_eq!(
+            state
+                .lock()
+                .expect("fake state")
+                .reads_for_restore
+                .load(Ordering::Acquire),
+            0,
+            "Kestrel's own selection polls are not destination reads"
+        );
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("first".to_string())),
+            "the staged text stays until the destination reads it"
+        );
+        mark_plain_read(&state);
+        wait_for_plain_selection(&state, Some("previous"));
+        service.stop();
+    }
+
+    #[test]
+    fn an_external_copy_without_a_change_event_is_not_overwritten_by_the_restore() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_secs(2);
+        let (mut service, state, steps) = start_fake_events(
+            policy,
+            FakeState {
+                current: Some(FakeSelection::Text("\u{1b}[1mfirst\u{1b}[0m  ".to_string())),
+                ..FakeState::default()
+            },
+        );
+        steps.send(WatchStep::Changed).expect("watch receives");
+        wait_for_items(&service, 1);
+        state.lock().expect("fake state").current =
+            Some(FakeSelection::Text("previous".to_string()));
+        steps.send(WatchStep::Changed).expect("watch receives");
+        wait_for_items(&service, 2);
+        let before = item_ids(&service);
+        let (_keys, _texts) = install_plain_provider(&service);
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id: before[0] })
+            .expect("plain paste stages");
+        finish_plain_handoff(&service);
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("first".to_string()))
+        );
+        // The external copy's change event has not reached the worker yet.
+        state.lock().expect("fake state").current = Some(FakeSelection::Text("newer".to_string()));
+        mark_plain_read(&state);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("newer".to_string())),
+            "the live-selection guard keeps the newer copy"
+        );
+        assert_eq!(item_ids(&service), before);
+        service.stop();
+    }
+
+    #[test]
+    fn a_failed_second_paste_keeps_the_pending_restore() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_secs(2);
+        let (mut service, state) = plain_paste_fixture(policy);
+        let (keys, _texts) = install_plain_provider(&service);
+        let item_id = item_ids(&service)[0];
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id })
+            .expect("plain paste stages");
+        finish_plain_handoff(&service);
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("first".to_string()))
+        );
+
+        assert_eq!(
+            service
+                .execute(ClipboardCommand::PastePlainTextItem { item_id: 999 })
+                .expect_err("the second plain paste fails before staging"),
+            super::ClipboardServiceError::UnknownItem { item_id: 999 }
+        );
+        assert_eq!(
+            service
+                .execute(ClipboardCommand::PasteItem {
+                    item_id: 999,
+                    plain_text: false,
+                })
+                .expect_err("the second shortcut paste fails before staging"),
+            super::ClipboardServiceError::UnknownItem { item_id: 999 }
+        );
+        assert_eq!(keys.lock().expect("fake keys").len(), 1);
+
+        mark_plain_read(&state);
+        wait_for_plain_selection(&state, Some("previous"));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("previous".to_string())),
+            "the first restore still completes after a failed second paste"
+        );
+        service.stop();
+    }
+
+    #[test]
+    fn plain_text_paste_works_after_a_duplicate_re_copy_of_the_newest_entry() {
+        let (mut service, state, _) = start_fake(
+            long_lived(),
+            Some(FakeSelection::Text(
+                "\u{1b}[1mpaste me\u{1b}[0m  ".to_string(),
+            )),
+        );
+        wait_for_items(&service, 1);
+        state.lock().expect("fake state").current = Some(FakeSelection::Text("top".to_string()));
+        wait_for_items(&service, 2);
+        service
+            .execute(ClipboardCommand::CopyUnstoredText(super::Unlogged::new(
+                "scratch".to_string(),
+            )))
+            .expect("unretained copy changes the live selection");
+        let reads_before = {
+            let mut state = state.lock().expect("fake state");
+            state.current = Some(FakeSelection::Text("top".to_string()));
+            state.reads
+        };
+        wait_until(|| state.lock().expect("fake state").reads > reads_before);
+        thread::sleep(Duration::from_millis(20));
+        let before = item_ids(&service);
+        assert_eq!(before, vec![1, 2], "history keeps the duplicate re-copy");
+        let (keys, _texts) = install_plain_provider(&service);
+
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id: before[0] })
+            .expect("duplicate re-copy of the newest entry still restores");
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("paste me".to_string()))
+        );
+        finish_plain_handoff(&service);
+        assert_eq!(
+            keys.lock().expect("fake keys").as_slice(),
+            [kestrel_core::ClipboardPasteKeys::CtrlV]
+        );
+        mark_plain_read(&state);
+        wait_for_plain_selection(&state, Some("top"));
+        assert_eq!(item_ids(&service), before);
+        service.stop();
+    }
+
+    #[test]
+    fn a_second_plain_paste_before_the_restore_is_not_broken_by_the_first() {
+        let mut policy = long_lived();
+        policy.paste_restore_timeout = Duration::from_secs(1);
+        let (mut service, state, _) =
+            start_fake(policy, Some(FakeSelection::Text("alpha".to_string())));
+        wait_for_items(&service, 1);
+        state.lock().expect("fake state").current = Some(FakeSelection::Text("beta".to_string()));
+        wait_for_items(&service, 2);
+        state.lock().expect("fake state").current = Some(FakeSelection::Text("third".to_string()));
+        wait_for_items(&service, 3);
+        let before = item_ids(&service);
+        let (keys, _texts) = install_plain_provider(&service);
+
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id: before[0] })
+            .expect("first plain paste stages");
+        finish_plain_handoff(&service);
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("alpha".to_string()))
+        );
+
+        service
+            .execute(ClipboardCommand::PastePlainTextItem { item_id: before[1] })
+            .expect("second plain paste starts before the first restores");
+        finish_plain_handoff(&service);
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("beta".to_string()))
+        );
+        assert_eq!(keys.lock().expect("fake keys").len(), 2);
+
+        mark_plain_read(&state);
+        wait_for_plain_selection(&state, Some("alpha"));
+        assert_eq!(
+            state.lock().expect("fake state").current,
+            Some(FakeSelection::Text("alpha".to_string())),
+            "the first restore never overwrites the second paste"
+        );
+        assert_eq!(item_ids(&service), before);
+        service.stop();
     }
 
     #[derive(Default)]
