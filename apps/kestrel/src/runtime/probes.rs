@@ -92,6 +92,74 @@ impl CapabilityProbe for ShelfProbe {
     }
 }
 
+/// Reports the session's window-list backend for the window switcher.
+pub(super) fn window_switcher_capability(
+    backend: Result<
+        kestrel_platform::windows::WindowBackend,
+        kestrel_platform::windows::WindowProviderUnavailable,
+    >,
+) -> CapabilityReport {
+    use kestrel_platform::windows::WindowBackend;
+    match backend {
+        Ok(backend @ WindowBackend::ExtForeignToplevelList) => CapabilityReport::new(
+            WINDOW_SWITCHER_ID,
+            CapabilityStatus::Limited {
+                reason: format!(
+                    "{} lists windows but cannot activate them.",
+                    backend.label()
+                ),
+            },
+            format!(
+                "{} can list open windows, but cannot switch to one.",
+                backend.label()
+            ),
+        )
+        .with_selected_backend(backend.label())
+        .with_evidence(CapabilityEvidence::new(
+            "window_backend",
+            backend.evidence_value(),
+        ))
+        .with_remediation(
+            "Use COSMIC, a wlroots compositor, or an X11 session to switch to a window.",
+        ),
+        Ok(backend) => CapabilityReport::new(
+            WINDOW_SWITCHER_ID,
+            CapabilityStatus::Supported,
+            format!("{} can list and activate open windows.", backend.label()),
+        )
+        .with_selected_backend(backend.label())
+        .with_evidence(CapabilityEvidence::new(
+            "window_backend",
+            backend.evidence_value(),
+        )),
+        Err(unavailable) => CapabilityReport::new(
+            WINDOW_SWITCHER_ID,
+            CapabilityStatus::Unsupported {
+                reason: unavailable.summary.clone(),
+            },
+            unavailable.summary.clone(),
+        )
+        .with_remediation(unavailable.remediation.clone()),
+    }
+}
+
+/// Reports whether the compositor exposes a window list the switcher can use.
+pub(super) struct WindowSwitcherProbe {
+    capability: Arc<dyn Fn() -> CapabilityReport + Send + Sync>,
+}
+
+impl WindowSwitcherProbe {
+    pub(super) fn new(capability: Arc<dyn Fn() -> CapabilityReport + Send + Sync>) -> Self {
+        Self { capability }
+    }
+}
+
+impl CapabilityProbe for WindowSwitcherProbe {
+    fn probe(&self) -> CapabilityReport {
+        (self.capability)()
+    }
+}
+
 /// Reports available providers while preserving portable commands.
 pub struct CommandBarProbe {
     configuration: kestrel_core::CommandBarConfiguration,
@@ -207,7 +275,7 @@ impl CapabilityProbe for CommandBarProbe {
 mod tests {
     use kestrel_core::CapabilityStatus;
 
-    use super::{CommandBarProbe, ShelfProbe};
+    use super::{CommandBarProbe, ShelfProbe, window_switcher_capability};
     use kestrel_platform::CapabilityProbe;
 
     fn probe(applications: bool, files: bool, windows: bool) -> kestrel_core::CapabilityReport {
@@ -239,6 +307,40 @@ mod tests {
         let portable = probe(false, false, false);
         assert!(!matches!(portable.status, CapabilityStatus::Limited { .. }));
         assert!(!portable.evidence.iter().any(|item| item.key == "sandbox"));
+    }
+
+    #[test]
+    fn a_window_switcher_probe_reports_activation_and_listing_limits() {
+        use kestrel_platform::windows::{WindowBackend, WindowProviderUnavailable};
+
+        let supported = window_switcher_capability(Ok(WindowBackend::CosmicToplevel));
+        assert_eq!(supported.status, CapabilityStatus::Supported);
+        assert_eq!(
+            supported.selected_backend.as_deref(),
+            Some("COSMIC toplevel")
+        );
+
+        let limited = window_switcher_capability(Ok(WindowBackend::ExtForeignToplevelList));
+        assert!(matches!(limited.status, CapabilityStatus::Limited { .. }));
+        assert_eq!(
+            limited.selected_backend.as_deref(),
+            Some("ext foreign toplevel list")
+        );
+
+        let unavailable = WindowProviderUnavailable {
+            summary: "No supported Wayland window-list global observed.".to_owned(),
+            remediation: "GNOME Shell exposes no window list.".to_owned(),
+        };
+        let report = window_switcher_capability(Err(unavailable.clone()));
+        assert!(matches!(
+            report.status,
+            CapabilityStatus::Unsupported { .. }
+        ));
+        assert_eq!(report.summary, unavailable.summary);
+        assert_eq!(
+            report.remediation.as_deref(),
+            Some(unavailable.remediation.as_str())
+        );
     }
 
     #[test]

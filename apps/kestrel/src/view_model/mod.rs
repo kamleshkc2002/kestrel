@@ -63,6 +63,7 @@ mod speed_test;
 mod updates;
 mod url_cleanup;
 mod whats_new;
+mod window_switcher;
 
 #[cfg(test)]
 mod test_support;
@@ -150,6 +151,8 @@ pub use updates::{
 };
 pub use url_cleanup::UrlCleanupViewModel;
 pub use whats_new::{WhatsNewSection, WhatsNewViewModel};
+pub(crate) use window_switcher::WindowSwitcherPresentation;
+pub use window_switcher::{WindowSwitcherEntryViewModel, WindowSwitcherViewModel};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApplicationViewModel {
@@ -188,6 +191,7 @@ pub struct ApplicationViewModel {
     pub whats_new: WhatsNewViewModel,
     pub updates: UpdatesViewModel,
     pub desktop_entry: DesktopEntryViewModel,
+    pub window_switcher: WindowSwitcherViewModel,
 }
 
 /// Logging settings and the log folder for the Settings page.
@@ -299,6 +303,7 @@ impl ApplicationViewModel {
             whats_new: WhatsNewViewModel::default(),
             updates: UpdatesViewModel::default(),
             desktop_entry: DesktopEntryViewModel::default(),
+            window_switcher: WindowSwitcherViewModel::default(),
         }
     }
 

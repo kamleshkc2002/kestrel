@@ -10,7 +10,10 @@ use super::{command_bar::color_swatch, widgets::plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
 use gtk::{Orientation, accessible::Property, gdk, glib};
-use kestrel::{ApplicationCommand, CommandBarCommand, CommandBarViewModel, FocusTarget};
+use kestrel::{
+    ApplicationCommand, CommandBarCommand, CommandBarViewModel, FocusTarget, SwitcherDirection,
+    WindowHandle, WindowSwitcherCommand, WindowSwitcherViewModel,
+};
 use kestrel_services::command_bar::{
     ConfirmKey, ConfirmationInput, ConfirmationOutcome, ConfirmationState, DestructiveAction,
 };
@@ -19,6 +22,7 @@ use crate::layer_shell::{self, SurfacePlacement};
 
 const COMMAND_BAR_WIDTH: i32 = 640;
 const QUICK_PANEL_WIDTH: i32 = 440;
+const WINDOW_SWITCHER_WIDTH: i32 = 520;
 const MAX_RESULTS_HEIGHT: i32 = 360;
 const COMMAND_BAR_HINT: &str = "Up and Down select · Return runs (destructive actions ask first) · Shift+Return pastes a clipboard entry · Escape closes";
 const CONFIRMATION_HINT: &str =
@@ -44,6 +48,8 @@ pub struct FloatingSurface {
     result_ids: Rc<RefCell<Vec<String>>>,
     /// Destructive requirements in the same row order as `result_ids`.
     result_destructive: Rc<RefCell<Vec<Option<DestructiveAction>>>>,
+    /// Window handles in row order for the window switcher.
+    switcher_handles: Rc<RefCell<Vec<WindowHandle>>>,
     /// Confirmations and key-repeat tracking for the command bar.
     bar: Option<Rc<BarUi>>,
     /// The query the status line describes, so ticks keep a run outcome.
@@ -81,6 +87,7 @@ impl FloatingSurface {
             results,
             result_ids,
             result_destructive,
+            switcher_handles: Rc::new(RefCell::new(Vec::new())),
             bar: None,
             query: RefCell::new(String::new()),
             unavailable: gate.map(str::to_owned),
@@ -329,9 +336,142 @@ impl FloatingSurface {
             results,
             result_ids: Rc::new(RefCell::new(Vec::new())),
             result_destructive: Rc::new(RefCell::new(Vec::new())),
+            switcher_handles: Rc::new(RefCell::new(Vec::new())),
             bar: None,
             query: RefCell::new(String::new()),
             unavailable: None,
+        }
+    }
+
+    /// Opens the floating window switcher list.
+    pub fn window_switcher(
+        application: &adw::Application,
+        parent: Option<&gtk::Window>,
+        startup_id: Option<&str>,
+        commands: &Sender<ApplicationCommand>,
+        model: &WindowSwitcherViewModel,
+        gate: Option<&str>,
+    ) -> Self {
+        let window = surface_window(
+            application,
+            parent,
+            "Kestrel window switcher",
+            "kestrel-window-switcher",
+            WINDOW_SWITCHER_WIDTH,
+        );
+        window.update_property(&[Property::Label("Kestrel window switcher")]);
+        let root = surface_root(&window);
+        let status = status_label(gate.unwrap_or(&model.status));
+        status.update_property(&[Property::Label("Window switcher status")]);
+        root.prepend(&status);
+        let results = results_list(&root);
+        let switcher_handles = Rc::new(RefCell::new(Vec::new()));
+
+        let sender = commands.clone();
+        let handles = Rc::clone(&switcher_handles);
+        results.connect_row_activated(move |_, row| {
+            let Ok(index) = usize::try_from(row.index()) else {
+                return;
+            };
+            let Some(handle) = handles.borrow().get(index).copied() else {
+                return;
+            };
+            let _ = sender.try_send(ApplicationCommand::WindowSwitcher(
+                WindowSwitcherCommand::Commit {
+                    handle: Some(handle),
+                },
+            ));
+        });
+
+        let gated = gate.is_some();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let key_sender = commands.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+            if key == gdk::Key::Escape {
+                let _ = key_sender.try_send(ApplicationCommand::WindowSwitcher(
+                    WindowSwitcherCommand::Cancel,
+                ));
+                return glib::Propagation::Stop;
+            }
+            if gated {
+                return glib::Propagation::Proceed;
+            }
+            let command = match key {
+                gdk::Key::Tab if shift => WindowSwitcherCommand::Move(SwitcherDirection::Backward),
+                gdk::Key::Tab => WindowSwitcherCommand::Move(SwitcherDirection::Forward),
+                gdk::Key::ISO_Left_Tab => WindowSwitcherCommand::Move(SwitcherDirection::Backward),
+                gdk::Key::Down => WindowSwitcherCommand::Move(SwitcherDirection::Forward),
+                gdk::Key::Up => WindowSwitcherCommand::Move(SwitcherDirection::Backward),
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    WindowSwitcherCommand::Commit { handle: None }
+                }
+                _ => return glib::Propagation::Proceed,
+            };
+            let _ = key_sender.try_send(ApplicationCommand::WindowSwitcher(command));
+            glib::Propagation::Stop
+        });
+        window.add_controller(keys);
+
+        let surface = Self {
+            kind: FocusTarget::WindowSwitcher,
+            window,
+            status,
+            results,
+            result_ids: Rc::new(RefCell::new(Vec::new())),
+            result_destructive: Rc::new(RefCell::new(Vec::new())),
+            switcher_handles,
+            bar: None,
+            query: RefCell::new(String::new()),
+            unavailable: gate.map(str::to_owned),
+        };
+        surface.window.set_child(Some(&root));
+        surface.set_window_switcher(model, gate);
+        present(&surface.window, startup_id);
+        surface
+    }
+
+    /// Replaces the switcher rows and selection from a fresh snapshot.
+    pub fn set_window_switcher(&self, model: &WindowSwitcherViewModel, gate: Option<&str>) {
+        if self.kind != FocusTarget::WindowSwitcher {
+            return;
+        }
+        if let Some(gate) = gate.or(self.unavailable.as_deref()) {
+            self.status.set_text(gate);
+            self.results.set_visible(false);
+            return;
+        }
+        while let Some(child) = self.results.first_child() {
+            self.results.remove(&child);
+        }
+        let mut handles = self.switcher_handles.borrow_mut();
+        handles.clear();
+        let mut selected_row = None;
+        for entry in &model.entries {
+            let row = plain_row()
+                .title(&entry.app_label)
+                .subtitle(&entry.detail)
+                .subtitle_lines(1)
+                .build();
+            row.set_activatable(true);
+            row.update_property(&[Property::Label(&entry.accessible_label)]);
+            self.results.append(&row);
+            handles.push(entry.handle);
+            if Some(entry.handle) == model.selected {
+                selected_row = Some(row);
+            }
+        }
+        drop(handles);
+        self.status.set_text(&model.status);
+        self.results.set_visible(!model.entries.is_empty());
+        if let Some(row) = selected_row {
+            self.results.select_row(Some(&row));
+            if self.window.is_active() {
+                row.grab_focus();
+            } else {
+                GtkWindowExt::set_focus(&self.window, Some(&row));
+            }
         }
     }
 
@@ -393,6 +533,11 @@ impl FloatingSurface {
         if let Some(first) = self.results.row_at_index(0) {
             self.results.select_row(Some(&first));
         }
+    }
+
+    /// Whether this floating surface is displaying an unavailability gate.
+    pub fn is_gated(&self) -> bool {
+        self.unavailable.is_some()
     }
 
     /// Shows the outcome of the last run, success or typed error.

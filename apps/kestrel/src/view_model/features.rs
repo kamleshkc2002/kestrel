@@ -626,7 +626,8 @@ impl FeatureHubSection {
             | crate::STATUS_NOTIFIER_ID
             | crate::OVERLAY_ID
             | GLOBAL_SHORTCUTS_FEATURE_ID
-            | crate::runtime::COMMAND_BAR_ID => Some(Self::App),
+            | crate::runtime::COMMAND_BAR_ID
+            | crate::runtime::WINDOW_SWITCHER_ID => Some(Self::App),
             SYSTEM_MONITOR_FEATURE_ID
             | PROCESSES_FEATURE_ID
             | LISTENERS_FEATURE_ID

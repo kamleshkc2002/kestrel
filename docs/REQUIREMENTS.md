@@ -116,7 +116,7 @@ Difficulty legend: ✅ straightforward · 🟡 moderate/partial · 🔶 hard or 
 | Command bar (Kestrel actions) | ✅ | Kestrel command registry; optional app/file/window sources | Vicinae, `rofi`, `ulauncher` for general launching |
 | Fan control | 🔶 | `/sys/class/hwmon`, `thinkfan`, `nbfc`; hardware-specific | `thinkfan`, `nbfc` |
 | Window snapping / layout | 🟡/🔶 | Easy on X11 (EWMH); **restricted by design on Wayland** | WM built-ins, GNOME "Tactile" |
-| App switcher + window previews | ➖ | Not planned: launcher and shell territory | Vicinae, KRunner, GNOME Overview, `rofi` window mode |
+| Window switcher | 🟡/🔶 | Optional capability-reported floating switcher over existing window providers: COSMIC toplevel management, wlroots foreign-toplevel management, generic Wayland foreign-toplevel list (listing only), and X11 EWMH; GNOME exposes no window list | Compositor window switchers |
 | Dock previews | ➖ | Not planned: no Dock on Linux, and taskbars belong to the shell | KDE/GNOME overview |
 | Updates, cleanup, uninstall, Homebrew handoff | ➖ | Not planned: package managers and software centres own this | GNOME Software, KDE Discover |
 | Radial menu | ➖ | Not planned: duplicates launchers | Vicinae, KRunner |
@@ -528,8 +528,9 @@ board together.
 
 - **Windows:** window layout and edge snapping, maximize-without-fullscreen,
   move/restore across displays, quit-on-last-window, and quit/close
-  protection. App and window switching, Dock previews, and Dock clicks are left
-  to launchers and desktop shells.
+  protection. An optional, capability-reported window switcher is listed in the
+  feasibility table; Dock previews and Dock clicks are left to launchers and
+  desktop shells.
 - **Mouse and keyboard:** vertical/horizontal scroll inversion, smooth scrolling,
   pointer-acceleration policy, focus-follows-mouse, back/forward navigation,
   arbitrary extra-button shortcuts and gestures, middle click, click and key
@@ -674,9 +675,11 @@ second explicit opt-in; memory-only history remains the default.
 - Localization expansion and accessibility review across all shipped surfaces.
 
 ### 11.7 Explicitly out of scope or translated for Linux
-- Shipping a Kestrel-owned Dock, app switcher, radial menu, or taskbar
-  integration, or replacing the desktop shell. Launchers and shells own
-  general launching and window switching; Kestrel exposes its actions to them.
+- Shipping a Kestrel-owned Dock, taskbar integration, radial menu, or shell
+  replacement. Launchers and shells own general launching; Kestrel exposes its
+  actions to them. An optional, capability-reported window switcher over the
+  existing toplevel providers and X11 EWMH is carved out in the feasibility
+  table; it does not replace the desktop switcher or shell.
 - File-manager automation beyond documented interfaces, and disk-image
   installation. Linux file actions use documented file-manager interfaces, and
   installation delegates to explicit package, Flatpak, Snap, AppImage or

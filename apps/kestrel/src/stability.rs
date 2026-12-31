@@ -43,6 +43,7 @@ mod tests {
         "storage.eject",
         "system.monitor",
         "system.processes",
+        "windows.switcher",
     ];
 
     /// `kestrel --command` IDs released to users. Append new IDs.
@@ -101,6 +102,7 @@ mod tests {
         "toggle.session.lock",
         "toggle.storage.eject",
         "window.show",
+        "windows.switcher",
     ];
 
     /// Configuration key paths released to users. Append new keys.

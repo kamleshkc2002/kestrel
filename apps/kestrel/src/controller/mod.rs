@@ -28,6 +28,7 @@ pub(crate) mod speed_test;
 pub(crate) mod tick;
 pub(crate) mod updates;
 pub(crate) mod url_cleanup;
+pub(crate) mod window_switcher;
 
 #[cfg(test)]
 mod tests;
@@ -463,6 +464,7 @@ fn inline_command_operation(action: CommandLineAction) -> Option<ControllerOpera
         CommandLineAction::ShowWindow
         | CommandLineAction::OpenCommandBar
         | CommandLineAction::OpenQuickPanel
+        | CommandLineAction::OpenWindowSwitcher
         | CommandLineAction::QuickPaste
         | CommandLineAction::ScratchpadOpen
         | CommandLineAction::ShelfOpen
@@ -1134,6 +1136,10 @@ impl ApplicationController {
             self.toggle_shelf_float(application);
             return;
         }
+        if target == FocusTarget::WindowSwitcher {
+            self.open_window_switcher(application);
+            return;
+        }
         if matches!(target, FocusTarget::CommandBar | FocusTarget::QuickPanel) {
             self.open_floating(application, target);
             return;
@@ -1376,8 +1382,16 @@ impl ApplicationController {
     /// Renders a result; operation state stays with `finish_refresh`.
     fn apply_refresh_result(&self, result: RefreshResult, targeted: TargetedPanel) {
         // The floating surfaces work without the main window.
+        let mut close_switcher = false;
         if let Some(surface) = self.floating.borrow().as_ref() {
             match &result {
+                Ok((view_model, _message)) if surface.kind == FocusTarget::WindowSwitcher => {
+                    if view_model.window_switcher.open {
+                        surface.set_window_switcher(&view_model.window_switcher, None);
+                    } else if !surface.is_gated() {
+                        close_switcher = true;
+                    }
+                }
                 Ok((view_model, message)) => {
                     surface.set_command_bar(&view_model.command_bar);
                     if !message.is_empty() {
@@ -1386,6 +1400,9 @@ impl ApplicationController {
                 }
                 Err(message) => surface.show_outcome(message),
             }
+        }
+        if close_switcher {
+            self.close_floating();
         }
         // Polling, the overlay, and the colour scheme follow every result,
         // including those from the tray or command bar with no window open.
@@ -1924,6 +1941,9 @@ pub(crate) fn dispatch_commands(
                 }
                 ApplicationCommand::QuickPanel(command) => {
                     quick_panel::dispatch(&controller, command);
+                }
+                ApplicationCommand::WindowSwitcher(command) => {
+                    window_switcher::dispatch(&controller, command);
                 }
                 ApplicationCommand::Shelf(command) => {
                     shelf::dispatch(&controller, &application, command);
