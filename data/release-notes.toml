@@ -6,6 +6,10 @@
 
 [[change]]
 feature = "windows.switcher"
+text = "The window switcher orders open windows most recently focused first, can show one entry per application or every open window, and can include or leave out minimized and fullscreen windows."
+
+[[change]]
+feature = "windows.switcher"
 text = "Window switcher opens a floating list of open windows from `kestrel --command windows.switcher`, switches with Tab, the arrow keys, Return, or a click, and reports where the desktop can only list windows."
 
 [[change]]

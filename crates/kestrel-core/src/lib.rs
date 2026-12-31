@@ -28,6 +28,8 @@ pub use shelf::{
     detect_shelf_content, format_size, shelf_content_fits, shelf_evict_index, shelf_expire,
     shelf_find_duplicate, shelf_place,
 };
+mod window_switcher;
+pub use window_switcher::{SwitcherMode, WindowSwitcherSettings};
 
 /// Debug builds run as a separate application: their own bus name, settings,
 /// and data, so development never touches an installed release.
@@ -558,6 +560,8 @@ pub struct ApplicationConfiguration {
     pub overlay: OverlayConfiguration,
     #[serde(default)]
     pub shelf: ShelfConfiguration,
+    #[serde(default)]
+    pub window_switcher: WindowSwitcherSettings,
 }
 
 impl Default for ApplicationConfiguration {
@@ -585,6 +589,7 @@ impl Default for ApplicationConfiguration {
             logging: LoggingConfiguration::default(),
             overlay: OverlayConfiguration::default(),
             shelf: ShelfConfiguration::default(),
+            window_switcher: WindowSwitcherSettings::default(),
         }
     }
 }

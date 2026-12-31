@@ -22,6 +22,7 @@ use super::{
     updates::parse_updates,
     url_cleanup::parse_url_cleanup,
     warning,
+    window_switcher::parse_window_switcher,
 };
 
 /// Feature ID of the retired Battery alerts quick toggle.
@@ -52,6 +53,7 @@ pub(super) fn parse_current(
     parse_shelf(&mut loaded, document.get("shelf"));
     parse_logging(&mut loaded, document.get("logging"));
     parse_overlay(&mut loaded, document.get("overlay"));
+    parse_window_switcher(&mut loaded, document.get("window_switcher"));
     retire_battery_alerts_toggle(&mut loaded);
     Ok(loaded)
 }

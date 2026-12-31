@@ -107,6 +107,15 @@ and `max_age_hours` (0–720; default 0, never). The switches on the Shelf page
 write `keep_across_restarts` and `add_screenshots`; the bounds are edited here.
 See [Shelf](features.md#shelf--filesshelf).
 
+`[window_switcher]` holds the window switcher's listing mode and filters:
+`mode` is `applications` (the default; one entry per application using its
+most recently used window) or `all_windows` (one entry per open window),
+`include_minimized` (default `true`), and `include_fullscreen` (default
+`true`). Entries are ordered most recently focused first. Where a window
+provider cannot report a window's workspace or display, the workspace and
+display filters are unavailable with the reason shown. See
+[Window switcher](features.md#window-switcher--windowsswitcher).
+
 - **First launch:** when no configuration file exists yet, setup offers a preset
   and explains what each feature it turns on uses and keeps; anything you
   switch off there is left off. Closing setup early turns nothing on and it

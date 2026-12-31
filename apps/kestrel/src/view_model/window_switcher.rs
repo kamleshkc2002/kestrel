@@ -21,10 +21,13 @@ pub struct WindowSwitcherEntryViewModel {
     pub handle: WindowHandle,
     pub app_label: String,
     pub title: String,
-    /// The window title with visible active and minimized markers.
+    /// The window title with visible count, active, minimized, and fullscreen markers.
     pub detail: String,
     pub active: bool,
     pub minimized: bool,
+    pub fullscreen: bool,
+    /// How many open windows the application entry represents, at least one.
+    pub window_count: usize,
     /// Screen-reader label naming the application and window.
     pub accessible_label: String,
 }
@@ -99,6 +102,10 @@ fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryView
     };
     let mut detail = title.clone();
     let mut accessible = format!("{app_label}: {title}");
+    if entry.window_count > 1 {
+        detail.push_str(&format!(" · {} windows", entry.window_count));
+        accessible.push_str(&format!(", {} windows", entry.window_count));
+    }
     if entry.active {
         detail.push_str(" · Active");
         accessible.push_str(", active");
@@ -107,6 +114,10 @@ fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryView
         detail.push_str(" · Minimized");
         accessible.push_str(", minimized");
     }
+    if entry.fullscreen {
+        detail.push_str(" · Fullscreen");
+        accessible.push_str(", fullscreen");
+    }
     WindowSwitcherEntryViewModel {
         handle: entry.handle,
         app_label,
@@ -114,6 +125,8 @@ fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryView
         detail,
         active: entry.active,
         minimized: entry.minimized,
+        fullscreen: entry.fullscreen,
+        window_count: entry.window_count,
         accessible_label: accessible,
     }
 }
@@ -135,6 +148,8 @@ mod tests {
             app_id: app_id.map(str::to_owned),
             active,
             minimized: false,
+            fullscreen: false,
+            window_count: 1,
         }
     }
 
@@ -149,6 +164,7 @@ mod tests {
             selected: Some(WindowHandle(1)),
             can_activate: true,
             status: None,
+            ..Default::default()
         };
         let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
             snapshot: &snapshot,
@@ -177,6 +193,7 @@ mod tests {
             selected: Some(WindowHandle(1)),
             can_activate: false,
             status: None,
+            ..Default::default()
         };
         let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
             snapshot: &snapshot,
@@ -208,5 +225,36 @@ mod tests {
             running: false,
         });
         assert!(stopped.status.contains("not running"));
+    }
+
+    #[test]
+    fn grouped_windows_and_fullscreen_minimized_states_show_text_badges() {
+        let mut grouped = entry(1, "Design Notes", Some("editor"), true);
+        grouped.window_count = 3;
+        grouped.minimized = true;
+        grouped.fullscreen = true;
+        let snapshot = WindowSwitcherSnapshot {
+            open: true,
+            entries: vec![grouped],
+            selected: Some(WindowHandle(1)),
+            can_activate: true,
+            status: None,
+            ..Default::default()
+        };
+        let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
+            snapshot: &snapshot,
+            running: true,
+        });
+        let row = &model.entries[0];
+        assert_eq!(
+            row.detail,
+            "Design Notes · 3 windows · Active · Minimized · Fullscreen"
+        );
+        assert_eq!(
+            row.accessible_label,
+            "editor: Design Notes, 3 windows, active, minimized, fullscreen"
+        );
+        assert_eq!(row.window_count, 3);
+        assert!(row.minimized && row.fullscreen);
     }
 }

@@ -553,6 +553,7 @@ impl ApplicationRuntime {
         let Ok(windows) = provider.windows() else {
             return;
         };
+        self.record_window_focus(&windows);
         if let Some(front) = windows
             .iter()
             .find(|window| window.active && !is_kestrel_window(window.app_id.as_deref()))
@@ -571,6 +572,7 @@ impl ApplicationRuntime {
             Err(error) => {
                 // The connection is not reused; a capability refresh reconnects.
                 self.window_provider = None;
+                self.window_switcher.reset_provider_sequence();
                 self.window_provider_unavailable =
                     Some(kestrel_platform::windows::WindowProviderUnavailable {
                         summary: format!("The window list stopped responding: {error}"),
@@ -579,6 +581,7 @@ impl ApplicationRuntime {
                 return Vec::new();
             }
         };
+        self.record_window_focus(&snapshot);
         let mut items = Vec::new();
         for window in snapshot {
             if is_kestrel_window(window.app_id.as_deref()) {
@@ -775,6 +778,7 @@ impl ApplicationRuntime {
             .as_mut()
             .and_then(|provider| provider.windows().ok())
             .unwrap_or_default();
+        self.record_window_focus(&snapshot);
         let mut external = Vec::with_capacity(snapshot.len());
         for window in snapshot {
             if is_kestrel_window(window.app_id.as_deref()) {

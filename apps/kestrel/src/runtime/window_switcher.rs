@@ -4,7 +4,10 @@
 //! command bar's window results. Titles stay in memory and are never logged.
 
 use super::*;
-use kestrel_services::window_switcher::{SwitcherCommit, SwitcherDirection};
+use kestrel_platform::windows::WindowBackend;
+use kestrel_services::window_switcher::{
+    SwitcherAvailability, SwitcherCommit, SwitcherDirection, SwitcherMode, SwitcherOptions,
+};
 
 /// What a commit did, so the controller knows whether to close the surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +44,13 @@ impl ApplicationRuntime {
     }
 
     /// Opens the switcher from the current window list, or refreshes an open
-    /// one while keeping a valid selection.
+    /// one while keeping a valid selection, using the configured default mode.
     pub fn open_window_switcher(&mut self) -> Result<(), String> {
+        self.open_window_switcher_in(None)
+    }
+
+    /// Opens the switcher in `mode`, or the configured default when `None`.
+    pub fn open_window_switcher_in(&mut self, mode: Option<SwitcherMode>) -> Result<(), String> {
         if !self.window_switcher_running() {
             self.window_switcher.cancel();
             return Err(
@@ -67,6 +75,7 @@ impl ApplicationRuntime {
             Err(error) => {
                 // The connection is not reused; a capability refresh reconnects.
                 self.window_provider = None;
+                self.window_switcher.reset_provider_sequence();
                 let unavailable = WindowProviderUnavailable {
                     summary: format!("The window list stopped responding: {error}"),
                     remediation: "Refresh capabilities to reconnect.".to_owned(),
@@ -76,24 +85,54 @@ impl ApplicationRuntime {
                 return Err(unavailable.to_string());
             }
         };
-        let entries = windows
+        self.record_window_focus(&windows);
+        let settings = self.window_switcher_settings;
+        let options = SwitcherOptions {
+            mode: mode.unwrap_or(settings.mode),
+            include_minimized: settings.include_minimized,
+            include_fullscreen: settings.include_fullscreen,
+        };
+        let external = windows
             .into_iter()
             .filter(|window| !is_kestrel_window(window.app_id.as_deref()))
-            .map(WindowSwitcherEntry::from)
             .collect::<Vec<_>>();
-        let can_activate = backend.can_activate();
-        self.window_switcher.open(entries, can_activate);
+        let availability = SwitcherAvailability {
+            can_activate: backend.can_activate(),
+            can_restore_minimized: backend.can_restore_minimized(),
+            workspace_filter_unavailable: filter_unavailable_reason(
+                backend,
+                backend.supports_workspace_filter(),
+                "which workspace a window is on",
+            ),
+            display_filter_unavailable: filter_unavailable_reason(
+                backend,
+                backend.supports_display_filter(),
+                "which display holds a window",
+            ),
+        };
+        let can_activate = availability.can_activate;
+        self.window_switcher.open(&external, options, availability);
         if !can_activate {
             self.window_switcher
                 .set_status(Some(format!("{} cannot activate windows", backend.label())));
         }
         log::debug!(
             target: "windows.switcher",
-            "opened with {} windows (activation {})",
+            "opened with {} entries in {:?} mode (activation {})",
             self.window_switcher.snapshot().entries.len(),
+            options.mode,
             if can_activate { "supported" } else { "unsupported" }
         );
         Ok(())
+    }
+
+    /// Remembers newly reported provider focus sequences for ordering lists.
+    pub(super) fn record_window_focus(&mut self, windows: &[WindowInfo]) {
+        self.window_switcher.observe_focus(
+            windows
+                .iter()
+                .filter(|window| !is_kestrel_window(window.app_id.as_deref())),
+        );
     }
 
     /// Moves the switcher selection; returns whether it changed.
@@ -127,7 +166,6 @@ impl ApplicationRuntime {
             .as_ref()
             .map(|provider| provider.backend());
         let entries = self.window_switcher.snapshot().entries;
-        let can_activate = self.window_switcher.snapshot().can_activate;
         match self.window_switcher.commit() {
             SwitcherCommit::None => {
                 self.window_switcher
@@ -142,12 +180,17 @@ impl ApplicationRuntime {
             }
             SwitcherCommit::Activate(handle) => {
                 let label = backend.map_or("This compositor", |backend| backend.label());
+                let app_id = entries
+                    .iter()
+                    .find(|entry| entry.handle == handle)
+                    .and_then(|entry| entry.app_id.clone());
                 let result = self
                     .window_provider
                     .as_mut()
                     .map(|provider| provider.activate(handle));
                 match result {
                     Some(Ok(())) => {
+                        self.window_switcher.record_focus(handle, app_id.as_deref());
                         log::debug!(target: "windows.switcher", "activated the selected window");
                         Ok(WindowSwitcherCommitOutcome::Activated)
                     }
@@ -162,14 +205,12 @@ impl ApplicationRuntime {
                             target: "windows.switcher",
                             "could not activate the selected window"
                         );
-                        self.window_switcher.open(entries, can_activate);
-                        self.window_switcher.select(handle);
+                        self.window_switcher.restore_entries(entries, Some(handle));
                         self.window_switcher.set_status(Some(message));
                         Ok(WindowSwitcherCommitOutcome::Failed)
                     }
                     None => {
-                        self.window_switcher.open(entries, can_activate);
-                        self.window_switcher.select(handle);
+                        self.window_switcher.restore_entries(entries, Some(handle));
                         self.window_switcher
                             .set_status(Some("window provider is unavailable".to_owned()));
                         Ok(WindowSwitcherCommitOutcome::Failed)
@@ -188,6 +229,14 @@ impl ApplicationRuntime {
     }
 }
 
+fn filter_unavailable_reason(
+    backend: WindowBackend,
+    supported: bool,
+    what: &str,
+) -> Option<String> {
+    (!supported).then(|| format!("{} does not report {what}", backend.label()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -203,10 +252,13 @@ mod tests {
     use crate::runtime::probes::window_switcher_capability;
     use crate::runtime::{WINDOW_SWITCHER_ID, WindowAccess};
 
+    type RecordedHandles = Arc<Mutex<Vec<WindowHandle>>>;
+
     struct FakeProvider {
         backend: WindowBackend,
         windows: Arc<Vec<WindowInfo>>,
-        activated: Arc<Mutex<Vec<WindowHandle>>>,
+        activated: RecordedHandles,
+        restored: RecordedHandles,
     }
 
     impl WindowProvider for FakeProvider {
@@ -231,6 +283,16 @@ mod tests {
                 .lock()
                 .expect("fake activation list")
                 .push(window);
+            if self
+                .windows
+                .iter()
+                .any(|candidate| candidate.handle == window && candidate.minimized)
+            {
+                self.restored
+                    .lock()
+                    .expect("fake restore list")
+                    .push(window);
+            }
             Ok(())
         }
 
@@ -246,9 +308,11 @@ mod tests {
         WindowInfo {
             handle: WindowHandle(handle),
             title: title.to_owned(),
-            app_id: Some("app".to_owned()),
+            app_id: Some(format!("app{handle}")),
             active,
             minimized: false,
+            fullscreen: false,
+            focus_sequence: None,
         }
     }
 
@@ -264,11 +328,22 @@ mod tests {
         configuration: &ApplicationConfiguration,
         backend: WindowBackend,
         windows: Vec<WindowInfo>,
-    ) -> (ApplicationRuntime, Arc<Mutex<Vec<WindowHandle>>>) {
+    ) -> (ApplicationRuntime, RecordedHandles) {
+        let (runtime, activated, _) = runtime_with_provider_parts(configuration, backend, windows);
+        (runtime, activated)
+    }
+
+    fn runtime_with_provider_parts(
+        configuration: &ApplicationConfiguration,
+        backend: WindowBackend,
+        windows: Vec<WindowInfo>,
+    ) -> (ApplicationRuntime, RecordedHandles, RecordedHandles) {
         let activated = Arc::new(Mutex::new(Vec::new()));
+        let restored = Arc::new(Mutex::new(Vec::new()));
         let windows = Arc::new(windows);
         let discovery_windows = Arc::clone(&windows);
         let discovery_activated = Arc::clone(&activated);
+        let discovery_restored = Arc::clone(&restored);
         let access = WindowAccess {
             probe: Arc::new(move || window_switcher_capability(Ok(backend))),
             discover: Arc::new(move || {
@@ -276,6 +351,7 @@ mod tests {
                     backend,
                     windows: Arc::clone(&discovery_windows),
                     activated: Arc::clone(&discovery_activated),
+                    restored: Arc::clone(&discovery_restored),
                 }) as Box<dyn WindowProvider>)
             }),
         };
@@ -283,6 +359,7 @@ mod tests {
             ApplicationRuntime::new_with_window_access_for_tests(configuration, access)
                 .expect("runtime builds"),
             activated,
+            restored,
         )
     }
 
@@ -461,6 +538,27 @@ mod tests {
         let snapshot = runtime.window_switcher_snapshot();
         assert_eq!(snapshot.entries.len(), 2);
         assert!(!snapshot.can_activate);
+        assert!(!snapshot.can_restore_minimized);
+        assert!(
+            snapshot
+                .workspace_filter_unavailable
+                .as_deref()
+                .is_some_and(|reason| {
+                    reason.contains("ext foreign toplevel list") && reason.contains("workspace")
+                }),
+            "{:?}",
+            snapshot.workspace_filter_unavailable
+        );
+        assert!(
+            snapshot
+                .display_filter_unavailable
+                .as_deref()
+                .is_some_and(|reason| {
+                    reason.contains("ext foreign toplevel list") && reason.contains("display")
+                }),
+            "{:?}",
+            snapshot.display_filter_unavailable
+        );
         assert!(snapshot.selected.is_some());
 
         let outcome = runtime
@@ -574,5 +672,141 @@ mod tests {
             runtime.window_switcher_snapshot().entries.is_empty(),
             "a failed open keeps no stale window list"
         );
+    }
+
+    #[test]
+    fn applications_and_all_windows_modes_share_recency_ordering() {
+        let configuration = enabled_configuration();
+        let windows = [
+            window(1, "Editor", true),
+            window(2, "Settings", false),
+            window(3, "Todo", false),
+        ];
+        let mut editor = windows[1].clone();
+        editor.app_id = Some("app1".to_owned());
+        let mut notes = windows[2].clone();
+        notes.app_id = Some("notes".to_owned());
+        let (mut runtime, _) = runtime_with_provider(
+            &configuration,
+            WindowBackend::WlrForeignToplevel,
+            vec![windows[0].clone(), editor, notes],
+        );
+        runtime.start();
+
+        runtime
+            .open_window_switcher()
+            .expect("opens in configured mode");
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(snapshot.mode, SwitcherMode::Applications);
+        assert_eq!(snapshot.entries.len(), 2, "one entry per application");
+        assert_eq!(snapshot.entries[0].handle, WindowHandle(1));
+        assert_eq!(
+            snapshot.entries[0].window_count, 2,
+            "the applications entry counts its open windows"
+        );
+        assert_eq!(snapshot.entries[1].handle, WindowHandle(3));
+
+        runtime
+            .open_window_switcher_in(Some(SwitcherMode::AllWindows))
+            .expect("opens in all-windows mode");
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(snapshot.mode, SwitcherMode::AllWindows);
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| entry.handle.0)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(snapshot.entries.iter().all(|entry| entry.window_count == 1));
+
+        let mut configured = configuration.clone();
+        configured.window_switcher.mode = SwitcherMode::AllWindows;
+        runtime
+            .apply_configuration(&configured)
+            .expect("applies configuration");
+        runtime
+            .open_window_switcher()
+            .expect("uses the configured default mode");
+        assert_eq!(
+            runtime.window_switcher_snapshot().mode,
+            SwitcherMode::AllWindows
+        );
+        assert_eq!(runtime.window_switcher_snapshot().entries.len(), 3);
+
+        runtime
+            .open_window_switcher_in(Some(SwitcherMode::Applications))
+            .expect("the command override wins");
+        assert_eq!(
+            runtime.window_switcher_snapshot().mode,
+            SwitcherMode::Applications
+        );
+        assert_eq!(runtime.window_switcher_snapshot().entries.len(), 2);
+    }
+
+    #[test]
+    fn minimized_windows_are_marked_restored_and_filtered_by_option() {
+        let configuration = enabled_configuration();
+        let mut minimized = window(2, "Hidden", false);
+        minimized.minimized = true;
+        let mut fullscreen = window(3, "Game", false);
+        fullscreen.fullscreen = true;
+        let windows = vec![window(1, "Main", true), minimized, fullscreen];
+        let (mut runtime, _, restored) =
+            runtime_with_provider_parts(&configuration, WindowBackend::WlrForeignToplevel, windows);
+        runtime.start();
+        runtime
+            .open_window_switcher_in(Some(SwitcherMode::AllWindows))
+            .expect("opens");
+        let snapshot = runtime.window_switcher_snapshot();
+        let hidden = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.handle == WindowHandle(2))
+            .expect("minimized window stays listed");
+        assert!(hidden.minimized);
+        let game = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.handle == WindowHandle(3))
+            .expect("fullscreen window stays listed");
+        assert!(game.fullscreen);
+        assert_eq!(game.title, "Game");
+        assert!(snapshot.workspace_filter_unavailable.is_some());
+        assert!(snapshot.display_filter_unavailable.is_some());
+        assert!(snapshot.can_restore_minimized);
+
+        let outcome = runtime
+            .commit_window_switcher(Some(WindowHandle(2)))
+            .expect("commit succeeds");
+        assert_eq!(outcome, WindowSwitcherCommitOutcome::Activated);
+        assert_eq!(
+            restored.lock().expect("restore list").as_slice(),
+            [WindowHandle(2)],
+            "choosing a minimized window restores it before raising"
+        );
+
+        let mut filtered = configuration.clone();
+        filtered.window_switcher.mode = SwitcherMode::AllWindows;
+        filtered.window_switcher.include_minimized = false;
+        filtered.window_switcher.include_fullscreen = false;
+        runtime
+            .apply_configuration(&filtered)
+            .expect("applies configuration");
+        runtime.open_window_switcher().expect("opens");
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| entry.handle.0)
+                .collect::<Vec<_>>(),
+            [1],
+            "excluded minimized and fullscreen windows are omitted"
+        );
+        assert_eq!(snapshot.options.mode, SwitcherMode::AllWindows);
+        assert!(!snapshot.options.include_minimized);
+        assert!(!snapshot.options.include_fullscreen);
     }
 }

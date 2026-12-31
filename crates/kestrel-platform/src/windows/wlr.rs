@@ -21,6 +21,7 @@ const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROTOCOL_STATE_BYTES: usize = 4;
 const ACTIVE_STATE: u32 = 2;
 const MINIMIZED_STATE: u32 = 1;
+const FULLSCREEN_STATE: u32 = 3;
 
 struct Entry {
     proxy: Option<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1>,
@@ -29,6 +30,8 @@ struct Entry {
     app_id: Option<String>,
     active: bool,
     minimized: bool,
+    fullscreen: bool,
+    focus_sequence: Option<u64>,
     closed: bool,
 }
 
@@ -37,6 +40,7 @@ struct Data {
     seat: Option<wl_seat::WlSeat>,
     entries: Vec<Entry>,
     next: u64,
+    next_focus_sequence: u64,
     app_id_only: bool,
 }
 
@@ -47,6 +51,7 @@ impl Default for Data {
             seat: None,
             entries: Vec::new(),
             next: 1,
+            next_focus_sequence: 0,
             app_id_only: false,
         }
     }
@@ -180,6 +185,8 @@ fn snapshot(data: &Data) -> Vec<WindowInfo> {
             app_id: entry.app_id.clone(),
             active: entry.active,
             minimized: entry.minimized,
+            fullscreen: entry.fullscreen,
+            focus_sequence: entry.focus_sequence,
         })
         .collect()
 }
@@ -195,6 +202,27 @@ fn active_app_id(data: &Data) -> Option<String> {
         .iter()
         .find(|entry| !entry.closed && entry.active)
         .and_then(|entry| entry.app_id.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToplevelRequest {
+    Unminimize,
+    Activate,
+    Minimize,
+}
+
+/// The requests for activating or minimizing a window. Restoring a minimized
+/// window unminimizes it before activating it.
+fn toplevel_requests(activate: bool, minimized: bool) -> Vec<ToplevelRequest> {
+    if activate {
+        if minimized {
+            vec![ToplevelRequest::Unminimize, ToplevelRequest::Activate]
+        } else {
+            vec![ToplevelRequest::Activate]
+        }
+    } else {
+        vec![ToplevelRequest::Minimize]
+    }
 }
 
 fn request_action(data: &Data, handle: WindowHandle, activate: bool) -> Result<(), WindowError> {
@@ -213,13 +241,37 @@ fn request_action(data: &Data, handle: WindowHandle, activate: bool) -> Result<(
         .proxy
         .as_ref()
         .expect("live foreign toplevel entries have proxies");
-    if activate {
-        proxy.activate(seat);
-    } else {
-        proxy.set_minimized();
+    for request in toplevel_requests(activate, entry.minimized) {
+        match request {
+            ToplevelRequest::Unminimize => proxy.unset_minimized(),
+            ToplevelRequest::Activate => proxy.activate(seat),
+            ToplevelRequest::Minimize => proxy.set_minimized(),
+        }
     }
     proxy.version();
     Ok(())
+}
+
+/// Applies a wlroots toplevel state event and advances focus on activation.
+fn apply_state(entry: &mut Entry, state: &[u8], next_focus_sequence: &mut u64) {
+    let was_active = entry.active;
+    entry.active = false;
+    entry.minimized = false;
+    entry.fullscreen = false;
+    for state_value in state
+        .as_chunks::<MAX_PROTOCOL_STATE_BYTES>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_ne_bytes(*bytes))
+    {
+        entry.active |= state_value == ACTIVE_STATE;
+        entry.minimized |= state_value == MINIMIZED_STATE;
+        entry.fullscreen |= state_value == FULLSCREEN_STATE;
+    }
+    if entry.active && !was_active {
+        *next_focus_sequence = next_focus_sequence.saturating_add(1);
+        entry.focus_sequence = Some(*next_focus_sequence);
+    }
 }
 
 /// Confirms the compositor applied a minimize request.
@@ -368,33 +420,31 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
                 app_id: None,
                 active: false,
                 minimized: false,
+                fullscreen: false,
+                focus_sequence: None,
                 closed: false,
             });
             data.entries.len() - 1
         });
         let app_id_only = data.app_id_only;
-        let entry = &mut data.entries[entry_index];
         match event {
             zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
-                store_title(entry, app_id_only, &title)
+                store_title(&mut data.entries[entry_index], app_id_only, &title)
             }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
-                entry.app_id = Some(bounded_text(&app_id))
+                data.entries[entry_index].app_id = Some(bounded_text(&app_id))
             }
-            zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
-                entry.active = false;
-                entry.minimized = false;
-                for state_value in state
-                    .as_chunks::<MAX_PROTOCOL_STATE_BYTES>()
-                    .0
-                    .iter()
-                    .map(|bytes| u32::from_ne_bytes(*bytes))
-                {
-                    entry.active |= state_value == ACTIVE_STATE;
-                    entry.minimized |= state_value == MINIMIZED_STATE;
-                }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: states } => {
+                let Data {
+                    entries,
+                    next_focus_sequence,
+                    ..
+                } = data;
+                apply_state(&mut entries[entry_index], &states, next_focus_sequence);
             }
-            zwlr_foreign_toplevel_handle_v1::Event::Closed => entry.closed = true,
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                data.entries[entry_index].closed = true
+            }
             _ => {}
         }
     }
@@ -412,8 +462,17 @@ mod tests {
             app_id: None,
             active: false,
             minimized,
+            fullscreen: false,
+            focus_sequence: None,
             closed,
         }
+    }
+
+    fn states(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
     }
 
     #[test]
@@ -431,6 +490,7 @@ mod tests {
             seat: None,
             entries: vec![inactive, active, closed],
             next: 4,
+            next_focus_sequence: 0,
             app_id_only: false,
         };
         assert_eq!(active_app_id(&data), Some("org.example.Active".to_owned()));
@@ -476,5 +536,67 @@ mod tests {
             minimize_outcome(None).unwrap_err().kind,
             WindowErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn state_events_parse_fullscreen_and_advance_focus_on_activation() {
+        let mut entry = test_entry(false, false);
+        let mut next = 0;
+        apply_state(
+            &mut entry,
+            &states(&[FULLSCREEN_STATE, ACTIVE_STATE]),
+            &mut next,
+        );
+        assert!(entry.active && entry.fullscreen && !entry.minimized);
+        assert_eq!(entry.focus_sequence, Some(1));
+
+        apply_state(&mut entry, &states(&[ACTIVE_STATE]), &mut next);
+        assert_eq!(
+            entry.focus_sequence,
+            Some(1),
+            "same active state does not advance"
+        );
+
+        apply_state(&mut entry, &states(&[MINIMIZED_STATE]), &mut next);
+        assert!(!entry.active && entry.minimized && !entry.fullscreen);
+        assert_eq!(
+            entry.focus_sequence,
+            Some(1),
+            "losing focus keeps the last sequence"
+        );
+
+        apply_state(&mut entry, &states(&[ACTIVE_STATE]), &mut next);
+        assert_eq!(
+            entry.focus_sequence,
+            Some(2),
+            "returning to active advances"
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_fullscreen_and_focus_sequence() {
+        let mut entry = test_entry(false, false);
+        entry.title = "Game".to_owned();
+        entry.fullscreen = true;
+        entry.focus_sequence = Some(4);
+        let data = Data {
+            entries: vec![entry],
+            next_focus_sequence: 4,
+            ..Data::default()
+        };
+        let snapshot = snapshot(&data);
+        assert_eq!(snapshot.len(), 1);
+        assert!(snapshot[0].fullscreen);
+        assert_eq!(snapshot[0].focus_sequence, Some(4));
+    }
+
+    #[test]
+    fn activating_a_minimized_window_unminimizes_before_activating() {
+        assert_eq!(
+            toplevel_requests(true, true),
+            [ToplevelRequest::Unminimize, ToplevelRequest::Activate]
+        );
+        assert_eq!(toplevel_requests(true, false), [ToplevelRequest::Activate]);
+        assert_eq!(toplevel_requests(false, true), [ToplevelRequest::Minimize]);
     }
 }
