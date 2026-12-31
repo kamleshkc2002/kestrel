@@ -2413,6 +2413,57 @@ mod tests {
                 "a stopped snippet feature contributes no runnable results"
             );
         }
+
+        let unordered = CommandIndex::new(
+            vec![
+                CommandItem::new(
+                    "snippet:Aardvark",
+                    CommandSource::Snippet,
+                    "Aardvark",
+                    "Snippet",
+                    CommandAction::InsertText("earlier alphabetically".to_string()),
+                )
+                .with_trigger(Some(";addr2".to_owned())),
+                CommandItem::new(
+                    "snippet:Zulu",
+                    CommandSource::Snippet,
+                    "Zulu",
+                    "Snippet",
+                    CommandAction::InsertText("exact trigger".to_string()),
+                )
+                .with_trigger(Some(";addr".to_owned())),
+            ],
+            &[],
+        );
+        let matched = unordered.search(SearchInput {
+            query: " ;ADDR ",
+            max_results: 10,
+            providers: EnabledProviders {
+                snippets: true,
+                ..EnabledProviders::default()
+            },
+            applications: &[],
+            files: &[],
+            windows: &[],
+            clipboard: &[],
+            features: &[],
+            now: Some(&NOW),
+            ranking: &ranking,
+            configured_scripts: &[],
+        });
+        assert_eq!(
+            matched.first().map(|result| result.item.id.as_str()),
+            Some("snippet:Zulu"),
+            "an exact trigger keeps leading smaller alphabetical names"
+        );
+        assert_eq!(
+            matched
+                .iter()
+                .filter(|result| result.item.source == CommandSource::Snippet)
+                .count(),
+            2,
+            "both the exact trigger and the prefix match are offered"
+        );
     }
 
     #[test]

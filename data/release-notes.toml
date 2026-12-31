@@ -5,5 +5,9 @@
 # (or "kestrel" for app-wide changes) and `text` is one plain sentence.
 
 [[change]]
+feature = "snippets.text"
+text = "The snippet library on the Notes page now lists saved snippets alphabetically by name."
+
+[[change]]
 feature = "app.status-notifier"
 text = "The first click on the tray icon now raises the window on desktops that send its activation token late."
