@@ -90,7 +90,11 @@ pub enum WindowSwitcherCommitOutcome {
     Unsupported,
     /// The provider rejected the activation or nothing was selected.
     Failed,
+    /// A background refresh holds the provider; the switcher stays open.
+    Busy,
 }
+
+const REFRESHING_STATUS: &str = "The window list is still refreshing; try again in a moment.";
 
 impl ApplicationRuntime {
     pub fn window_switcher_running(&self) -> bool {
@@ -399,12 +403,28 @@ impl ApplicationRuntime {
         handle: Option<WindowHandle>,
     ) -> Result<WindowSwitcherCommitOutcome, String> {
         if !self.window_switcher_running() {
-            self.window_switcher.cancel();
+            self.cancel_window_switcher();
             return Err(
                 "the window switcher is not running; enable windows.switcher in the Feature Hub"
                     .to_owned(),
             );
         }
+        // A background refresh holds the provider slot during its blocking
+        // windows() call. Never wait on it from the GTK thread: check with a
+        // non-blocking try_lock before mutating selection or session state.
+        let mut provider = if self.window_switcher.is_open() {
+            match self.window_provider.try_lock() {
+                Ok(slot) => Some(slot),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.window_switcher
+                        .set_status(Some(REFRESHING_STATUS.to_owned()));
+                    return Ok(WindowSwitcherCommitOutcome::Busy);
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            }
+        } else {
+            None
+        };
         if let Some(handle) = handle {
             self.window_switcher.select(handle);
         }
@@ -428,12 +448,12 @@ impl ApplicationRuntime {
                     .iter()
                     .find(|entry| entry.handle == handle)
                     .and_then(|entry| entry.app_id.clone());
-                let result = {
-                    let mut slot = self
-                        .window_provider
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    slot.as_mut().map(|provider| provider.activate(handle))
+                let result = match provider.as_mut() {
+                    Some(slot) => {
+                        let slot: &mut Option<Box<dyn WindowProvider>> = &mut *slot;
+                        slot.as_mut().map(|provider| provider.activate(handle))
+                    }
+                    None => None,
                 };
                 match result {
                     Some(Ok(())) => {
@@ -549,6 +569,7 @@ mod tests {
 
     struct ProviderControl {
         windows: Mutex<Vec<WindowInfo>>,
+        activated: Mutex<Vec<WindowHandle>>,
         fail: AtomicBool,
         block_next: AtomicBool,
         entered: (Mutex<bool>, Condvar),
@@ -559,11 +580,16 @@ mod tests {
         fn new(windows: Vec<WindowInfo>) -> Self {
             Self {
                 windows: Mutex::new(windows),
+                activated: Mutex::new(Vec::new()),
                 fail: AtomicBool::new(false),
                 block_next: AtomicBool::new(false),
                 entered: (Mutex::new(false), Condvar::new()),
                 release: (Mutex::new(false), Condvar::new()),
             }
+        }
+
+        fn activated(&self) -> Vec<WindowHandle> {
+            self.activated.lock().expect("activation list").clone()
         }
 
         fn arm_block(&self) {
@@ -604,7 +630,6 @@ mod tests {
 
     struct ControlledProvider {
         control: Arc<ProviderControl>,
-        activated: RecordedHandles,
     }
 
     impl WindowProvider for ControlledProvider {
@@ -649,7 +674,11 @@ mod tests {
         }
 
         fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError> {
-            self.activated.lock().expect("activation list").push(window);
+            self.control
+                .activated
+                .lock()
+                .expect("activation list")
+                .push(window);
             Ok(())
         }
 
@@ -672,7 +701,6 @@ mod tests {
             discover: Arc::new(move || {
                 Ok(Box::new(ControlledProvider {
                     control: Arc::clone(&discovery_control),
-                    activated: Arc::new(Mutex::new(Vec::new())),
                 }) as Box<dyn WindowProvider>)
             }),
         };
@@ -1794,5 +1822,94 @@ mod tests {
         assert_eq!(snapshot.mode, SwitcherMode::AllWindows);
         assert_eq!(snapshot.entries.len(), 5);
         assert_eq!(runtime.last_known_windows_count(), 5);
+    }
+
+    #[test]
+    fn commit_while_refresh_is_in_flight_returns_busy_and_keeps_the_switcher_responsive() {
+        let configuration = enabled_configuration();
+        let (mut runtime, control) = runtime_with_controlled_provider(
+            &configuration,
+            vec![window(1, "Editor", true), window(2, "Browser", false)],
+        );
+        runtime.start();
+        preload_cache(&mut runtime, Some(SwitcherMode::AllWindows));
+
+        control.arm_block();
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let worker = thread::spawn(move || refresh.run());
+        control.wait_entered();
+
+        let (watch_tx, watch_rx) = std::sync::mpsc::channel();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let watchdog_control = Arc::clone(&control);
+        let watchdog_blocked = Arc::clone(&blocked);
+        let watchdog = thread::spawn(move || {
+            if watch_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                watchdog_blocked.store(true, Ordering::SeqCst);
+                watchdog_control.release();
+            }
+        });
+        let started = Instant::now();
+        let outcome = runtime
+            .commit_window_switcher(Some(WindowHandle(2)))
+            .expect("a busy commit reports a typed outcome");
+        let elapsed = started.elapsed();
+        let _ = watch_tx.send(());
+        watchdog.join().expect("watchdog joins");
+
+        assert!(
+            !blocked.load(Ordering::SeqCst),
+            "commit must not block on the provider lock"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "commit took {elapsed:?} while a refresh was in flight"
+        );
+        assert_eq!(outcome, WindowSwitcherCommitOutcome::Busy);
+        let snapshot = runtime.window_switcher_snapshot();
+        assert!(snapshot.open, "the switcher stays open while busy");
+        assert_eq!(
+            snapshot.selected,
+            Some(WindowHandle(1)),
+            "a click while busy does not mutate the selection"
+        );
+        assert!(
+            snapshot
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("still refreshing")),
+            "{:?}",
+            snapshot.status
+        );
+        assert!(control.activated().is_empty());
+
+        runtime.cancel_window_switcher();
+        let cancelled = runtime.window_switcher_snapshot();
+        assert!(!cancelled.open);
+        assert!(cancelled.entries.is_empty());
+
+        control.release();
+        let outcome = worker.join().expect("the refresh worker joins");
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(outcome),
+            WindowSwitcherRefreshApplied::Stale
+        );
+        assert!(
+            !runtime.window_switcher_snapshot().open,
+            "the discarded refresh never reopens the closed switcher"
+        );
+        assert!(
+            control.activated().is_empty(),
+            "nothing was activated after cancel"
+        );
+
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        drop(refresh);
+        let outcome = runtime
+            .commit_window_switcher(None)
+            .expect("a commit with no refresh in flight succeeds");
+        assert_eq!(outcome, WindowSwitcherCommitOutcome::Activated);
+        assert_eq!(control.activated(), vec![WindowHandle(1)]);
+        assert!(!runtime.window_switcher_snapshot().open);
     }
 }
