@@ -70,7 +70,8 @@ pub use kestrel_services::window_switcher::{
 pub use runtime::{
     ApplicationRuntime, ApplicationWindowDecision, CleanLinkOutcome, FeaturePreset,
     HostCapabilities, OVERLAY_ID, SCRATCHPAD_ID, SnippetSaveError, WindowSwitcherCommitOutcome,
-    run_process_action,
+    WindowSwitcherOpen, WindowSwitcherRefresh, WindowSwitcherRefreshApplied,
+    WindowSwitcherRefreshOutcome, run_process_action,
 };
 pub use snippets::{load_snippets, save_snippets, snippet_path};
 pub use status_notifier::{
@@ -135,6 +136,8 @@ pub enum WindowSwitcherSetting {
     IncludeMinimized(bool),
     /// Whether fullscreen windows stay listed.
     IncludeFullscreen(bool),
+    /// Whether the switcher skips its animations.
+    ReduceMotion(bool),
 }
 
 /// Command-bar provider switch.

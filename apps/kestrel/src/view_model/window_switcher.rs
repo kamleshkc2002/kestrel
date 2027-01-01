@@ -191,7 +191,13 @@ pub struct WindowSwitcherEntryViewModel {
     pub fullscreen: bool,
     /// How many open windows the application entry represents, at least one.
     pub window_count: usize,
-    /// Screen-reader label naming the application and window.
+    /// One-based position in the switcher list.
+    pub position: usize,
+    /// How many entries the switcher list currently holds.
+    pub total: usize,
+    /// Whether this entry is the current selection.
+    pub selected: bool,
+    /// Screen-reader label naming the application, window, state, and position.
     pub accessible_label: String,
 }
 
@@ -206,6 +212,8 @@ pub struct WindowSwitcherViewModel {
     pub status: String,
     /// The configured default mode and filters shown in Settings.
     pub settings: WindowSwitcherSettings,
+    /// Whether the switcher skips its highlight and scroll animations.
+    pub reduce_motion: bool,
     /// The active provider and what the switcher can do with it.
     pub capability: WindowSwitcherCapabilityViewModel,
     /// How to turn the feature on while it is off.
@@ -224,6 +232,7 @@ impl Default for WindowSwitcherViewModel {
                 "The window switcher is not running. Enable windows.switcher in the Feature Hub."
                     .to_owned(),
             settings: WindowSwitcherSettings::default(),
+            reduce_motion: false,
             capability: WindowSwitcherCapabilityViewModel::default(),
             turn_on: None,
         }
@@ -233,10 +242,19 @@ impl Default for WindowSwitcherViewModel {
 impl WindowSwitcherViewModel {
     pub(crate) fn from_presentation(presentation: WindowSwitcherPresentation<'_>) -> Self {
         let snapshot = presentation.snapshot;
+        let total = snapshot.entries.len();
         let entries = snapshot
             .entries
             .iter()
-            .map(window_switcher_entry)
+            .enumerate()
+            .map(|(index, entry)| {
+                window_switcher_entry(
+                    entry,
+                    index + 1,
+                    total,
+                    snapshot.selected == Some(entry.handle),
+                )
+            })
             .collect::<Vec<_>>();
         let status = if !presentation.running {
             "The window switcher is not running. Enable windows.switcher in the Feature Hub."
@@ -258,6 +276,7 @@ impl WindowSwitcherViewModel {
             can_activate: snapshot.can_activate,
             status,
             settings: presentation.settings,
+            reduce_motion: presentation.settings.reduce_motion,
             capability: WindowSwitcherCapabilityViewModel::from_provider(
                 presentation.backend,
                 presentation.unavailable.as_ref(),
@@ -268,7 +287,12 @@ impl WindowSwitcherViewModel {
     }
 }
 
-fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryViewModel {
+fn window_switcher_entry(
+    entry: &WindowSwitcherEntry,
+    position: usize,
+    total: usize,
+    selected: bool,
+) -> WindowSwitcherEntryViewModel {
     let app_label = entry
         .app_id
         .clone()
@@ -297,6 +321,10 @@ fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryView
         detail.push_str(" · Fullscreen");
         accessible.push_str(", fullscreen");
     }
+    if selected {
+        accessible.push_str(", selected");
+    }
+    accessible.push_str(&format!(", {position} of {total}"));
     WindowSwitcherEntryViewModel {
         handle: entry.handle,
         app_label,
@@ -306,6 +334,9 @@ fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryView
         minimized: entry.minimized,
         fullscreen: entry.fullscreen,
         window_count: entry.window_count,
+        position,
+        total,
+        selected,
         accessible_label: accessible,
     }
 }
@@ -366,14 +397,18 @@ mod tests {
         assert_eq!(model.entries[0].detail, "notes.txt · Active");
         assert_eq!(
             model.entries[0].accessible_label,
-            "kitty: notes.txt, active"
+            "kitty: notes.txt, active, selected, 1 of 2"
         );
         assert_eq!(model.entries[1].app_label, "Unknown app");
         assert_eq!(model.entries[1].title, "Untitled window");
         assert_eq!(
             model.entries[1].accessible_label,
-            "Unknown app: Untitled window"
+            "Unknown app: Untitled window, 2 of 2"
         );
+        assert_eq!((model.entries[0].position, model.entries[0].total), (1, 2));
+        assert_eq!((model.entries[1].position, model.entries[1].total), (2, 2));
+        assert!(model.entries[0].selected);
+        assert!(!model.entries[1].selected);
     }
 
     #[test]
@@ -428,10 +463,45 @@ mod tests {
         );
         assert_eq!(
             row.accessible_label,
-            "editor: Design Notes, 3 windows, active, minimized, fullscreen"
+            "editor: Design Notes, 3 windows, active, minimized, fullscreen, selected, 1 of 1"
         );
         assert_eq!(row.window_count, 3);
         assert!(row.minimized && row.fullscreen);
+        assert!(row.selected);
+    }
+
+    #[test]
+    fn entries_name_their_position_and_selection_state() {
+        let snapshot = WindowSwitcherSnapshot {
+            open: true,
+            entries: vec![
+                entry(1, "Design Notes", Some("org.example.Notes"), true),
+                entry(2, "Kestrel Docs", Some("org.example.Browser"), false),
+                entry(3, "Terminal", Some("org.example.Terminal"), false),
+                entry(4, "Chat", Some("org.example.Chat"), false),
+            ],
+            selected: Some(WindowHandle(1)),
+            can_activate: true,
+            status: None,
+            ..Default::default()
+        };
+        let model = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, true));
+        assert_eq!(
+            model.entries[0].accessible_label,
+            "org.example.Notes: Design Notes, active, selected, 1 of 4"
+        );
+        assert_eq!(
+            model.entries[1].accessible_label,
+            "org.example.Browser: Kestrel Docs, 2 of 4"
+        );
+        assert_eq!(
+            model
+                .entries
+                .iter()
+                .map(|entry| (entry.position, entry.total, entry.selected))
+                .collect::<Vec<_>>(),
+            [(1, 4, true), (2, 4, false), (3, 4, false), (4, 4, false)]
+        );
     }
 
     fn row<'a>(
@@ -548,10 +618,13 @@ mod tests {
             mode: SwitcherMode::AllWindows,
             include_minimized: false,
             include_fullscreen: false,
+            reduce_motion: true,
         };
         let model = WindowSwitcherViewModel::from_presentation(presentation);
         assert_eq!(model.settings.mode, SwitcherMode::AllWindows);
         assert!(!model.settings.include_minimized);
         assert!(!model.settings.include_fullscreen);
+        assert!(model.reduce_motion);
+        assert!(model.settings.reduce_motion);
     }
 }

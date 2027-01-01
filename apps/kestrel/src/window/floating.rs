@@ -4,12 +4,19 @@
 //! compositor offers one, otherwise a normal window. Closing it destroys the
 //! window, and the compositor or window manager refocuses the previous one.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use super::{command_bar::color_swatch, widgets::plain_row};
 use adw::prelude::*;
 use async_channel::Sender;
-use gtk::{Orientation, accessible::Property, gdk, glib};
+use gtk::{
+    AccessibleAnnouncementPriority, Orientation,
+    accessible::{Property, Relation},
+    gdk, glib,
+};
 use kestrel::{
     ApplicationCommand, CommandBarCommand, CommandBarViewModel, FocusTarget, SwitcherDirection,
     WindowHandle, WindowSwitcherCommand, WindowSwitcherViewModel,
@@ -44,18 +51,35 @@ pub struct FloatingSurface {
     pub window: gtk::Window,
     status: gtk::Label,
     results: gtk::ListBox,
+    /// The scroll container holding `results`, used to keep the selected row
+    /// visible when the window switcher is taller than its viewport.
+    scroll: gtk::ScrolledWindow,
     /// Result IDs in row order; empty for the quick panel and gated bar.
     result_ids: Rc<RefCell<Vec<String>>>,
     /// Destructive requirements in the same row order as `result_ids`.
     result_destructive: Rc<RefCell<Vec<Option<DestructiveAction>>>>,
     /// Window handles in row order for the window switcher.
     switcher_handles: Rc<RefCell<Vec<WindowHandle>>>,
+    /// What the switcher last announced, so unchanged states stay quiet.
+    switcher_announced: RefCell<Option<SwitcherAnnounced>>,
+    /// Cancels a pending scroll when the selection moves again.
+    switcher_scroll_generation: Rc<Cell<u64>>,
+    /// The running smooth-scroll animation, stopped when the selection moves.
+    switcher_scroll_animation: Rc<RefCell<Option<adw::TimedAnimation>>>,
     /// Confirmations and key-repeat tracking for the command bar.
     bar: Option<Rc<BarUi>>,
     /// The query the status line describes, so ticks keep a run outcome.
     query: RefCell<String>,
     /// Why the command bar cannot search, shown in place of the hint.
     unavailable: Option<String>,
+}
+
+/// The switcher state last sent to screen readers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitcherAnnounced {
+    selected: Option<WindowHandle>,
+    entries: usize,
+    status: String,
 }
 
 impl FloatingSurface {
@@ -77,7 +101,7 @@ impl FloatingSurface {
         );
         let root = surface_root(&window);
         let status = status_label(gate.unwrap_or(COMMAND_BAR_HINT));
-        let results = results_list(&root);
+        let (results, scroll) = results_list(&root);
         let result_ids = Rc::new(RefCell::new(Vec::new()));
         let result_destructive = Rc::new(RefCell::new(Vec::new()));
         let mut surface = Self {
@@ -85,9 +109,13 @@ impl FloatingSurface {
             window,
             status,
             results,
+            scroll,
             result_ids,
             result_destructive,
             switcher_handles: Rc::new(RefCell::new(Vec::new())),
+            switcher_announced: RefCell::new(None),
+            switcher_scroll_generation: Rc::new(Cell::new(0)),
+            switcher_scroll_animation: Rc::new(RefCell::new(None)),
             bar: None,
             query: RefCell::new(String::new()),
             unavailable: gate.map(str::to_owned),
@@ -293,7 +321,7 @@ impl FloatingSurface {
             "Return runs the selected tool · Escape closes"
         });
         root.append(&status);
-        let results = results_list(&root);
+        let (results, scroll) = results_list(&root);
         window.set_child(Some(&root));
 
         let mut commands_by_row = Vec::with_capacity(entries.len());
@@ -334,9 +362,13 @@ impl FloatingSurface {
             window,
             status,
             results,
+            scroll,
             result_ids: Rc::new(RefCell::new(Vec::new())),
             result_destructive: Rc::new(RefCell::new(Vec::new())),
             switcher_handles: Rc::new(RefCell::new(Vec::new())),
+            switcher_announced: RefCell::new(None),
+            switcher_scroll_generation: Rc::new(Cell::new(0)),
+            switcher_scroll_animation: Rc::new(RefCell::new(None)),
             bar: None,
             query: RefCell::new(String::new()),
             unavailable: None,
@@ -363,8 +395,10 @@ impl FloatingSurface {
         let root = surface_root(&window);
         let status = status_label(gate.unwrap_or(&model.status));
         status.update_property(&[Property::Label("Window switcher status")]);
+        status.set_focusable(true);
         root.prepend(&status);
-        let results = results_list(&root);
+        let (results, scroll) = results_list(&root);
+        results.update_property(&[Property::Label("Window switcher windows")]);
         let switcher_handles = Rc::new(RefCell::new(Vec::new()));
 
         let sender = commands.clone();
@@ -396,6 +430,9 @@ impl FloatingSurface {
                 return glib::Propagation::Stop;
             }
             if gated {
+                if matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+                    return glib::Propagation::Stop;
+                }
                 return glib::Propagation::Proceed;
             }
             let command = match key {
@@ -419,9 +456,13 @@ impl FloatingSurface {
             window,
             status,
             results,
+            scroll,
             result_ids: Rc::new(RefCell::new(Vec::new())),
             result_destructive: Rc::new(RefCell::new(Vec::new())),
             switcher_handles,
+            switcher_announced: RefCell::new(None),
+            switcher_scroll_generation: Rc::new(Cell::new(0)),
+            switcher_scroll_animation: Rc::new(RefCell::new(None)),
             bar: None,
             query: RefCell::new(String::new()),
             unavailable: gate.map(str::to_owned),
@@ -437,9 +478,21 @@ impl FloatingSurface {
         if self.kind != FocusTarget::WindowSwitcher {
             return;
         }
+        // Any pending scroll belongs to the previous selection.
+        if let Some(animation) = self.switcher_scroll_animation.borrow_mut().take() {
+            animation.pause();
+        }
+        let generation = self.switcher_scroll_generation.get().wrapping_add(1);
+        self.switcher_scroll_generation.set(generation);
         if let Some(gate) = gate.or(self.unavailable.as_deref()) {
             self.status.set_text(gate);
             self.results.set_visible(false);
+            if self.window.is_active() {
+                self.status.grab_focus();
+            } else {
+                GtkWindowExt::set_focus(&self.window, Some(&self.status));
+            }
+            self.announce_switcher_status(gate);
             return;
         }
         while let Some(child) = self.results.first_child() {
@@ -449,22 +502,25 @@ impl FloatingSurface {
         handles.clear();
         let mut selected_row = None;
         for entry in &model.entries {
-            let row = plain_row()
-                .title(&entry.app_label)
-                .subtitle(&entry.detail)
-                .subtitle_lines(1)
-                .build();
-            row.set_activatable(true);
-            row.update_property(&[Property::Label(&entry.accessible_label)]);
+            let row = switcher_row(entry);
             self.results.append(&row);
             handles.push(entry.handle);
-            if Some(entry.handle) == model.selected {
+            if entry.selected {
                 selected_row = Some(row);
             }
         }
         drop(handles);
         self.status.set_text(&model.status);
         self.results.set_visible(!model.entries.is_empty());
+        let reduced_motion = model.reduce_motion
+            || gtk::Settings::default()
+                .is_some_and(|settings| !settings.is_gtk_enable_animations());
+        self.scroll.set_kinetic_scrolling(!reduced_motion);
+        if reduced_motion {
+            self.window.add_css_class("reduced-motion");
+        } else {
+            self.window.remove_css_class("reduced-motion");
+        }
         if let Some(row) = selected_row {
             self.results.select_row(Some(&row));
             if self.window.is_active() {
@@ -472,7 +528,122 @@ impl FloatingSurface {
             } else {
                 GtkWindowExt::set_focus(&self.window, Some(&row));
             }
+            self.scroll_switcher_row_into_view(&row, reduced_motion, generation);
+        } else if self.window.is_active() {
+            self.status.grab_focus();
+        } else {
+            GtkWindowExt::set_focus(&self.window, Some(&self.status));
         }
+        self.announce_switcher(model);
+    }
+
+    fn announce_switcher_status(&self, status: &str) {
+        let previous = self.switcher_announced.replace(Some(SwitcherAnnounced {
+            selected: None,
+            entries: 0,
+            status: status.to_owned(),
+        }));
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.status == status)
+        {
+            return;
+        }
+        self.window
+            .announce(status, AccessibleAnnouncementPriority::Medium);
+    }
+
+    fn announce_switcher(&self, model: &WindowSwitcherViewModel) {
+        let previous = self.switcher_announced.replace(Some(SwitcherAnnounced {
+            selected: model.selected,
+            entries: model.entries.len(),
+            status: model.status.clone(),
+        }));
+        let mut messages = Vec::new();
+        if let Some(entry) = model.entries.iter().find(|entry| entry.selected) {
+            if previous.as_ref().and_then(|previous| previous.selected) != Some(entry.handle) {
+                messages.push(entry.accessible_label.clone());
+            } else if previous
+                .as_ref()
+                .is_some_and(|previous| previous.entries != model.entries.len())
+            {
+                messages.push(format!("{} windows", model.entries.len()));
+            }
+        } else if model.entries.is_empty()
+            && previous
+                .as_ref()
+                .is_none_or(|previous| previous.entries != 0 || previous.status != model.status)
+        {
+            messages.push(model.status.clone());
+        }
+        let status_changed = match &previous {
+            Some(previous) => previous.status != model.status && !model.status.is_empty(),
+            None => !model.can_activate && !model.entries.is_empty(),
+        };
+        if status_changed && !messages.iter().any(|message| message == &model.status) {
+            messages.push(model.status.clone());
+        }
+        for message in messages {
+            self.window
+                .announce(&message, AccessibleAnnouncementPriority::Medium);
+        }
+    }
+
+    fn scroll_switcher_row_into_view(
+        &self,
+        row: &adw::ActionRow,
+        reduced_motion: bool,
+        generation: u64,
+    ) {
+        let scroll = self.scroll.downgrade();
+        let results = self.results.downgrade();
+        let row = row.downgrade();
+        let generation_cell = Rc::clone(&self.switcher_scroll_generation);
+        let animation_slot = Rc::clone(&self.switcher_scroll_animation);
+        glib::idle_add_local_once(move || {
+            if generation_cell.get() != generation {
+                return;
+            }
+            let (Some(scroll), Some(results), Some(row)) =
+                (scroll.upgrade(), results.upgrade(), row.upgrade())
+            else {
+                return;
+            };
+            let Some(bounds) = row.compute_bounds(&results) else {
+                return;
+            };
+            let adjustment = scroll.vadjustment();
+            if adjustment.page_size() <= 0.0 {
+                return;
+            }
+            let target = scroll_target_offset(
+                f64::from(bounds.y()),
+                f64::from(bounds.y() + bounds.height()),
+                adjustment.page_size(),
+                adjustment.value(),
+                adjustment.upper(),
+            );
+            if (target - adjustment.value()).abs() < 0.5 {
+                return;
+            }
+            if reduced_motion {
+                if let Some(animation) = animation_slot.borrow_mut().take() {
+                    animation.pause();
+                }
+                adjustment.set_value(target);
+                return;
+            }
+            let animation = adw::TimedAnimation::new(
+                &scroll,
+                adjustment.value(),
+                target,
+                150,
+                adw::PropertyAnimationTarget::new(&adjustment, "value"),
+            );
+            animation.set_easing(adw::Easing::EaseOutCubic);
+            animation.play();
+            animation_slot.replace(Some(animation));
+        });
     }
 
     /// Replaces the command-bar results; the first result is preselected.
@@ -603,7 +774,67 @@ fn status_label(text: &str) -> gtk::Label {
     status
 }
 
-fn results_list(root: &gtk::Box) -> gtk::ListBox {
+/// One switcher row with its accessible label, list position, and a visible
+/// non-color selection cue that stays aligned whether selected or not.
+fn switcher_row(entry: &kestrel::WindowSwitcherEntryViewModel) -> adw::ActionRow {
+    let row = plain_row()
+        .title(&entry.app_label)
+        .subtitle(&entry.detail)
+        .subtitle_lines(1)
+        .build();
+    row.set_title_lines(1);
+    row.set_hexpand(true);
+    row.set_activatable(true);
+    // AdwActionRow points LabelledBy/DescribedBy at its own title and
+    // subtitle labels, which shadows Property::Label on the row. Clear those
+    // relations so screen readers use the full accessible label (app, title,
+    // state, selection, and position) and keep only the list position.
+    let no_relations: &[&gtk::Accessible] = &[];
+    row.update_relation(&[
+        Relation::LabelledBy(no_relations),
+        Relation::DescribedBy(no_relations),
+        Relation::PosInSet(entry.position as i32),
+        Relation::SetSize(entry.total as i32),
+    ]);
+    row.update_property(&[Property::Label(&entry.accessible_label)]);
+    if entry.selected {
+        let indicator = gtk::Image::from_icon_name("pan-end-symbolic");
+        indicator.set_pixel_size(16);
+        indicator.set_valign(gtk::Align::Center);
+        indicator.update_property(&[Property::Label("Selected")]);
+        row.add_prefix(&indicator);
+        row.add_css_class("kestrel-switcher-selected");
+    } else {
+        let spacer = gtk::Box::new(Orientation::Horizontal, 0);
+        spacer.set_valign(gtk::Align::Center);
+        spacer.set_size_request(16, -1);
+        row.add_prefix(&spacer);
+    }
+    row
+}
+
+/// Computes the vertical scroll offset that brings the selected row into view
+/// without overshooting the top or bottom of the scrollable content.
+fn scroll_target_offset(
+    selected_top: f64,
+    selected_bottom: f64,
+    viewport_height: f64,
+    current_offset: f64,
+    content_height: f64,
+) -> f64 {
+    let max_offset = (content_height - viewport_height).max(0.0);
+    let current = current_offset.clamp(0.0, max_offset);
+    let target = if selected_bottom > current + viewport_height {
+        selected_bottom - viewport_height
+    } else if selected_top < current {
+        selected_top
+    } else {
+        current
+    };
+    target.clamp(0.0, max_offset)
+}
+
+fn results_list(root: &gtk::Box) -> (gtk::ListBox, gtk::ScrolledWindow) {
     let results = gtk::ListBox::new();
     results.set_selection_mode(gtk::SelectionMode::Single);
     results.add_css_class("boxed-list");
@@ -614,14 +845,7 @@ fn results_list(root: &gtk::Box) -> gtk::ListBox {
         .child(&results)
         .build();
     root.append(&scroll);
-    results
-}
-
-fn present(window: &gtk::Window, startup_id: Option<&str>) {
-    if let Some(startup_id) = startup_id {
-        window.set_startup_id(startup_id);
-    }
-    window.present();
+    (results, scroll)
 }
 
 /// Closes the surface on Escape; the bar's own controller handles the key
@@ -924,5 +1148,59 @@ fn run_result_paste(commands: &Sender<ApplicationCommand>, ids: &RefCell<Vec<Str
             return;
         }
         let _ = commands.try_send(ApplicationCommand::CommandBar(CommandBarCommand::Run(id)));
+    }
+}
+
+fn present(window: &gtk::Window, startup_id: Option<&str>) {
+    if let Some(startup_id) = startup_id {
+        window.set_startup_id(startup_id);
+    }
+    window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scroll_target_offset;
+
+    #[test]
+    fn scroll_target_keeps_the_selected_row_visible_on_forward_backward_and_wrap_moves() {
+        const VIEWPORT: f64 = 120.0;
+        const CONTENT: f64 = 400.0;
+        const MAX: f64 = CONTENT - VIEWPORT;
+
+        // Already visible at the top; moving within the viewport changes nothing.
+        assert_eq!(scroll_target_offset(0.0, 40.0, VIEWPORT, 0.0, CONTENT), 0.0);
+        assert_eq!(
+            scroll_target_offset(80.0, 120.0, VIEWPORT, 40.0, CONTENT),
+            40.0
+        );
+        // Forward past the bottom edge scrolls just enough.
+        assert_eq!(
+            scroll_target_offset(100.0, 140.0, VIEWPORT, 0.0, CONTENT),
+            20.0
+        );
+        assert_eq!(
+            scroll_target_offset(200.0, 240.0, VIEWPORT, 0.0, CONTENT),
+            120.0
+        );
+        // Backward above the top edge scrolls up just enough.
+        assert_eq!(
+            scroll_target_offset(40.0, 80.0, VIEWPORT, 200.0, CONTENT),
+            40.0
+        );
+        // The last row stops at the bottom bound without overshooting.
+        assert_eq!(
+            scroll_target_offset(360.0, 400.0, VIEWPORT, 0.0, CONTENT),
+            MAX
+        );
+        // Wrapping from the last row to the first scrolls back to the top.
+        assert_eq!(scroll_target_offset(0.0, 40.0, VIEWPORT, MAX, CONTENT), 0.0);
+        // Wrapping from the first row to the last scrolls to the bottom bound.
+        assert_eq!(
+            scroll_target_offset(360.0, 400.0, VIEWPORT, 0.0, CONTENT),
+            MAX
+        );
+        // Content shorter than the viewport never scrolls.
+        assert_eq!(scroll_target_offset(0.0, 40.0, 200.0, 10.0, 100.0), 0.0);
     }
 }

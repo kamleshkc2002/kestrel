@@ -110,8 +110,10 @@ See [Shelf](features.md#shelf--filesshelf).
 `[window_switcher]` holds the window switcher's listing mode and filters:
 `mode` is `applications` (the default; one entry per application using its
 most recently used window) or `all_windows` (one entry per open window),
-`include_minimized` (default `true`), and `include_fullscreen` (default
-`true`). Entries are ordered most recently focused first. Where a window
+`include_minimized` (default `true`), `include_fullscreen` (default `true`),
+and `reduce_motion` (default `false`; the **Reduce motion** switch on the
+Settings page, also skipping animations when the desktop disables them).
+Entries are ordered most recently focused first. Where a window
 provider cannot report a window's workspace or display, the workspace and
 display filters are unavailable with the reason shown. See
 [Window switcher](features.md#window-switcher--windowsswitcher).

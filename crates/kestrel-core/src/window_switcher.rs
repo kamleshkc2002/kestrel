@@ -24,6 +24,9 @@ pub struct WindowSwitcherSettings {
     /// Fullscreen windows stay listed unless this is off.
     #[serde(default = "default_true")]
     pub include_fullscreen: bool,
+    /// Skip highlight, scroll, and panel-resize animations in the switcher.
+    #[serde(default)]
+    pub reduce_motion: bool,
 }
 
 impl Default for WindowSwitcherSettings {
@@ -32,6 +35,7 @@ impl Default for WindowSwitcherSettings {
             mode: SwitcherMode::Applications,
             include_minimized: true,
             include_fullscreen: true,
+            reduce_motion: false,
         }
     }
 }
@@ -50,5 +54,6 @@ mod tests {
         assert_eq!(settings.mode, SwitcherMode::Applications);
         assert!(settings.include_minimized);
         assert!(settings.include_fullscreen);
+        assert!(!settings.reduce_motion);
     }
 }

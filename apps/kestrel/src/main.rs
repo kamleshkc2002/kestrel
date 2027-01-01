@@ -246,6 +246,7 @@ fn main() -> glib::ExitCode {
 
     let (refresh_results, refresh_receiver) = async_channel::unbounded();
     let (tick_results, tick_receiver) = async_channel::unbounded();
+    let (window_switcher_results, window_switcher_receiver) = async_channel::unbounded();
     let (update_results, update_receiver) = async_channel::unbounded();
     let (update_install_results, update_install_receiver) = async_channel::unbounded();
     let capture_notifier = Arc::new(DesktopNotifier::new());
@@ -259,6 +260,7 @@ fn main() -> glib::ExitCode {
             offer_setup,
             refresh_results,
             tick_results,
+            window_switcher_results,
             update_results,
             update_install_results,
             update_install_receiver: update_install_receiver.clone(),
@@ -277,6 +279,7 @@ fn main() -> glib::ExitCode {
     dispatch_commands(&application, &controller, command_receiver);
     dispatch_refresh_results(&controller, refresh_receiver);
     dispatch_tick_results(&controller, tick_receiver);
+    controller::window_switcher::dispatch_refresh_results(&controller, window_switcher_receiver);
     controller::updates::dispatch_results(&controller, update_receiver, update_install_receiver);
     schedule_tick(Rc::downgrade(&controller), TICK_INTERVAL);
     controller::updates::schedule_checks(&controller);

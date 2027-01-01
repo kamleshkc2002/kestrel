@@ -6,6 +6,14 @@
 
 [[change]]
 feature = "windows.switcher"
+text = "The window switcher now works with screen readers, announcing each entry's application, window title, state, selection, and position, marks the selected row with a leading arrow, and lets the Reduce motion setting or disabled desktop animations skip highlight and scroll animations."
+
+[[change]]
+feature = "windows.switcher"
+text = "The window switcher now keeps the selected row scrolled into view with many windows, opens instantly from the already-known window list with no polling while closed, and never writes window titles to logs, learned command history, diagnostics, or settings export."
+
+[[change]]
+feature = "windows.switcher"
 text = "The window switcher now offers `windows.switcher.all` for every open window, Shortcuts and tray entry points that never claim Alt+Tab or Super+Tab, and a Settings section with default mode, minimized and fullscreen switches, and a per-provider capability report."
 
 [[change]]

@@ -188,7 +188,8 @@ fn build_capture_row(
     });
     match thumbnail {
         Some(pixbuf) => {
-            let image = gtk::Image::from_pixbuf(Some(&pixbuf));
+            let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
+            let image = gtk::Image::from_paintable(Some(&texture));
             image.set_pixel_size(CAPTURE_THUMBNAIL_SIZE);
             image.set_valign(Align::Start);
             stacked_row_with_prefix(&entry.title, &entry.subtitle, &image, &actions)

@@ -72,6 +72,13 @@ pub(super) fn add_window_switcher_groups(
             WindowSwitcherSetting::IncludeFullscreen(switcher.settings.include_fullscreen),
             "window switcher include fullscreen windows game",
         ),
+        (
+            "Reduce motion",
+            "Skip highlight and scroll animations; the selected row jumps into place.",
+            switcher.settings.reduce_motion,
+            WindowSwitcherSetting::ReduceMotion(switcher.settings.reduce_motion),
+            "window switcher reduce motion animations",
+        ),
     ] {
         let row = adw::SwitchRow::builder()
             .title(title)
@@ -87,6 +94,9 @@ pub(super) fn add_window_switcher_groups(
                 }
                 WindowSwitcherSetting::IncludeFullscreen(_) => {
                     WindowSwitcherSetting::IncludeFullscreen(row.is_active())
+                }
+                WindowSwitcherSetting::ReduceMotion(_) => {
+                    WindowSwitcherSetting::ReduceMotion(row.is_active())
                 }
                 WindowSwitcherSetting::Mode(mode) => WindowSwitcherSetting::Mode(mode),
             };

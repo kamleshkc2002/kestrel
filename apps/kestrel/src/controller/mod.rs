@@ -52,7 +52,8 @@ use kestrel::{
     AppearancePreference, ApplicationCommand, ApplicationRuntime, ApplicationViewModel,
     ApplicationWindowDecision, CaptureId, ClipboardLifecycle, CloseAction, CommandBarCommand,
     ConfigurationWarning, FeaturesCommand, FocusTarget, MicrophoneCommand, SnippetDraft,
-    SnippetMatch, SnippetsCommand, StatusNotifierIntegration, UpdatesCommand, save,
+    SnippetMatch, SnippetsCommand, StatusNotifierIntegration, UpdatesCommand,
+    WindowSwitcherRefreshOutcome, save,
 };
 use kestrel_core::{ApplicationConfiguration, FeatureConfigurationSnapshot};
 use kestrel_platform::cancellation::CancellationToken;
@@ -656,6 +657,8 @@ pub(crate) struct ControllerContext {
     pub(crate) offer_setup: bool,
     pub(crate) refresh_results: Sender<RefreshResult>,
     pub(crate) tick_results: Sender<TickUpdate>,
+    /// Background window-switcher provider reads return to this thread.
+    pub(crate) window_switcher_results: Sender<WindowSwitcherRefreshOutcome>,
     pub(crate) update_results: Sender<UpdateCheckUpdate>,
     pub(crate) update_install_results: Sender<UpdateInstallUpdate>,
     pub(crate) update_install_receiver: Receiver<UpdateInstallUpdate>,
@@ -782,6 +785,7 @@ pub(crate) struct ApplicationController {
     activation_token: RefCell<Option<String>>,
     refresh_results: Sender<RefreshResult>,
     tick_results: Sender<TickUpdate>,
+    window_switcher_results: Sender<WindowSwitcherRefreshOutcome>,
     commands: Sender<ApplicationCommand>,
 }
 impl ApplicationController {
@@ -796,6 +800,7 @@ impl ApplicationController {
             offer_setup,
             refresh_results,
             tick_results,
+            window_switcher_results,
             update_results,
             update_install_results,
             update_install_receiver,
@@ -957,6 +962,7 @@ impl ApplicationController {
             activation_token: RefCell::new(None),
             refresh_results,
             tick_results,
+            window_switcher_results,
             commands,
         });
         *controller.self_ref.borrow_mut() = Rc::downgrade(&controller);
