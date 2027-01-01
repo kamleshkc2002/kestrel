@@ -267,7 +267,7 @@ fn render(state: &Rc<RefCell<OverlayState>>, commands: &Sender<ApplicationComman
                 let window = new_window();
                 if !state.styled {
                     let provider = gtk::CssProvider::new();
-                    provider.load_from_data(STYLE);
+                    provider.load_from_string(STYLE);
                     gtk::style_context_add_provider_for_display(
                         &gtk::prelude::WidgetExt::display(&window),
                         &provider,

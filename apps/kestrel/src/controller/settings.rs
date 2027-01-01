@@ -85,6 +85,14 @@ impl ControllerState {
                             "Fullscreen windows are left out of the window switcher".to_owned()
                         }
                     }
+                    WindowSwitcherSetting::ReduceMotion(reduce) => {
+                        candidate.window_switcher.reduce_motion = reduce;
+                        if reduce {
+                            "The window switcher now reduces motion".to_owned()
+                        } else {
+                            "The window switcher now animates highlights and scrolling".to_owned()
+                        }
+                    }
                 };
                 self.commit_configuration(candidate, config_path, message)
             }

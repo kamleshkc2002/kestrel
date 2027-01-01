@@ -79,8 +79,8 @@ use kestrel_platform::{
     system_monitor::{FEATURE_ID as SYSTEM_MONITOR_ID, ProcSysMonitor},
     upower::UPowerPowerSourceWatch,
     windows::{
-        WindowErrorKind, WindowHandle, WindowInfo, WindowProvider, WindowProviderUnavailable,
-        discover_window_provider, probe_window_backend,
+        WindowBackend, WindowError, WindowErrorKind, WindowHandle, WindowInfo, WindowProvider,
+        WindowProviderUnavailable, discover_window_provider, probe_window_backend,
     },
 };
 use kestrel_services::{
@@ -213,6 +213,41 @@ pub(super) struct WindowAccess {
         Arc<dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync>,
 }
 
+/// A window provider that always lists the same windows, so a test can drive
+/// window features without a desktop session.
+struct TestWindowProvider {
+    windows: Vec<WindowInfo>,
+}
+
+impl WindowProvider for TestWindowProvider {
+    fn backend(&self) -> WindowBackend {
+        WindowBackend::WlrForeignToplevel
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
+        Ok(self.windows.clone())
+    }
+
+    fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+        Ok(self
+            .windows
+            .iter()
+            .find(|window| window.active)
+            .and_then(|window| window.app_id.clone()))
+    }
+
+    fn activate(&mut self, _: WindowHandle) -> Result<(), WindowError> {
+        Ok(())
+    }
+
+    fn minimize(&mut self, _: WindowHandle) -> Result<(), WindowError> {
+        Err(WindowError {
+            kind: WindowErrorKind::Unsupported,
+            message: "minimizing is not supported by the test provider".to_owned(),
+        })
+    }
+}
+
 impl WindowAccess {
     fn platform() -> Self {
         let probe: Arc<dyn Fn() -> CapabilityReport + Send + Sync> =
@@ -282,6 +317,11 @@ pub struct ApplicationRuntime {
     window_provider_discovery:
         Arc<dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync>,
     last_external_active: Option<WindowHandle>,
+    /// Last window list the provider reported, kept in memory so opening the
+    /// switcher is instant. Titles here are never logged, exported, or
+    /// persisted, and the list is cleared when the switcher stops or the
+    /// provider drops.
+    last_known_windows: Vec<WindowInfo>,
     window_switcher: SwitcherSession,
     window_switcher_settings: kestrel_core::WindowSwitcherSettings,
     system_monitor: SystemMonitorService<ProcSysMonitor>,
@@ -774,6 +814,7 @@ impl ApplicationRuntime {
             window_provider_unavailable: None,
             window_provider_discovery,
             last_external_active: None,
+            last_known_windows: Vec::new(),
             window_switcher: SwitcherSession::new(),
             window_switcher_settings: configuration.window_switcher,
             system_monitor: SystemMonitorService::new(
@@ -822,6 +863,51 @@ impl ApplicationRuntime {
         runtime.configure_audio_preferences(&configuration.audio);
         runtime.refresh_desktop_entry();
         Ok(runtime)
+    }
+
+    /// Builds the runtime with a fixed window list instead of the desktop's
+    /// window provider, so a test can exercise window features without a
+    /// desktop session.
+    #[doc(hidden)]
+    pub fn new_with_test_windows_for_tests(
+        configuration: &ApplicationConfiguration,
+        windows: Vec<WindowInfo>,
+        update_state_path: Option<PathBuf>,
+    ) -> Result<Self, RegistryError> {
+        let host = HostCapabilities {
+            status_notifier: unavailable_capability(
+                "StatusNotifierItem registration was not attempted.",
+            ),
+            overlay: CapabilityReport::new(
+                OVERLAY_ID,
+                CapabilityStatus::Unsupported {
+                    reason: "overlay placement was not checked".to_owned(),
+                },
+                "No overlay surface was checked.",
+            ),
+        };
+        let probe = Arc::new(|| {
+            CapabilityReport::new(
+                WINDOW_SWITCHER_ID,
+                CapabilityStatus::Supported,
+                "The window backend can list and activate windows.",
+            )
+            .with_evidence(CapabilityEvidence::new(
+                "window_backend",
+                WindowBackend::WlrForeignToplevel.evidence_value(),
+            ))
+        });
+        let discover = Arc::new(move || {
+            Ok(Box::new(TestWindowProvider {
+                windows: windows.clone(),
+            }) as Box<dyn WindowProvider>)
+        });
+        Self::build(
+            configuration,
+            host,
+            update_state_path,
+            WindowAccess { probe, discover },
+        )
     }
 
     #[cfg(test)]
@@ -1121,6 +1207,17 @@ impl ApplicationRuntime {
                 };
                 line.push_str(&format!("\twindows={windows}"));
             }
+            if feature.id == WINDOW_SWITCHER_ID {
+                let provider = match &self.window_provider {
+                    Some(provider) => provider.backend().evidence_value(),
+                    None if self.window_provider_unavailable.is_some() => "unavailable",
+                    None => "inactive",
+                };
+                line.push_str(&format!(
+                    "\tprovider={provider}\tknown_windows={}",
+                    self.last_known_windows.len()
+                ));
+            }
             if feature.id == AUDIO_MIXER_ID {
                 line.push_str(&format!("\toutputs={}", audio.outputs.len()));
             }
@@ -1417,6 +1514,7 @@ impl ApplicationRuntime {
     fn reconcile_window_provider(&mut self) {
         if !self.window_switcher_running() {
             self.window_switcher.cancel();
+            self.last_known_windows.clear();
         }
         let needed = self.window_switcher_running()
             || (self.command_bar_running() && self.command_providers.windows);
@@ -1424,6 +1522,7 @@ impl ApplicationRuntime {
             self.window_provider = None;
             self.window_provider_unavailable = None;
             self.window_switcher.reset_provider_history();
+            self.last_known_windows.clear();
             return;
         }
         if self.window_provider.is_some() || self.window_provider_unavailable.is_some() {

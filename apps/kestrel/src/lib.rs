@@ -135,6 +135,8 @@ pub enum WindowSwitcherSetting {
     IncludeMinimized(bool),
     /// Whether fullscreen windows stay listed.
     IncludeFullscreen(bool),
+    /// Whether the switcher skips its animations.
+    ReduceMotion(bool),
 }
 
 /// Command-bar provider switch.

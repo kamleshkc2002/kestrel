@@ -205,18 +205,18 @@ mod styled {
                 return;
             };
             let Some(directory) = self.directory.as_deref() else {
-                provider.load_from_data("");
+                provider.load_from_string("");
                 return;
             };
             let stylesheet = user_stylesheet(directory);
             let Some(path) = stylesheet_file(&stylesheet, preference) else {
-                provider.load_from_data("");
+                provider.load_from_string("");
                 return;
             };
             match read_stylesheet(path) {
-                Ok(text) => provider.load_from_data(&text),
+                Ok(text) => provider.load_from_string(&text),
                 Err(error) => {
-                    provider.load_from_data("");
+                    provider.load_from_string("");
                     log::debug!("could not load the user style sheet: {error}");
                 }
             }

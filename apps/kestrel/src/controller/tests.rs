@@ -707,6 +707,7 @@ fn window_switcher_settings_persist_and_update_the_runtime() {
         WindowSwitcherSetting::Mode(SwitcherMode::AllWindows),
         WindowSwitcherSetting::IncludeMinimized(false),
         WindowSwitcherSetting::IncludeFullscreen(false),
+        WindowSwitcherSetting::ReduceMotion(true),
     ] {
         state
             .run_settings_operation(SettingsCommand::SetWindowSwitcher(setting), Some(&path))
@@ -716,6 +717,7 @@ fn window_switcher_settings_persist_and_update_the_runtime() {
         mode: SwitcherMode::AllWindows,
         include_minimized: false,
         include_fullscreen: false,
+        reduce_motion: true,
     };
     assert_eq!(
         state.runtime.window_switcher_view_model().settings,
@@ -750,6 +752,95 @@ fn window_switcher_settings_persist_and_update_the_runtime() {
             .mode,
         SwitcherMode::Applications
     );
+}
+
+#[test]
+fn the_closed_window_switcher_adds_no_tick_work_and_disabling_clears_its_cache() {
+    use kestrel_platform::windows::{WindowHandle, WindowInfo};
+
+    let mut configuration = ApplicationConfiguration::default();
+    configuration
+        .set_feature_enabled(kestrel_services::window_switcher::FEATURE_ID, true)
+        .expect("valid feature ID");
+    let windows = vec![WindowInfo {
+        handle: WindowHandle(1),
+        title: "Editor".to_owned(),
+        app_id: Some("org.example.Editor".to_owned()),
+        active: true,
+        minimized: false,
+        fullscreen: false,
+        focus_sequence: None,
+    }];
+    let mut runtime =
+        kestrel::ApplicationRuntime::new_with_test_windows_for_tests(&configuration, windows, None)
+            .expect("runtime builds");
+    runtime.start();
+    let (refresh_results, _refresh_receiver) = async_channel::unbounded();
+    let (controller, _tick_receiver) =
+        controller_with_runtime(runtime, &configuration, refresh_results);
+
+    let (disabled_refresh, _disabled_receiver) = async_channel::unbounded();
+    let (disabled_controller, _disabled_tick) =
+        controller_for(&ApplicationConfiguration::default(), disabled_refresh);
+    let disabled_idle = disabled_controller.request_tick();
+    assert_eq!(disabled_idle, super::tick::TICK_IDLE_INTERVAL);
+    assert_eq!(
+        controller.request_tick(),
+        disabled_idle,
+        "an enabled but closed window switcher schedules no faster tick than a disabled one"
+    );
+    assert!(
+        !controller.monitoring.get(),
+        "a closed window switcher spawns no polling worker"
+    );
+
+    {
+        let mut state = controller
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.runtime.open_window_switcher().expect("opens");
+        state.runtime.cancel_window_switcher();
+        let diagnostics = state.runtime.diagnostics_state();
+        assert!(
+            diagnostics
+                .lines()
+                .any(|line| line.contains("\twindows.switcher\t")
+                    && line.contains("\tprovider=wlr-foreign-toplevel")
+                    && line.contains("\tknown_windows=1")),
+            "opening remembers the window list while the feature runs: {diagnostics}"
+        );
+    }
+    assert_eq!(
+        controller.request_tick(),
+        super::tick::TICK_IDLE_INTERVAL,
+        "reopening and closing the switcher still schedules no polling"
+    );
+    assert!(!controller.monitoring.get());
+
+    let mut disabled = configuration.clone();
+    disabled
+        .set_feature_enabled(kestrel_services::window_switcher::FEATURE_ID, false)
+        .expect("valid feature ID");
+    {
+        let mut state = controller
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .runtime
+            .apply_configuration(&disabled)
+            .expect("configuration applies");
+        let diagnostics = state.runtime.diagnostics_state();
+        assert!(
+            diagnostics
+                .lines()
+                .any(|line| line.contains("\twindows.switcher\t")
+                    && line.contains("\tprovider=inactive")
+                    && line.contains("\tknown_windows=0")),
+            "disabling the switcher clears the cached window list and drops the provider: {diagnostics}"
+        );
+    }
 }
 
 #[test]

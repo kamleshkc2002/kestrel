@@ -86,13 +86,14 @@ impl ApplicationRuntime {
     pub fn open_window_switcher_in(&mut self, mode: Option<SwitcherMode>) -> Result<(), String> {
         if !self.window_switcher_running() {
             self.window_switcher.cancel();
+            self.last_known_windows.clear();
             return Err(
                 "the window switcher is not running; enable windows.switcher in the Feature Hub"
                     .to_owned(),
             );
         }
-        let (backend, windows) = match self.window_provider.as_mut() {
-            Some(provider) => (provider.backend(), provider.windows()),
+        let backend = match self.window_provider.as_ref() {
+            Some(provider) => provider.backend(),
             None => {
                 let reason = self
                     .window_provider_unavailable
@@ -103,32 +104,12 @@ impl ApplicationRuntime {
                 return Err(reason);
             }
         };
-        let windows = match windows {
-            Ok(windows) => windows,
-            Err(error) => {
-                // The connection is not reused; a capability refresh reconnects.
-                self.window_provider = None;
-                self.window_switcher.reset_provider_history();
-                let unavailable = WindowProviderUnavailable {
-                    summary: format!("The window list stopped responding: {error}"),
-                    remediation: "Refresh capabilities to reconnect.".to_owned(),
-                };
-                self.window_switcher.cancel();
-                self.window_provider_unavailable = Some(unavailable.clone());
-                return Err(unavailable.to_string());
-            }
-        };
-        self.record_window_focus(&windows);
         let settings = self.window_switcher_settings;
         let options = SwitcherOptions {
             mode: mode.unwrap_or(settings.mode),
             include_minimized: settings.include_minimized,
             include_fullscreen: settings.include_fullscreen,
         };
-        let external = windows
-            .into_iter()
-            .filter(|window| !is_kestrel_window(window.app_id.as_deref()))
-            .collect::<Vec<_>>();
         let availability = SwitcherAvailability {
             can_activate: backend.can_activate(),
             can_restore_minimized: backend.can_restore_minimized(),
@@ -144,6 +125,50 @@ impl ApplicationRuntime {
             ),
         };
         let can_activate = availability.can_activate;
+        let known = self.last_known_windows.clone();
+        // Show the already-known list before asking the provider again, so a
+        // slow or failing refresh never empties the switcher.
+        if !known.is_empty() {
+            let external = external_windows(&known);
+            self.window_switcher
+                .open(&external, options, availability.clone());
+        }
+        let windows = match self
+            .window_provider
+            .as_mut()
+            .map(|provider| provider.windows())
+        {
+            Some(Ok(windows)) => windows,
+            Some(Err(error)) => {
+                // The connection is not reused; a capability refresh reconnects.
+                self.window_provider = None;
+                self.last_known_windows.clear();
+                self.window_switcher.reset_provider_history();
+                let unavailable = WindowProviderUnavailable {
+                    summary: format!("The window list stopped responding: {error}"),
+                    remediation: "Refresh capabilities to reconnect.".to_owned(),
+                };
+                self.window_provider_unavailable = Some(unavailable.clone());
+                if !known.is_empty() {
+                    let message = unavailable.to_string();
+                    self.window_switcher.set_status(Some(message));
+                    log::warn!(
+                        target: "windows.switcher",
+                        "window list refresh failed; keeping the known list open"
+                    );
+                    return Ok(());
+                }
+                self.window_switcher.cancel();
+                return Err(unavailable.to_string());
+            }
+            None => {
+                self.window_switcher.cancel();
+                return Err("window provider is unavailable".to_owned());
+            }
+        };
+        self.last_known_windows = windows.clone();
+        self.record_window_focus(&windows);
+        let external = external_windows(&windows);
         self.window_switcher.open(&external, options, availability);
         if !can_activate {
             self.window_switcher
@@ -260,6 +285,26 @@ impl ApplicationRuntime {
         }
         self.window_switcher.cancel();
     }
+
+    /// Test-only: whether the shared window provider is currently held.
+    #[cfg(test)]
+    pub(crate) fn window_provider_active(&self) -> bool {
+        self.window_provider.is_some()
+    }
+
+    /// Test-only: how many windows the in-memory list holds.
+    #[cfg(test)]
+    pub(crate) fn last_known_windows_count(&self) -> usize {
+        self.last_known_windows.len()
+    }
+}
+
+fn external_windows(windows: &[WindowInfo]) -> Vec<WindowInfo> {
+    windows
+        .iter()
+        .filter(|window| !is_kestrel_window(window.app_id.as_deref()))
+        .cloned()
+        .collect()
 }
 
 fn filter_unavailable_reason(
@@ -272,7 +317,10 @@ fn filter_unavailable_reason(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use kestrel_core::{CapabilityReport, CapabilityStatus};
     use kestrel_platform::windows::{
@@ -292,6 +340,7 @@ mod tests {
         windows: Arc<Vec<WindowInfo>>,
         activated: RecordedHandles,
         restored: RecordedHandles,
+        fail_windows: Option<Arc<AtomicBool>>,
     }
 
     impl WindowProvider for FakeProvider {
@@ -300,6 +349,16 @@ mod tests {
         }
 
         fn windows(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
+            if self
+                .fail_windows
+                .as_ref()
+                .is_some_and(|fail| fail.load(Ordering::SeqCst))
+            {
+                return Err(WindowError {
+                    kind: WindowErrorKind::Disconnected,
+                    message: "the compositor connection closed".to_owned(),
+                });
+            }
             Ok(self.windows.as_ref().clone())
         }
 
@@ -366,6 +425,33 @@ mod tests {
         (runtime, activated)
     }
 
+    fn runtime_with_failable_provider(
+        configuration: &ApplicationConfiguration,
+        backend: WindowBackend,
+        windows: Vec<WindowInfo>,
+    ) -> (ApplicationRuntime, Arc<AtomicBool>) {
+        let fail = Arc::new(AtomicBool::new(false));
+        let fail_discovery = Arc::clone(&fail);
+        let windows = Arc::new(windows);
+        let access = WindowAccess {
+            probe: Arc::new(move || window_switcher_capability(Ok(backend))),
+            discover: Arc::new(move || {
+                Ok(Box::new(FakeProvider {
+                    backend,
+                    windows: Arc::clone(&windows),
+                    activated: Arc::new(Mutex::new(Vec::new())),
+                    restored: Arc::new(Mutex::new(Vec::new())),
+                    fail_windows: Some(Arc::clone(&fail_discovery)),
+                }) as Box<dyn WindowProvider>)
+            }),
+        };
+        (
+            ApplicationRuntime::new_with_window_access_for_tests(configuration, access)
+                .expect("runtime builds"),
+            fail,
+        )
+    }
+
     fn runtime_with_provider_parts(
         configuration: &ApplicationConfiguration,
         backend: WindowBackend,
@@ -385,6 +471,7 @@ mod tests {
                     windows: Arc::clone(&discovery_windows),
                     activated: Arc::clone(&discovery_activated),
                     restored: Arc::clone(&discovery_restored),
+                    fail_windows: None,
                 }) as Box<dyn WindowProvider>)
             }),
         };
@@ -544,6 +631,17 @@ mod tests {
         runtime.start();
         runtime.open_window_switcher().expect("opens");
         assert!(runtime.window_switcher_snapshot().open);
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            1,
+            "opening remembers the window list in memory"
+        );
+        runtime.cancel_window_switcher();
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            1,
+            "cancelling keeps the known list while the switcher runs"
+        );
 
         let mut disabled = configuration.clone();
         disabled
@@ -552,6 +650,140 @@ mod tests {
         runtime.apply_configuration(&disabled).expect("applies");
         assert!(!runtime.window_switcher_snapshot().open);
         assert!(!runtime.window_switcher_running());
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            0,
+            "disabling the switcher clears the in-memory window list"
+        );
+        assert!(
+            !runtime.window_provider_active(),
+            "disabling the switcher drops the shared window provider"
+        );
+    }
+
+    #[test]
+    fn refreshing_an_open_switcher_uses_the_known_list_when_the_provider_fails() {
+        let configuration = enabled_configuration();
+        let windows = vec![window(1, "Editor", true), window(2, "Browser", false)];
+        let (mut runtime, fail) = runtime_with_failable_provider(
+            &configuration,
+            WindowBackend::WlrForeignToplevel,
+            windows,
+        );
+        runtime.start();
+        runtime.open_window_switcher().expect("opens");
+        runtime.move_window_switcher_selection(SwitcherDirection::Forward);
+        let selected = runtime.window_switcher_snapshot().selected;
+        assert_eq!(selected, Some(WindowHandle(2)));
+
+        fail.store(true, Ordering::SeqCst);
+        runtime
+            .open_window_switcher()
+            .expect("an open switcher keeps its known list when a refresh fails");
+        let snapshot = runtime.window_switcher_snapshot();
+        assert!(snapshot.open);
+        assert_eq!(snapshot.entries.len(), 2, "known entries stay on screen");
+        assert_eq!(
+            snapshot.selected, selected,
+            "the selection survives the failed refresh"
+        );
+        assert!(
+            snapshot
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("stopped responding")),
+            "{:?}",
+            snapshot.status
+        );
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            0,
+            "a provider disconnect clears the cached list immediately"
+        );
+        assert!(
+            !runtime.window_provider_active(),
+            "a provider disconnect drops the shared provider"
+        );
+        runtime.cancel_window_switcher();
+        assert!(!runtime.window_switcher_snapshot().open);
+    }
+
+    #[test]
+    fn window_titles_never_leak_into_history_diagnostics_config_or_ranking() {
+        use kestrel_platform::snippets::SystemClock;
+
+        const CANARY: &str = "CANARY-PRIVATE-TITLE-606";
+        let mut configuration = enabled_configuration();
+        configuration
+            .set_feature_enabled(COMMAND_BAR_ID, true)
+            .expect("valid ID");
+        configuration.command_bar.enable_windows = true;
+        let mut canary = window(1, CANARY, true);
+        canary.focus_sequence = Some(1);
+        let (mut runtime, _) = runtime_with_provider(
+            &configuration,
+            WindowBackend::WlrForeignToplevel,
+            vec![canary, window(2, "Ordinary", false)],
+        );
+        runtime.start();
+        let directory = tempfile::TempDir::new().expect("temp dir");
+        let ranking_path = directory.path().join("command_ranking.toml");
+        runtime.command_ranking_path = Some(ranking_path.clone());
+
+        runtime.open_window_switcher().expect("opens");
+        runtime.move_window_switcher_selection(SwitcherDirection::Forward);
+        assert!(
+            runtime
+                .window_switcher_snapshot()
+                .entries
+                .iter()
+                .any(|entry| entry.title == CANARY),
+            "the switcher itself shows the window title"
+        );
+        assert!(!runtime.window_switcher.focus_history().is_empty());
+        assert!(
+            !format!("{:?}", runtime.window_switcher.focus_history()).contains(CANARY),
+            "focus history stores identifiers, never titles"
+        );
+
+        let now = SystemClock.local_time();
+        let results = runtime.command_search(CANARY, &now);
+        assert!(
+            results
+                .iter()
+                .any(|result| result.item.title.contains(CANARY)),
+            "command bar window results show titles while open"
+        );
+        runtime
+            .record_command_use("window:1")
+            .expect("the command ranking records the window id");
+        assert!(
+            !format!("{:?}", runtime.command_ranking()).contains(CANARY),
+            "learned ranking stores only command identifiers"
+        );
+        assert!(
+            runtime
+                .command_ranking()
+                .entries()
+                .iter()
+                .all(|(id, _)| !id.contains(CANARY))
+        );
+        let saved_ranking =
+            std::fs::read_to_string(&ranking_path).expect("the saved ranking is readable");
+        assert!(!saved_ranking.contains(CANARY));
+
+        let diagnostics = runtime.diagnostics_state();
+        assert!(
+            !diagnostics.contains(CANARY),
+            "diagnostics describe features and counters, not window titles"
+        );
+
+        let exported = crate::config::export_string(&configuration).expect("configuration exports");
+        assert!(!exported.contains(CANARY));
+        let config_path = directory.path().join("kestrel/config.toml");
+        crate::config::save(&config_path, &configuration).expect("configuration saves");
+        let saved_config = std::fs::read_to_string(&config_path).expect("configuration readable");
+        assert!(!saved_config.contains(CANARY));
     }
 
     #[test]

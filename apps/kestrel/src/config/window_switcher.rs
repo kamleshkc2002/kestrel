@@ -21,6 +21,11 @@ pub(super) fn parse_window_switcher(loaded: &mut LoadedConfiguration, value: Opt
         super::fields::BOOL_MESSAGE,
         &mut settings.include_fullscreen,
     );
+    section.read(
+        "reduce_motion",
+        super::fields::BOOL_MESSAGE,
+        &mut settings.reduce_motion,
+    );
     section.finish(loaded);
 }
 
@@ -39,6 +44,7 @@ schema_version = 5
 mode = "all_windows"
 include_minimized = false
 include_fullscreen = false
+reduce_motion = true
 "#,
         )
         .expect("document itself is valid TOML");
@@ -48,6 +54,7 @@ include_fullscreen = false
                 mode: SwitcherMode::AllWindows,
                 include_minimized: false,
                 include_fullscreen: false,
+                reduce_motion: true,
             }
         );
         assert!(loaded.warnings.is_empty());
@@ -59,6 +66,7 @@ include_fullscreen = false
                 mode: SwitcherMode::AllWindows,
                 include_minimized: false,
                 include_fullscreen: false,
+                reduce_motion: true,
             }
         );
         assert!(reloaded.warnings.is_empty());
@@ -73,6 +81,7 @@ include_fullscreen = false
                 mode: SwitcherMode::AllWindows,
                 include_minimized: false,
                 include_fullscreen: false,
+                reduce_motion: true,
             }
         );
         assert!(loaded_from_disk.warnings.is_empty());
@@ -84,6 +93,7 @@ schema_version = 5
 mode = "grid"
 include_minimized = "yes"
 include_fullscreen = "no"
+reduce_motion = "sometimes"
 "#,
         )
         .expect("document itself is valid TOML");
@@ -103,6 +113,7 @@ include_fullscreen = "no"
                 "window_switcher.include_fullscreen",
                 "window_switcher.include_minimized",
                 "window_switcher.mode",
+                "window_switcher.reduce_motion",
             ]
         );
     }

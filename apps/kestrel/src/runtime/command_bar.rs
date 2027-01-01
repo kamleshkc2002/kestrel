@@ -547,12 +547,28 @@ impl ApplicationRuntime {
     /// Records the front window before the bar takes focus; compositors may
     /// stop reporting it as active while an overlay holds the keyboard.
     pub fn remember_front_window(&mut self) {
-        let Some(provider) = self.window_provider.as_mut() else {
-            return;
+        let windows = match self
+            .window_provider
+            .as_mut()
+            .map(|provider| provider.windows())
+        {
+            Some(Ok(windows)) => windows,
+            Some(Err(error)) => {
+                self.window_provider = None;
+                self.last_known_windows.clear();
+                self.window_switcher.reset_provider_history();
+                self.window_provider_unavailable =
+                    Some(kestrel_platform::windows::WindowProviderUnavailable {
+                        summary: format!("The window list stopped responding: {error}"),
+                        remediation: "Refresh capabilities to reconnect.".to_owned(),
+                    });
+                return;
+            }
+            None => return,
         };
-        let Ok(windows) = provider.windows() else {
-            return;
-        };
+        if self.window_switcher_running() {
+            self.last_known_windows = windows.clone();
+        }
         self.record_window_focus(&windows);
         if let Some(front) = windows
             .iter()
@@ -572,6 +588,7 @@ impl ApplicationRuntime {
             Err(error) => {
                 // The connection is not reused; a capability refresh reconnects.
                 self.window_provider = None;
+                self.last_known_windows.clear();
                 self.window_switcher.reset_provider_history();
                 self.window_provider_unavailable =
                     Some(kestrel_platform::windows::WindowProviderUnavailable {
@@ -581,6 +598,9 @@ impl ApplicationRuntime {
                 return Vec::new();
             }
         };
+        if self.window_switcher_running() {
+            self.last_known_windows = snapshot.clone();
+        }
         self.record_window_focus(&snapshot);
         let mut items = Vec::new();
         for window in snapshot {
@@ -773,11 +793,30 @@ impl ApplicationRuntime {
             .cloned()
             .ok_or_else(|| format!("application {index} is no longer available"))?;
         // Without a readable window list the application is simply launched.
-        let snapshot = self
+        let snapshot = match self
             .window_provider
             .as_mut()
-            .and_then(|provider| provider.windows().ok())
-            .unwrap_or_default();
+            .map(|provider| provider.windows())
+        {
+            Some(Ok(snapshot)) => {
+                if self.window_switcher_running() {
+                    self.last_known_windows = snapshot.clone();
+                }
+                snapshot
+            }
+            Some(Err(error)) => {
+                self.window_provider = None;
+                self.last_known_windows.clear();
+                self.window_switcher.reset_provider_history();
+                self.window_provider_unavailable =
+                    Some(kestrel_platform::windows::WindowProviderUnavailable {
+                        summary: format!("The window list stopped responding: {error}"),
+                        remediation: "Refresh capabilities to reconnect.".to_owned(),
+                    });
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
         self.record_window_focus(&snapshot);
         let mut external = Vec::with_capacity(snapshot.len());
         for window in snapshot {
