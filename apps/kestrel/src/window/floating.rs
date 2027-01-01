@@ -785,11 +785,18 @@ fn switcher_row(entry: &kestrel::WindowSwitcherEntryViewModel) -> adw::ActionRow
     row.set_title_lines(1);
     row.set_hexpand(true);
     row.set_activatable(true);
-    row.update_property(&[Property::Label(&entry.accessible_label)]);
+    // AdwActionRow points LabelledBy/DescribedBy at its own title and
+    // subtitle labels, which shadows Property::Label on the row. Clear those
+    // relations so screen readers use the full accessible label (app, title,
+    // state, selection, and position) and keep only the list position.
+    let no_relations: &[&gtk::Accessible] = &[];
     row.update_relation(&[
+        Relation::LabelledBy(no_relations),
+        Relation::DescribedBy(no_relations),
         Relation::PosInSet(entry.position as i32),
         Relation::SetSize(entry.total as i32),
     ]);
+    row.update_property(&[Property::Label(&entry.accessible_label)]);
     if entry.selected {
         let indicator = gtk::Image::from_icon_name("pan-end-symbolic");
         indicator.set_pixel_size(16);
