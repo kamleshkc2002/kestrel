@@ -521,6 +521,7 @@ impl WindowView {
             FocusTarget::QuickPanel
             | FocusTarget::CommandBar
             | FocusTarget::WindowSwitcher
+            | FocusTarget::WindowSwitcherAll
             | FocusTarget::ShelfFloat => false,
             FocusTarget::Overview => {
                 self.select_page(SidebarPage::Overview);

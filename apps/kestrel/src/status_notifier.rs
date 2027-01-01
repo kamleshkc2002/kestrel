@@ -34,6 +34,7 @@ impl StatusNotifierIntegration {
             keep_awake: TrayKeepAwake::default(),
             update: TrayUpdate::default(),
             shelf: TrayShelf::default(),
+            switcher: TraySwitcher::default(),
             recording: TrayRecording::default(),
             icons: application_icon_pixmaps()
                 .into_iter()
@@ -133,6 +134,14 @@ impl StatusNotifierIntegration {
     /// Publishes whether the Shelf item shows; `None` without a tray host.
     pub fn shelf_sink(&self) -> Option<TrayShelfSink> {
         self.handle.as_ref().map(|handle| TrayShelfSink {
+            handle: handle.clone(),
+            published: Arc::default(),
+        })
+    }
+
+    /// Publishes whether the Window switcher items show; `None` without a tray host.
+    pub fn switcher_sink(&self) -> Option<TraySwitcherSink> {
+        self.handle.as_ref().map(|handle| TraySwitcherSink {
             handle: handle.clone(),
             published: Arc::default(),
         })
@@ -494,6 +503,49 @@ impl TrayShelfSink {
     }
 }
 
+/// Whether the tray offers the Window switcher items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraySwitcher {
+    pub available: bool,
+}
+
+impl TraySwitcher {
+    pub fn from_view_model(view_model: &ApplicationViewModel) -> Self {
+        Self::from_features(&view_model.features)
+    }
+
+    /// Reads the feature list, where the switcher is running only on desktops
+    /// that expose a window list.
+    pub fn from_features(features: &[crate::FeatureViewModel]) -> Self {
+        Self {
+            available: features
+                .iter()
+                .any(|feature| feature.id == crate::runtime::WINDOW_SWITCHER_ID && feature.running),
+        }
+    }
+}
+
+/// Pushes the Window switcher items' availability to an open tray.
+#[derive(Clone)]
+pub struct TraySwitcherSink {
+    handle: Handle<KestrelTray>,
+    published: Arc<Mutex<TraySwitcher>>,
+}
+
+impl TraySwitcherSink {
+    pub fn publish(&self, state: TraySwitcher) {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *published == state {
+            return;
+        }
+        *published = state;
+        self.handle.update(move |tray| tray.switcher = state);
+    }
+}
+
 /// Whether a recording runs or is paused, for the tooltip and stop item.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrayRecording {
@@ -560,6 +612,7 @@ struct KestrelTray {
     keep_awake: TrayKeepAwake,
     update: TrayUpdate,
     shelf: TrayShelf,
+    switcher: TraySwitcher,
     recording: TrayRecording,
     /// The application logo at several panel sizes.
     icons: Vec<Icon>,
@@ -674,6 +727,9 @@ impl Tray for KestrelTray {
                 .into(),
             );
         }
+        if self.switcher.available {
+            items.extend(switcher_items(&self.sender, &self.switcher));
+        }
         if let Some(keep_awake) = keep_awake_item(&self.sender, &self.keep_awake) {
             items.push(keep_awake);
         }
@@ -727,6 +783,40 @@ fn update_item_command(state: &TrayUpdate) -> ApplicationCommand {
     } else {
         ApplicationCommand::OpenUri(state.url.clone().unwrap_or_default())
     }
+}
+
+/// The Window switcher items, while its feature runs and a window list exists.
+fn switcher_items<T: Tray>(
+    sender: &Sender<ApplicationCommand>,
+    state: &TraySwitcher,
+) -> Vec<MenuItem<T>> {
+    if !state.available {
+        return Vec::new();
+    }
+    [
+        (
+            "Window switcher",
+            ApplicationCommand::Focus(FocusTarget::WindowSwitcher),
+        ),
+        (
+            "Window switcher (all windows)",
+            ApplicationCommand::Focus(FocusTarget::WindowSwitcherAll),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, command)| {
+        let sender = sender.clone();
+        StandardItem {
+            label: label.to_owned(),
+            icon_name: "view-grid-symbolic".to_owned(),
+            activate: Box::new(move |_: &mut T, token| {
+                send_present(&sender, token, command.clone())
+            }),
+            ..StandardItem::default()
+        }
+        .into()
+    })
+    .collect()
 }
 
 /// The keep-awake presets and Stop, while its feature runs.
@@ -893,11 +983,16 @@ mod tests {
 
     use super::{
         FEATURE_ID, KestrelTray, Published, StatusNotifierIntegration, TrayKeepAwake,
-        TrayRecording, TrayRecordingPhase, TrayUpdate, accept, application_icon_theme_path,
-        send_present, stop_recording_item, unavailable_capability, update_item_command,
+        TrayRecording, TrayRecordingPhase, TraySwitcher, TrayUpdate, accept,
+        application_icon_theme_path, send_present, stop_recording_item, switcher_items,
+        unavailable_capability, update_item_command,
     };
-    use crate::{ApplicationCommand, FocusTarget, KeepAwakeStamp};
-    use ksni::MenuItem;
+    use crate::view_model::{
+        CapabilityStatusViewModel, CapabilityViewModel, FeatureLifecycleViewModel,
+        ResourceCostViewModel,
+    };
+    use crate::{ApplicationCommand, FeatureViewModel, FocusTarget, KeepAwakeStamp};
+    use ksni::{MenuItem, Tray};
     use std::{
         ffi::OsStr,
         io::{Read, Seek, SeekFrom},
@@ -1279,6 +1374,113 @@ mod tests {
         };
         assert!(stop_recording_item::<KestrelTray>(&sender, &paused).is_some());
         assert_eq!(paused.description(), "Recording paused");
+    }
+
+    #[test]
+    fn tray_switcher_availability_follows_the_running_feature() {
+        let feature = |running: bool| FeatureViewModel {
+            id: crate::runtime::WINDOW_SWITCHER_ID.to_owned(),
+            label: "Window switcher".to_owned(),
+            registered: true,
+            enabled: running,
+            available: true,
+            running,
+            configurable: true,
+            cost: ResourceCostViewModel {
+                idle: kestrel_core::CostLevel::None,
+                polling: kestrel_core::CostLevel::None,
+            },
+            lifecycle: FeatureLifecycleViewModel::Running,
+            capability: CapabilityViewModel {
+                status: CapabilityStatusViewModel::from(&CapabilityStatus::Supported),
+                summary: "Supported.".to_owned(),
+                selected_backend: None,
+                remediation: None,
+            },
+        };
+        assert!(TraySwitcher::from_features(&[feature(true)]).available);
+        assert!(!TraySwitcher::from_features(&[feature(false)]).available);
+    }
+
+    fn tray_with_switcher(
+        sender: &async_channel::Sender<ApplicationCommand>,
+        switcher: TraySwitcher,
+    ) -> KestrelTray {
+        KestrelTray {
+            sender: sender.clone(),
+            keep_awake: TrayKeepAwake::default(),
+            update: TrayUpdate::default(),
+            shelf: crate::TrayShelf::default(),
+            switcher,
+            recording: TrayRecording::default(),
+            icons: Vec::new(),
+            icon_theme_path: String::new(),
+        }
+    }
+
+    fn standard_labels(items: &[MenuItem<KestrelTray>]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.label.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tray_switcher_items_appear_while_running_and_deny_when_off() {
+        let (sender, _receiver) = async_channel::unbounded();
+        let running = tray_with_switcher(&sender, TraySwitcher { available: true });
+        let menu = running.menu();
+        let labels = standard_labels(&menu);
+        assert!(labels.contains(&"Window switcher"), "{labels:?}");
+        assert!(
+            labels.contains(&"Window switcher (all windows)"),
+            "{labels:?}"
+        );
+
+        let off = tray_with_switcher(&sender, TraySwitcher { available: false });
+        let menu = off.menu();
+        let labels = standard_labels(&menu);
+        assert!(!labels.contains(&"Window switcher"), "{labels:?}");
+        assert!(
+            !labels.contains(&"Window switcher (all windows)"),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn tray_switcher_items_send_the_switcher_command_and_token() {
+        let (sender, receiver) = async_channel::unbounded();
+        let mut tray = tray_with_switcher(&sender, TraySwitcher { available: true });
+        let items = switcher_items::<KestrelTray>(&sender, &tray.switcher)
+            .into_iter()
+            .map(|item| match item {
+                MenuItem::Standard(item) => item,
+                other => panic!("unexpected menu item {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "Window switcher");
+        assert_eq!(items[1].label, "Window switcher (all windows)");
+
+        (items[0].activate)(&mut tray, Some("token-1".to_owned()));
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(ApplicationCommand::ActivationToken("token-1".to_owned()))
+        );
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(ApplicationCommand::Focus(FocusTarget::WindowSwitcher))
+        );
+
+        (items[1].activate)(&mut tray, None);
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(ApplicationCommand::Focus(FocusTarget::WindowSwitcherAll))
+        );
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

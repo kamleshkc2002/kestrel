@@ -61,6 +61,17 @@ impl WindowBackend {
         }
     }
 
+    /// Restores the backend named by a capability report's evidence value.
+    pub fn from_evidence_value(value: &str) -> Option<Self> {
+        match value {
+            "x11-ewmh" => Some(Self::X11Ewmh),
+            "wlr-foreign-toplevel" => Some(Self::WlrForeignToplevel),
+            "cosmic-toplevel" => Some(Self::CosmicToplevel),
+            "ext-foreign-toplevel-list" => Some(Self::ExtForeignToplevelList),
+            _ => None,
+        }
+    }
+
     /// Returns whether the backend can minimize windows.
     pub fn can_minimize(self) -> bool {
         !matches!(self, Self::ExtForeignToplevelList)

@@ -1681,6 +1681,23 @@ impl ShortcutTrigger {
     }
 }
 
+impl ShortcutTrigger {
+    /// The desktop's own switcher key this trigger would take, when it is one.
+    ///
+    /// Kestrel never claims Alt+Tab or Super+Tab (with or without Shift for
+    /// reverse cycling), because the desktop's switcher keeps them.
+    pub fn desktop_switcher_shortcut(&self) -> Option<&'static str> {
+        if self.modifiers.ctrl || !self.key.eq_ignore_ascii_case("tab") {
+            return None;
+        }
+        match (self.modifiers.alt, self.modifiers.logo) {
+            (true, false) => Some("Alt+Tab"),
+            (false, true) => Some("Super+Tab"),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for ShortcutTrigger {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (enabled, name) in [
@@ -1727,7 +1744,13 @@ impl ShortcutBinding {
                 command: self.command.clone(),
             });
         }
-        ShortcutTrigger::parse(&self.trigger)
+        let trigger = ShortcutTrigger::parse(&self.trigger)?;
+        if trigger.desktop_switcher_shortcut().is_some() {
+            return Err(ConfigurationError::ReservedShortcutTrigger {
+                trigger: self.trigger.clone(),
+            });
+        }
+        Ok(trigger)
     }
 }
 
@@ -1796,6 +1819,9 @@ impl ShortcutConfiguration {
             }
             return Ok(());
         };
+        if let Some(desktop_shortcut) = trigger.desktop_switcher_shortcut() {
+            return Err(ShortcutEditError::Reserved { desktop_shortcut });
+        }
         let wanted = trigger.to_string().to_ascii_lowercase();
         if let Some(holder) = self.bindings.iter().find(|binding| {
             binding.command != command
@@ -1824,6 +1850,8 @@ impl ShortcutConfiguration {
 pub enum ShortcutEditError {
     /// Another command already uses the trigger.
     InUse { command: String },
+    /// The desktop's own switcher keeps this combination.
+    Reserved { desktop_shortcut: &'static str },
     /// The configuration already holds [`MAX_SHORTCUT_BINDINGS`] bindings.
     Full,
 }
@@ -2416,6 +2444,7 @@ pub enum ConfigurationError {
     TooManyShortcutBindings { bindings: usize },
     InvalidShortcutCommand { command: String },
     InvalidShortcutTrigger { trigger: String },
+    ReservedShortcutTrigger { trigger: String },
     DuplicateShortcutCommand { command: String },
     DuplicateShortcutTrigger { trigger: String },
     InvalidClipboardMaxItems { items: u32 },
@@ -3330,6 +3359,10 @@ mod tests {
             Err(ConfigurationError::InvalidShortcutCommand { .. })
         ));
         assert!(matches!(
+            config(vec![binding("windows.switcher", "ALT+Tab")]).validate(),
+            Err(ConfigurationError::ReservedShortcutTrigger { .. })
+        ));
+        assert!(matches!(
             config(vec![
                 binding("window.show", "CTRL+k"),
                 binding("window.show", "CTRL+j")
@@ -3395,6 +3428,34 @@ mod tests {
             Ok(()),
             "a command may move to a key only it held"
         );
+
+        for (combination, shortcut) in [
+            ("ALT+Tab", "Alt+Tab"),
+            ("alt+shift+tab", "Alt+Tab"),
+            ("LOGO+Tab", "Super+Tab"),
+            ("super+shift+TAB", "Super+Tab"),
+        ] {
+            assert_eq!(
+                config.set_binding(
+                    "windows.switcher",
+                    Some(&super::ShortcutTrigger::parse(combination).unwrap())
+                ),
+                Err(super::ShortcutEditError::Reserved {
+                    desktop_shortcut: shortcut
+                }),
+                "{combination} belongs to the desktop switcher"
+            );
+        }
+        for accepted in ["CTRL+ALT+Tab", "LOGO+w", "LOGO+SHIFT+w"] {
+            assert_eq!(
+                config.set_binding(
+                    "windows.switcher",
+                    Some(&super::ShortcutTrigger::parse(accepted).unwrap())
+                ),
+                Ok(()),
+                "{accepted} is a free combination"
+            );
+        }
 
         let mut full = super::ShortcutConfiguration {
             bindings: Vec::new(),

@@ -6,6 +6,10 @@
 
 [[change]]
 feature = "windows.switcher"
+text = "The window switcher now offers `windows.switcher.all` for every open window, Shortcuts and tray entry points that never claim Alt+Tab or Super+Tab, and a Settings section with default mode, minimized and fullscreen switches, and a per-provider capability report."
+
+[[change]]
+feature = "windows.switcher"
 text = "The window switcher orders open windows most recently focused first, can show one entry per application or every open window, and can include or leave out minimized and fullscreen windows."
 
 [[change]]

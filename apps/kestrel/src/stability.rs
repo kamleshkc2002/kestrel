@@ -103,6 +103,7 @@ mod tests {
         "toggle.storage.eject",
         "window.show",
         "windows.switcher",
+        "windows.switcher.all",
     ];
 
     /// Configuration key paths released to users. Append new keys.
@@ -230,6 +231,9 @@ mod tests {
         "url_cleanup.sites[].enabled",
         "url_cleanup.sites[].host",
         "url_cleanup.sites[].params",
+        "window_switcher.include_fullscreen",
+        "window_switcher.include_minimized",
+        "window_switcher.mode",
     ];
 
     #[test]

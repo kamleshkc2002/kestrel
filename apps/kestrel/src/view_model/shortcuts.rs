@@ -395,4 +395,55 @@ mod tests {
         });
         assert!(view.choices.is_empty(), "a full list offers nothing to add");
     }
+
+    #[test]
+    fn both_switcher_commands_are_available_and_copy_uses_the_invocation_helper() {
+        use kestrel_platform::global_shortcuts::{ShortcutPhase, ShortcutStatus};
+        let idle = || ShortcutStatus {
+            provider: None,
+            phase: ShortcutPhase::Idle,
+            bindings: Vec::new(),
+            generation: 0,
+        };
+        let view = ShortcutsViewModel::from_presentation(ShortcutsPresentation {
+            status: idle(),
+            available: false,
+            running: false,
+            configured: &[],
+            skipped: &[],
+            command_program: "/opt/Kestrel/Kestrel.AppImage",
+        });
+        for (command, description) in [
+            ("windows.switcher", "Open the window switcher"),
+            (
+                "windows.switcher.all",
+                "Open the window switcher (all windows)",
+            ),
+        ] {
+            let choice = view
+                .choices
+                .iter()
+                .find(|choice| choice.command == command)
+                .unwrap_or_else(|| panic!("{command} offered"));
+            assert_eq!(choice.description, description);
+        }
+
+        let configured = [shortcut_binding("windows.switcher.all", "CTRL+ALT+Tab")];
+        let view = ShortcutsViewModel::from_presentation(ShortcutsPresentation {
+            status: idle(),
+            available: true,
+            running: true,
+            configured: &configured,
+            skipped: &[],
+            command_program: "/opt/Kestrel/Kestrel.AppImage",
+        });
+        assert_eq!(
+            view.rows[0].copy_command,
+            "/opt/Kestrel/Kestrel.AppImage --command windows.switcher.all"
+        );
+        assert_eq!(
+            view.rows[0].description,
+            "Open the window switcher (all windows)"
+        );
+    }
 }

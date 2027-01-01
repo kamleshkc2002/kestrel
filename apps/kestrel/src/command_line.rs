@@ -41,6 +41,7 @@ pub enum CommandLineAction {
     OpenCommandBar,
     OpenQuickPanel,
     OpenWindowSwitcher,
+    OpenWindowSwitcherAll,
     QuickPaste,
     ScratchpadOpen,
     ShelfOpen,
@@ -75,11 +76,12 @@ pub enum CommandLineAction {
     StopKeepAwake,
 }
 
-const FIXED_ACTIONS: [CommandLineAction; 45] = [
+const FIXED_ACTIONS: [CommandLineAction; 46] = [
     CommandLineAction::ShowWindow,
     CommandLineAction::OpenCommandBar,
     CommandLineAction::OpenQuickPanel,
     CommandLineAction::OpenWindowSwitcher,
+    CommandLineAction::OpenWindowSwitcherAll,
     CommandLineAction::QuickPaste,
     CommandLineAction::ProcessesOpen,
     CommandLineAction::ScratchpadOpen,
@@ -151,6 +153,7 @@ impl CommandLineAction {
             Self::OpenCommandBar => "command-bar.open",
             Self::OpenQuickPanel => "quick-panel.open",
             Self::OpenWindowSwitcher => "windows.switcher",
+            Self::OpenWindowSwitcherAll => "windows.switcher.all",
             Self::QuickPaste => "clipboard.quick-paste",
             Self::ProcessesOpen => "processes.open",
             Self::ScratchpadOpen => "scratchpad.open",
@@ -196,7 +199,8 @@ impl CommandLineAction {
             Self::ShowWindow => "Open the Kestrel window".to_owned(),
             Self::OpenCommandBar => "Open the command bar".to_owned(),
             Self::OpenQuickPanel => "Open the quick panel".to_owned(),
-            Self::OpenWindowSwitcher => "Switch to an open window".to_owned(),
+            Self::OpenWindowSwitcher => "Open the window switcher".to_owned(),
+            Self::OpenWindowSwitcherAll => "Open the window switcher (all windows)".to_owned(),
             Self::QuickPaste => "Search clipboard history to copy an entry".to_owned(),
             Self::ProcessesOpen => "Open the process inspector".to_owned(),
             Self::ScratchpadOpen => "Open the scratchpad editor".to_owned(),
@@ -288,7 +292,7 @@ impl CommandLineAction {
             | Self::UndoPreset => None,
             Self::OpenQuickPanel => None,
             Self::OpenCommandBar => Some(COMMAND_BAR_ID),
-            Self::OpenWindowSwitcher => Some(WINDOW_SWITCHER_ID),
+            Self::OpenWindowSwitcher | Self::OpenWindowSwitcherAll => Some(WINDOW_SWITCHER_ID),
             Self::ProcessesOpen => Some(kestrel_platform::processes::FEATURE_ID),
             Self::QuickPaste | Self::WipeClipboard | Self::ClearClipboardSelection => {
                 Some(CLIPBOARD_HISTORY_ID)
@@ -321,6 +325,9 @@ impl CommandLineAction {
             Self::OpenCommandBar => ApplicationCommand::Focus(FocusTarget::CommandBar),
             Self::OpenQuickPanel => ApplicationCommand::Focus(FocusTarget::QuickPanel),
             Self::OpenWindowSwitcher => ApplicationCommand::Focus(FocusTarget::WindowSwitcher),
+            Self::OpenWindowSwitcherAll => {
+                ApplicationCommand::Focus(FocusTarget::WindowSwitcherAll)
+            }
             Self::ProcessesOpen => ApplicationCommand::Focus(FocusTarget::Processes),
             Self::ScratchpadOpen => ApplicationCommand::Focus(FocusTarget::Scratchpad),
             Self::ShelfOpen => ApplicationCommand::Focus(FocusTarget::ShelfFloat),
@@ -730,6 +737,25 @@ mod tests {
     }
 
     #[test]
+    fn the_switcher_all_action_is_listed_parsed_and_gated_by_the_switcher() {
+        let action = CommandLineAction::parse("windows.switcher.all").expect("known command");
+        assert_eq!(action, CommandLineAction::OpenWindowSwitcherAll);
+        assert_eq!(action.required_feature(), Some(crate::WINDOW_SWITCHER_ID));
+        assert_eq!(
+            action.to_command(),
+            ApplicationCommand::Focus(FocusTarget::WindowSwitcherAll)
+        );
+        assert!(
+            command_list().contains("windows.switcher.all\tOpen the window switcher (all windows)")
+        );
+        assert!(command_list().contains("windows.switcher\tOpen the window switcher\n"));
+        assert_eq!(
+            parse_arguments(&arguments(&["--command", "windows.switcher.all"])),
+            Ok(Invocation::Run(CommandLineAction::OpenWindowSwitcherAll))
+        );
+    }
+
+    #[test]
     fn diagnostics_is_a_hidden_query_not_a_shortcut_action() {
         assert_eq!(
             parse_arguments(&arguments(&["--command", "diagnostics.dump-state"])),
@@ -836,6 +862,10 @@ mod tests {
             (
                 "windows.switcher",
                 ApplicationCommand::Focus(FocusTarget::WindowSwitcher),
+            ),
+            (
+                "windows.switcher.all",
+                ApplicationCommand::Focus(FocusTarget::WindowSwitcherAll),
             ),
         ] {
             assert_eq!(

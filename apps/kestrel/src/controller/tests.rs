@@ -581,7 +581,7 @@ fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
     use kestrel::FocusTarget;
     use kestrel_platform::quick_toggles::ALL_QUICK_TOGGLES;
 
-    let page_targets: [(&str, FocusTarget); 19] = [
+    let page_targets: [(&str, FocusTarget); 20] = [
         (
             kestrel_platform::system_monitor::FEATURE_ID,
             FocusTarget::Monitoring,
@@ -643,14 +643,15 @@ fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
             FocusTarget::Shortcuts,
         ),
         (kestrel::OVERLAY_ID, FocusTarget::Settings),
+        (
+            kestrel_services::window_switcher::FEATURE_ID,
+            FocusTarget::Settings,
+        ),
     ];
     let hub_fallbacks: Vec<&str> = ALL_QUICK_TOGGLES
         .into_iter()
         .map(|toggle| toggle.feature_id())
-        .chain([
-            kestrel::STATUS_NOTIFIER_ID,
-            kestrel_services::window_switcher::FEATURE_ID,
-        ])
+        .chain([kestrel::STATUS_NOTIFIER_ID])
         .collect();
 
     let runtime = ApplicationRuntime::new(&ApplicationConfiguration::default(), None)
@@ -681,5 +682,138 @@ fn every_configurable_feature_opens_a_page_or_the_feature_hub() {
         seen.len(),
         page_targets.len() + hub_fallbacks.len(),
         "every configurable feature is classified once"
+    );
+}
+
+#[test]
+fn window_switcher_settings_persist_and_update_the_runtime() {
+    use kestrel::{SettingsCommand, SwitcherMode, WindowSwitcherSetting};
+
+    let directory = tempfile::TempDir::new().expect("temp dir");
+    let path = directory.path().join("config.toml");
+    let (refresh_results, _refresh_receiver) = async_channel::unbounded();
+    let (controller, _tick_receiver) =
+        controller_for(&ApplicationConfiguration::default(), refresh_results);
+    let mut state = controller
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    assert_eq!(
+        state.runtime.window_switcher_view_model().settings,
+        kestrel_core::WindowSwitcherSettings::default()
+    );
+    for setting in [
+        WindowSwitcherSetting::Mode(SwitcherMode::AllWindows),
+        WindowSwitcherSetting::IncludeMinimized(false),
+        WindowSwitcherSetting::IncludeFullscreen(false),
+    ] {
+        state
+            .run_settings_operation(SettingsCommand::SetWindowSwitcher(setting), Some(&path))
+            .expect("setting saves");
+    }
+    let expected = kestrel_core::WindowSwitcherSettings {
+        mode: SwitcherMode::AllWindows,
+        include_minimized: false,
+        include_fullscreen: false,
+    };
+    assert_eq!(
+        state.runtime.window_switcher_view_model().settings,
+        expected,
+        "the runtime follows the saved settings"
+    );
+    let keyboard_model = state
+        .runtime
+        .window_switcher_view_model()
+        .capability
+        .keyboard_model;
+    assert!(keyboard_model.contains("Cycling works while the switcher holds focus"));
+    assert!(keyboard_model.contains("Alt+Tab") && keyboard_model.contains("Super+Tab"));
+    assert!(keyboard_model.contains("Shortcuts page") && keyboard_model.contains("Copy command"));
+    let reloaded = kestrel::load(&path).expect("configuration reloads");
+    assert_eq!(reloaded.configuration.window_switcher, expected);
+    assert!(reloaded.warnings.is_empty());
+
+    state
+        .run_settings_operation(
+            SettingsCommand::SetWindowSwitcher(WindowSwitcherSetting::Mode(
+                SwitcherMode::Applications,
+            )),
+            Some(&path),
+        )
+        .expect("mode changes back");
+    assert_eq!(
+        kestrel::load(&path)
+            .expect("configuration reloads")
+            .configuration
+            .window_switcher
+            .mode,
+        SwitcherMode::Applications
+    );
+}
+
+#[test]
+fn the_desktop_switchers_keys_are_refused_with_a_clear_message() {
+    use kestrel::SettingsCommand;
+
+    let directory = tempfile::TempDir::new().expect("temp dir");
+    let path = directory.path().join("config.toml");
+    let (refresh_results, _refresh_receiver) = async_channel::unbounded();
+    let (controller, _tick_receiver) =
+        controller_for(&ApplicationConfiguration::default(), refresh_results);
+    let mut state = controller
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    for (combination, desktop_shortcut) in [("ALT+Tab", "Alt+Tab"), ("LOGO+Tab", "Super+Tab")] {
+        let trigger = kestrel_core::ShortcutTrigger::parse(combination).expect("valid trigger");
+        let error = state
+            .run_settings_operation(
+                SettingsCommand::SetShortcut {
+                    command: "windows.switcher".to_owned(),
+                    trigger: Some(trigger),
+                },
+                Some(&path),
+            )
+            .expect_err("the desktop switcher keeps its keys");
+        assert!(error.contains(desktop_shortcut), "{error}");
+        assert!(error.contains("desktop's own switcher"), "{error}");
+        assert!(
+            error.contains("Alt+Tab") && error.contains("Super+Tab"),
+            "{error}"
+        );
+        assert!(error.contains("free combination"), "{error}");
+        assert!(
+            state
+                .configuration
+                .shortcuts
+                .bindings
+                .iter()
+                .all(|binding| {
+                    binding.command != "windows.switcher"
+                        && !binding.trigger.eq_ignore_ascii_case(combination)
+                }),
+            "nothing was saved"
+        );
+    }
+
+    let trigger = kestrel_core::ShortcutTrigger::parse("CTRL+ALT+Tab").expect("valid trigger");
+    state
+        .run_settings_operation(
+            SettingsCommand::SetShortcut {
+                command: "windows.switcher".to_owned(),
+                trigger: Some(trigger),
+            },
+            Some(&path),
+        )
+        .expect("a free combination binds");
+    assert!(
+        state
+            .configuration
+            .shortcuts
+            .bindings
+            .iter()
+            .any(|binding| binding.command == "windows.switcher")
     );
 }

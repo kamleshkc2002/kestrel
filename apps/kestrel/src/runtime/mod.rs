@@ -20,8 +20,8 @@ use crate::{
         RecordingPresentation, RecordingViewModel, ScratchpadPresentation, ScratchpadViewModel,
         ScreenToolGate, ScreenToolsPresentation, ScreenToolsViewModel, ShelfPresentation,
         ShelfViewModel, ShortcutsPresentation, ShortcutsViewModel, SnippetQuery,
-        SnippetsPresentation, SpeedTestPresentation, SpeedTestViewModel, UpdatesViewModel,
-        WhatsNewViewModel, WindowSwitcherPresentation, WindowSwitcherViewModel,
+        SnippetsPresentation, SpeedTestPresentation, SpeedTestViewModel, TurnOnViewModel,
+        UpdatesViewModel, WhatsNewViewModel, WindowSwitcherPresentation, WindowSwitcherViewModel,
     },
     whats_new::{self, Change},
 };

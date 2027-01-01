@@ -5,8 +5,8 @@ use std::{path::Path, rc::Rc};
 
 use kestrel::command_line::CommandLineAction;
 use kestrel::{
-    CloseAction, SettingsCommand, disable as disable_autostart, enable as enable_autostart,
-    export_file, import_file,
+    CloseAction, SettingsCommand, SwitcherMode, WindowSwitcherSetting,
+    disable as disable_autostart, enable as enable_autostart, export_file, import_file,
 };
 
 use super::{ApplicationController, ControllerOperation, ControllerState, persist};
@@ -18,6 +18,7 @@ pub(crate) fn dispatch(controller: &Rc<ApplicationController>, command: Settings
         SettingsCommand::SetAppearance(_) => "kestrel-appearance-change",
         SettingsCommand::SetCloseAction(_) => "kestrel-close-action-change",
         SettingsCommand::SetAutostart(_) => "kestrel-autostart-change",
+        SettingsCommand::SetWindowSwitcher(_) => "kestrel-window-switcher-setting",
         SettingsCommand::SetWhatsNew(_) => "kestrel-whats-new-change",
         SettingsCommand::MarkWhatsNewRead => "kestrel-whats-new-read",
         SettingsCommand::SetShortcut { .. } => "kestrel-shortcut-setting",
@@ -54,6 +55,39 @@ impl ControllerState {
                     if enabled { "enabled" } else { "disabled" }
                 ))
             }
+            SettingsCommand::SetWindowSwitcher(setting) => {
+                let mut candidate = self.configuration.clone();
+                let message = match setting {
+                    WindowSwitcherSetting::Mode(mode) => {
+                        candidate.window_switcher.mode = mode;
+                        match mode {
+                            SwitcherMode::Applications => {
+                                "Window switcher now opens one entry per application".to_owned()
+                            }
+                            SwitcherMode::AllWindows => {
+                                "Window switcher now opens every window".to_owned()
+                            }
+                        }
+                    }
+                    WindowSwitcherSetting::IncludeMinimized(include) => {
+                        candidate.window_switcher.include_minimized = include;
+                        if include {
+                            "Minimized windows are included in the window switcher".to_owned()
+                        } else {
+                            "Minimized windows are left out of the window switcher".to_owned()
+                        }
+                    }
+                    WindowSwitcherSetting::IncludeFullscreen(include) => {
+                        candidate.window_switcher.include_fullscreen = include;
+                        if include {
+                            "Fullscreen windows are included in the window switcher".to_owned()
+                        } else {
+                            "Fullscreen windows are left out of the window switcher".to_owned()
+                        }
+                    }
+                };
+                self.commit_configuration(candidate, config_path, message)
+            }
             SettingsCommand::SetWhatsNew(enabled) => {
                 let old = self.configuration.clone();
                 self.configuration.startup.whats_new = enabled;
@@ -86,6 +120,11 @@ impl ControllerState {
                                 .map(kestrel::shortcut_label)
                                 .unwrap_or_default(),
                             describe(&holder)
+                        ),
+                        kestrel_core::ShortcutEditError::Reserved { desktop_shortcut } => format!(
+                            "{desktop_shortcut} belongs to the desktop's own switcher, which keeps \
+                             Alt+Tab and Super+Tab; choose a free combination instead, such as \
+                             Ctrl+Alt+Tab or Super+W"
                         ),
                         kestrel_core::ShortcutEditError::Full => format!(
                             "At most {} shortcuts can be kept; remove one first",
