@@ -1,12 +1,22 @@
 //! Window switcher: presentation state.
 
-use kestrel_platform::windows::WindowHandle;
+use kestrel_core::WindowSwitcherSettings;
+use kestrel_platform::sandbox::SandboxReason;
+use kestrel_platform::windows::{WindowBackend, WindowHandle, WindowProviderUnavailable};
 use kestrel_services::window_switcher::{WindowSwitcherEntry, WindowSwitcherSnapshot};
+
+use super::TurnOnViewModel;
 
 /// Inputs for the window switcher view.
 pub(crate) struct WindowSwitcherPresentation<'a> {
     pub snapshot: &'a WindowSwitcherSnapshot,
     pub running: bool,
+    pub settings: WindowSwitcherSettings,
+    /// The active window provider, when the desktop exposes a window list.
+    pub backend: Option<WindowBackend>,
+    /// Why no window list is available, when the desktop exposes none.
+    pub unavailable: Option<WindowProviderUnavailable>,
+    pub sandboxed: bool,
 }
 
 pub const SWITCHER_HINT: &str =
@@ -14,6 +24,159 @@ pub const SWITCHER_HINT: &str =
 const LISTING_ONLY_HINT: &str =
     "Listing only: this compositor cannot activate windows · Escape closes";
 const EMPTY_HINT: &str = "No windows to switch between · Escape closes";
+/// How the floating switcher takes keys without a global grab.
+pub const KEYBOARD_MODEL: &str = "Cycling works while the switcher holds focus, Return or \
+    a click commits, Escape or losing focus cancels so a missed key release never leaves it \
+    open. Your desktop's own switcher keeps Alt+Tab and Super+Tab; bind a free shortcut on \
+    the Shortcuts page or with Copy command.";
+const NO_WINDOW_LIST: &str = "no window list exposed";
+const LISTING_ONLY: &str = "listing only — activation unavailable";
+
+/// One capability the window switcher reports on Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSwitcherCapabilityRowViewModel {
+    pub label: &'static str,
+    /// `Supported`, `Unavailable`, or `Not yet available`.
+    pub state: &'static str,
+    pub detail: String,
+}
+
+/// The active window provider and what it can do, for Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSwitcherCapabilityViewModel {
+    pub provider: String,
+    pub rows: Vec<WindowSwitcherCapabilityRowViewModel>,
+    pub keyboard_model: &'static str,
+    /// The Flatpak sandbox limit, named when the build runs in Flatpak.
+    pub flatpak_note: Option<String>,
+}
+
+impl Default for WindowSwitcherCapabilityViewModel {
+    fn default() -> Self {
+        Self::from_provider(None, None, false)
+    }
+}
+
+impl WindowSwitcherCapabilityViewModel {
+    pub(crate) fn from_provider(
+        backend: Option<WindowBackend>,
+        unavailable: Option<&WindowProviderUnavailable>,
+        sandboxed: bool,
+    ) -> Self {
+        let provider = match backend {
+            Some(backend) => backend.label().to_owned(),
+            None => "None — no window list exposed".to_owned(),
+        };
+        let no_window_list = || {
+            let mut detail = format!("This desktop has {NO_WINDOW_LIST}");
+            if let Some(unavailable) = unavailable {
+                let summary = unavailable.summary.trim();
+                let remediation = unavailable.remediation.trim();
+                if !summary.is_empty() {
+                    detail.push_str(&format!(": {summary}"));
+                }
+                if !remediation.is_empty() {
+                    detail.push(' ');
+                    detail.push_str(remediation);
+                } else if summary.is_empty() {
+                    detail.push('.');
+                }
+            } else {
+                detail.push('.');
+            }
+            if !detail.contains("GNOME") {
+                detail.push_str(
+                    " GNOME Shell exposes no window list to ordinary applications; use a \
+                     compositor with a window-list protocol or an X11 session.",
+                );
+            }
+            detail
+        };
+        let row = |label: &'static str, state: &'static str, detail: String| {
+            WindowSwitcherCapabilityRowViewModel {
+                label,
+                state,
+                detail,
+            }
+        };
+        let listed = match backend {
+            Some(backend) => row(
+                "List windows",
+                "Supported",
+                format!("{} lists open windows.", backend.label()),
+            ),
+            None => row("List windows", "Unavailable", no_window_list()),
+        };
+        let titles = match backend {
+            Some(backend) => row(
+                "Window titles",
+                "Supported",
+                format!("{} reports each open window's title.", backend.label()),
+            ),
+            None => row("Window titles", "Unavailable", no_window_list()),
+        };
+        let activate = match backend {
+            Some(backend) if backend.can_activate() => row(
+                "Activate",
+                "Supported",
+                format!("{} brings the selected window forward.", backend.label()),
+            ),
+            Some(_) => row("Activate", "Unavailable", LISTING_ONLY.to_owned()),
+            None => row("Activate", "Unavailable", no_window_list()),
+        };
+        let minimize = match backend {
+            Some(backend) if backend.can_minimize() => row(
+                "Minimize",
+                "Supported",
+                format!("{} can minimize a window.", backend.label()),
+            ),
+            Some(_) => row("Minimize", "Unavailable", LISTING_ONLY.to_owned()),
+            None => row("Minimize", "Unavailable", no_window_list()),
+        };
+        let restore = match backend {
+            Some(backend) if backend.can_restore_minimized() => row(
+                "Restore minimized",
+                "Supported",
+                "Choosing a minimized window restores it before raising it.".to_owned(),
+            ),
+            Some(_) => row("Restore minimized", "Unavailable", LISTING_ONLY.to_owned()),
+            None => row("Restore minimized", "Unavailable", no_window_list()),
+        };
+        let rows = vec![
+            listed,
+            titles,
+            activate,
+            minimize,
+            restore,
+            row(
+                "Close",
+                "Not yet available",
+                "Closing windows from the switcher is not yet available in this release."
+                    .to_owned(),
+            ),
+            row(
+                "Previews",
+                "Not yet available",
+                "Window previews are not yet available in this release.".to_owned(),
+            ),
+            row(
+                "Workspace and display filters",
+                "Not yet available",
+                "Workspace and display filters are not yet available in this release; no window \
+                 provider reports which workspace holds a window or which display shows it."
+                    .to_owned(),
+            ),
+        ];
+        let flatpak_note =
+            sandboxed.then(|| format!("Flatpak: {}.", SandboxReason::CommandSources.reason()));
+        Self {
+            provider,
+            rows,
+            keyboard_model: KEYBOARD_MODEL,
+            flatpak_note,
+        }
+    }
+}
 
 /// One row of the window switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +204,12 @@ pub struct WindowSwitcherViewModel {
     pub selected: Option<WindowHandle>,
     pub can_activate: bool,
     pub status: String,
+    /// The configured default mode and filters shown in Settings.
+    pub settings: WindowSwitcherSettings,
+    /// The active provider and what the switcher can do with it.
+    pub capability: WindowSwitcherCapabilityViewModel,
+    /// How to turn the feature on while it is off.
+    pub turn_on: Option<TurnOnViewModel>,
 }
 
 impl Default for WindowSwitcherViewModel {
@@ -54,6 +223,9 @@ impl Default for WindowSwitcherViewModel {
             status:
                 "The window switcher is not running. Enable windows.switcher in the Feature Hub."
                     .to_owned(),
+            settings: WindowSwitcherSettings::default(),
+            capability: WindowSwitcherCapabilityViewModel::default(),
+            turn_on: None,
         }
     }
 }
@@ -85,6 +257,13 @@ impl WindowSwitcherViewModel {
             selected: snapshot.selected,
             can_activate: snapshot.can_activate,
             status,
+            settings: presentation.settings,
+            capability: WindowSwitcherCapabilityViewModel::from_provider(
+                presentation.backend,
+                presentation.unavailable.as_ref(),
+                presentation.sandboxed,
+            ),
+            turn_on: None,
         }
     }
 }
@@ -133,13 +312,28 @@ fn window_switcher_entry(entry: &WindowSwitcherEntry) -> WindowSwitcherEntryView
 
 #[cfg(test)]
 mod tests {
-    use kestrel_platform::windows::WindowHandle;
+    use kestrel_core::{SwitcherMode, WindowSwitcherSettings};
+    use kestrel_platform::windows::{WindowBackend, WindowHandle, WindowProviderUnavailable};
     use kestrel_services::window_switcher::{WindowSwitcherEntry, WindowSwitcherSnapshot};
 
     use super::{
-        EMPTY_HINT, LISTING_ONLY_HINT, SWITCHER_HINT, WindowSwitcherPresentation,
-        WindowSwitcherViewModel,
+        EMPTY_HINT, KEYBOARD_MODEL, LISTING_ONLY_HINT, SWITCHER_HINT,
+        WindowSwitcherCapabilityViewModel, WindowSwitcherPresentation, WindowSwitcherViewModel,
     };
+
+    fn presentation<'a>(
+        snapshot: &'a WindowSwitcherSnapshot,
+        running: bool,
+    ) -> WindowSwitcherPresentation<'a> {
+        WindowSwitcherPresentation {
+            snapshot,
+            running,
+            settings: WindowSwitcherSettings::default(),
+            backend: Some(WindowBackend::CosmicToplevel),
+            unavailable: None,
+            sandboxed: false,
+        }
+    }
 
     fn entry(handle: u64, title: &str, app_id: Option<&str>, active: bool) -> WindowSwitcherEntry {
         WindowSwitcherEntry {
@@ -166,10 +360,7 @@ mod tests {
             status: None,
             ..Default::default()
         };
-        let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
-            snapshot: &snapshot,
-            running: true,
-        });
+        let model = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, true));
         assert_eq!(model.status, SWITCHER_HINT);
         assert_eq!(model.entries[0].app_label, "kitty");
         assert_eq!(model.entries[0].detail, "notes.txt · Active");
@@ -195,17 +386,11 @@ mod tests {
             status: None,
             ..Default::default()
         };
-        let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
-            snapshot: &snapshot,
-            running: true,
-        });
+        let model = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, true));
         assert_eq!(model.status, LISTING_ONLY_HINT);
 
         snapshot.status = Some("ext foreign toplevel list cannot activate windows".to_owned());
-        let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
-            snapshot: &snapshot,
-            running: true,
-        });
+        let model = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, true));
         assert_eq!(
             model.status,
             "ext foreign toplevel list cannot activate windows"
@@ -214,16 +399,10 @@ mod tests {
         snapshot.entries.clear();
         snapshot.status = None;
         snapshot.can_activate = true;
-        let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
-            snapshot: &snapshot,
-            running: true,
-        });
+        let model = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, true));
         assert_eq!(model.status, EMPTY_HINT);
 
-        let stopped = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
-            snapshot: &snapshot,
-            running: false,
-        });
+        let stopped = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, false));
         assert!(stopped.status.contains("not running"));
     }
 
@@ -241,10 +420,7 @@ mod tests {
             status: None,
             ..Default::default()
         };
-        let model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
-            snapshot: &snapshot,
-            running: true,
-        });
+        let model = WindowSwitcherViewModel::from_presentation(presentation(&snapshot, true));
         let row = &model.entries[0];
         assert_eq!(
             row.detail,
@@ -256,5 +432,126 @@ mod tests {
         );
         assert_eq!(row.window_count, 3);
         assert!(row.minimized && row.fullscreen);
+    }
+
+    fn row<'a>(
+        capability: &'a WindowSwitcherCapabilityViewModel,
+        label: &str,
+    ) -> &'a super::WindowSwitcherCapabilityRowViewModel {
+        capability
+            .rows
+            .iter()
+            .find(|row| row.label == label)
+            .expect("capability row")
+    }
+
+    #[test]
+    fn supported_providers_report_window_actions_and_unimplemented_rows() {
+        for backend in [
+            WindowBackend::CosmicToplevel,
+            WindowBackend::WlrForeignToplevel,
+            WindowBackend::X11Ewmh,
+        ] {
+            let capability =
+                WindowSwitcherCapabilityViewModel::from_provider(Some(backend), None, false);
+            assert_eq!(capability.provider, backend.label());
+            for label in [
+                "List windows",
+                "Window titles",
+                "Activate",
+                "Minimize",
+                "Restore minimized",
+            ] {
+                assert_eq!(
+                    row(&capability, label).state,
+                    "Supported",
+                    "{backend:?} {label}"
+                );
+            }
+            for label in ["Close", "Previews", "Workspace and display filters"] {
+                assert_eq!(
+                    row(&capability, label).state,
+                    "Not yet available",
+                    "{backend:?} {label}"
+                );
+            }
+            assert_eq!(capability.keyboard_model, KEYBOARD_MODEL);
+            assert!(capability.flatpak_note.is_none());
+        }
+    }
+
+    #[test]
+    fn the_ext_toplevel_list_reports_listing_only_activation_unavailable() {
+        let capability = WindowSwitcherCapabilityViewModel::from_provider(
+            Some(WindowBackend::ExtForeignToplevelList),
+            None,
+            false,
+        );
+        assert_eq!(capability.provider, "ext foreign toplevel list");
+        assert_eq!(row(&capability, "List windows").state, "Supported");
+        assert_eq!(row(&capability, "Window titles").state, "Supported");
+        for label in ["Activate", "Minimize", "Restore minimized"] {
+            let row = row(&capability, label);
+            assert_eq!(row.state, "Unavailable", "{label}");
+            assert_eq!(
+                row.detail, "listing only — activation unavailable",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unavailable_desktop_names_no_window_list_exposed_and_gnome() {
+        let unavailable = WindowProviderUnavailable {
+            summary: "No supported Wayland window-list global observed.".to_owned(),
+            remediation:
+                "GNOME Shell exposes no window list to ordinary applications; use a compositor \
+                 extension or X11 session."
+                    .to_owned(),
+        };
+        let capability =
+            WindowSwitcherCapabilityViewModel::from_provider(None, Some(&unavailable), false);
+        assert!(capability.provider.contains("no window list exposed"));
+        assert_eq!(capability.provider, "None — no window list exposed");
+        for label in [
+            "List windows",
+            "Window titles",
+            "Activate",
+            "Minimize",
+            "Restore minimized",
+        ] {
+            let row = row(&capability, label);
+            assert_eq!(row.state, "Unavailable", "{label}");
+            assert!(row.detail.contains("no window list exposed"), "{label}");
+            assert!(row.detail.contains("GNOME"), "{label}");
+        }
+        assert_eq!(row(&capability, "Close").state, "Not yet available");
+    }
+
+    #[test]
+    fn flatpak_names_the_sandbox_limit() {
+        let capability = WindowSwitcherCapabilityViewModel::from_provider(
+            Some(WindowBackend::WlrForeignToplevel),
+            None,
+            true,
+        );
+        let note = capability.flatpak_note.expect("Flatpak note");
+        assert!(note.starts_with("Flatpak:"));
+        assert!(note.contains("outside the sandbox are not visible"));
+    }
+
+    #[test]
+    fn settings_reach_the_view_model_for_the_settings_page() {
+        let snapshot = WindowSwitcherSnapshot::default();
+        let mut presentation = presentation(&snapshot, false);
+        presentation.settings = WindowSwitcherSettings {
+            mode: SwitcherMode::AllWindows,
+            include_minimized: false,
+            include_fullscreen: false,
+        };
+        let model = WindowSwitcherViewModel::from_presentation(presentation);
+        assert_eq!(model.settings.mode, SwitcherMode::AllWindows);
+        assert!(!model.settings.include_minimized);
+        assert!(!model.settings.include_fullscreen);
     }
 }

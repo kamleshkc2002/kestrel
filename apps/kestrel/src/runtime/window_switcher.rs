@@ -30,10 +30,43 @@ impl ApplicationRuntime {
     /// The current switcher state for presentation.
     pub fn window_switcher_view_model(&self) -> WindowSwitcherViewModel {
         let snapshot = self.window_switcher.snapshot();
-        WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
+        let registration = self
+            .registry
+            .registrations()
+            .find(|registration| registration.feature.id == WINDOW_SWITCHER_ID);
+        let capability = registration.map(|registration| &registration.capability);
+        let backend = capability.and_then(|report| {
+            report
+                .evidence
+                .iter()
+                .find(|item| item.key == "window_backend")
+                .and_then(|item| WindowBackend::from_evidence_value(&item.value))
+        });
+        let unavailable =
+            capability
+                .filter(|_| backend.is_none())
+                .map(|report| WindowProviderUnavailable {
+                    summary: report.summary.clone(),
+                    remediation: report.remediation.clone().unwrap_or_default(),
+                });
+        let mut model = WindowSwitcherViewModel::from_presentation(WindowSwitcherPresentation {
             snapshot: &snapshot,
             running: self.window_switcher_running(),
-        })
+            settings: self.window_switcher_settings,
+            backend,
+            unavailable,
+            sandboxed: kestrel_platform::sandbox::flatpak(),
+        });
+        model.turn_on = registration
+            .filter(|registration| !registration.enabled && registration.feature.configurable)
+            .map(|_| TurnOnViewModel {
+                title: "Window switcher is off".to_owned(),
+                feature_id: WINDOW_SWITCHER_ID.to_owned(),
+                description: "Turn it on here or in the Feature Hub to switch between open \
+                              windows."
+                    .to_owned(),
+            });
+        model
     }
 
     /// The owned snapshot; kept for runtime tests and callers that need handles.
@@ -415,6 +448,89 @@ mod tests {
             .expect("valid ID");
         runtime.apply_configuration(&neither).expect("applies");
         assert!(runtime.window_provider.is_none());
+    }
+
+    #[test]
+    fn the_capability_report_names_the_provider_and_off_feature_guidance() {
+        let configuration = enabled_configuration();
+        let (runtime, _) = runtime_with_provider(
+            &configuration,
+            WindowBackend::ExtForeignToplevelList,
+            vec![window(1, "Editor", true)],
+        );
+        let model = runtime.window_switcher_view_model();
+        assert_eq!(model.capability.provider, "ext foreign toplevel list");
+        let active = model
+            .capability
+            .rows
+            .iter()
+            .find(|row| row.label == "Activate")
+            .expect("Activate row");
+        assert_eq!(active.state, "Unavailable");
+        assert_eq!(active.detail, "listing only — activation unavailable");
+        assert!(
+            model.turn_on.is_none(),
+            "an enabled feature offers no turn-on row"
+        );
+
+        let off = ApplicationRuntime::new_with_window_access_for_tests(
+            &ApplicationConfiguration::default(),
+            WindowAccess {
+                probe: Arc::new(|| window_switcher_capability(Ok(WindowBackend::CosmicToplevel))),
+                discover: Arc::new(|| {
+                    Err(WindowProviderUnavailable {
+                        summary: "not discovered".to_owned(),
+                        remediation: "not discovered".to_owned(),
+                    })
+                }),
+            },
+        )
+        .expect("runtime builds");
+        let model = off.window_switcher_view_model();
+        assert!(!model.running);
+        assert!(
+            model.status.contains("Feature Hub"),
+            "off guidance points at the Feature Hub"
+        );
+        let turn_on = model.turn_on.expect("off feature offers Turn on");
+        assert_eq!(turn_on.feature_id, WINDOW_SWITCHER_ID);
+        assert_eq!(model.settings.mode, SwitcherMode::Applications);
+        assert_eq!(model.capability.provider, "COSMIC toplevel");
+    }
+
+    #[test]
+    fn losing_focus_cancels_the_switcher_without_activating_a_window() {
+        let configuration = enabled_configuration();
+        let windows = vec![
+            window(1, "Editor", true),
+            window(2, "Browser", false),
+            window(3, "Terminal", false),
+        ];
+        let (mut runtime, activated) =
+            runtime_with_provider(&configuration, WindowBackend::WlrForeignToplevel, windows);
+        runtime.start();
+        runtime.open_window_switcher().expect("opens");
+        runtime.move_window_switcher_selection(SwitcherDirection::Forward);
+        assert!(runtime.window_switcher_snapshot().open);
+
+        // Focus loss closes the surface, whose close request cancels the session.
+        runtime.cancel_window_switcher();
+
+        assert!(!runtime.window_switcher_snapshot().open);
+        assert!(
+            activated.lock().expect("activation list").is_empty(),
+            "cancelling on focus loss activates nothing"
+        );
+        assert_eq!(
+            runtime
+                .commit_window_switcher(None)
+                .expect("a closed session reports no selection"),
+            WindowSwitcherCommitOutcome::Failed
+        );
+        assert!(
+            activated.lock().expect("activation list").is_empty(),
+            "a late commit after focus loss is a no-op"
+        );
     }
 
     #[test]

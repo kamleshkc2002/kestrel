@@ -76,7 +76,7 @@ pub use snippets::{load_snippets, save_snippets, snippet_path};
 pub use status_notifier::{
     FEATURE_ID as STATUS_NOTIFIER_ID, StatusNotifierIntegration, TrayKeepAwake, TrayKeepAwakeSink,
     TrayReadout, TrayReadoutSink, TrayRecording, TrayRecordingSink, TrayShelf, TrayShelfSink,
-    TrayUpdate, TrayUpdateSink,
+    TraySwitcher, TraySwitcherSink, TrayUpdate, TrayUpdateSink,
 };
 pub use view_model::{
     ApplicationViewModel, AudioOutputViewModel, AudioStreamViewModel, AudioViewModel,
@@ -91,7 +91,8 @@ pub use view_model::{
     SetupViewModel, ShortcutsViewModel, SnippetDraft, SnippetDraftError, SnippetDraftField,
     SnippetDraftViewModel, SnippetsViewModel, SpeedTestViewModel, TurnOnViewModel, UpdateAction,
     UpdateInstallViewModel, UpdateOfferViewModel, UpdatePhaseViewModel, UpdatesViewModel,
-    WhatsNewSection, WhatsNewViewModel, WindowSwitcherEntryViewModel, WindowSwitcherViewModel,
+    WhatsNewSection, WhatsNewViewModel, WindowSwitcherCapabilityRowViewModel,
+    WindowSwitcherCapabilityViewModel, WindowSwitcherEntryViewModel, WindowSwitcherViewModel,
     output_icon, shortcut_label,
 };
 
@@ -123,6 +124,17 @@ pub enum WindowSwitcherCommand {
     Commit { handle: Option<WindowHandle> },
     /// Closes the switcher without switching.
     Cancel,
+}
+
+/// Editable window switcher preferences from Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSwitcherSetting {
+    /// The default listing mode for `windows.switcher`.
+    Mode(SwitcherMode),
+    /// Whether minimized windows stay listed.
+    IncludeMinimized(bool),
+    /// Whether fullscreen windows stay listed.
+    IncludeFullscreen(bool),
 }
 
 /// Command-bar provider switch.
@@ -542,6 +554,8 @@ pub enum FocusTarget {
     QuickPanel,
     /// The floating window switcher surface.
     WindowSwitcher,
+    /// The floating window switcher surface in all-windows mode.
+    WindowSwitcherAll,
     Clipboard,
     /// The Shelf page, where entries are listed.
     Shelf,
@@ -838,6 +852,8 @@ pub enum SettingsCommand {
     SetAppearance(AppearancePreference),
     SetCloseAction(CloseAction),
     SetAutostart(bool),
+    /// Changes a window switcher preference and saves it at once.
+    SetWindowSwitcher(WindowSwitcherSetting),
     /// Offer this release's notes on Overview after an update.
     SetWhatsNew(bool),
     /// The user opened this release's notes; record the version as seen.

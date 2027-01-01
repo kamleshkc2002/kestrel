@@ -313,7 +313,9 @@ fn main() -> glib::ExitCode {
                     }
                     if matches!(
                         action,
-                        CommandLineAction::OpenCommandBar | CommandLineAction::OpenWindowSwitcher
+                        CommandLineAction::OpenCommandBar
+                            | CommandLineAction::OpenWindowSwitcher
+                            | CommandLineAction::OpenWindowSwitcherAll
                     ) {
                         // The surface opens in its remediation state.
                         let _ = command_line_commands.try_send(action.to_command());

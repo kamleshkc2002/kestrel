@@ -7,26 +7,37 @@ use std::rc::Rc;
 
 use adw::{glib, prelude::*};
 use kestrel::command_line::CommandLineAction;
-use kestrel::{FocusTarget, WindowSwitcherCommand, WindowSwitcherCommitOutcome};
+use kestrel::{
+    ApplicationViewModel, FocusTarget, SwitcherMode, TraySwitcher, WindowSwitcherCommand,
+    WindowSwitcherCommitOutcome,
+};
 
 use super::{ApplicationController, present_with};
 use crate::window::FloatingSurface;
 
 impl ApplicationController {
-    /// Opens the floating switcher without raising the main window, or
-    /// refreshes it when it is already open.
-    pub(crate) fn open_window_switcher(self: &Rc<Self>, application: &adw::Application) {
+    /// Opens the floating switcher without raising the main window in `mode`,
+    /// or the configured default when `None`, and refreshes it when it is
+    /// already open.
+    pub(crate) fn open_window_switcher(
+        self: &Rc<Self>,
+        application: &adw::Application,
+        mode: Option<SwitcherMode>,
+    ) {
         let startup_id = self.activation_token.take();
-        let mut gate = self
-            .command_gate(CommandLineAction::OpenWindowSwitcher)
-            .map(|gate| gate.to_string());
+        let action = if mode == Some(SwitcherMode::AllWindows) {
+            CommandLineAction::OpenWindowSwitcherAll
+        } else {
+            CommandLineAction::OpenWindowSwitcher
+        };
+        let mut gate = self.command_gate(action).map(|gate| gate.to_string());
         let model = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if gate.is_none() {
-                if let Err(reason) = state.runtime.open_window_switcher() {
+                if let Err(reason) = state.runtime.open_window_switcher_in(mode) {
                     gate = Some(reason);
                 }
             } else {
@@ -103,6 +114,14 @@ impl ApplicationController {
         };
         self.floating.borrow_mut().take();
         window.close();
+    }
+
+    /// Pushes the window switcher tray items' availability, if the tray is open.
+    pub(crate) fn publish_tray_switcher(&self, view_model: &ApplicationViewModel) {
+        let Some(sink) = self.tray_switcher.borrow().clone() else {
+            return;
+        };
+        sink.publish(TraySwitcher::from_view_model(view_model));
     }
 }
 

@@ -152,7 +152,10 @@ pub use updates::{
 pub use url_cleanup::UrlCleanupViewModel;
 pub use whats_new::{WhatsNewSection, WhatsNewViewModel};
 pub(crate) use window_switcher::WindowSwitcherPresentation;
-pub use window_switcher::{WindowSwitcherEntryViewModel, WindowSwitcherViewModel};
+pub use window_switcher::{
+    WindowSwitcherCapabilityRowViewModel, WindowSwitcherCapabilityViewModel,
+    WindowSwitcherEntryViewModel, WindowSwitcherViewModel,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApplicationViewModel {

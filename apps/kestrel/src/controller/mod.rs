@@ -465,6 +465,7 @@ fn inline_command_operation(action: CommandLineAction) -> Option<ControllerOpera
         | CommandLineAction::OpenCommandBar
         | CommandLineAction::OpenQuickPanel
         | CommandLineAction::OpenWindowSwitcher
+        | CommandLineAction::OpenWindowSwitcherAll
         | CommandLineAction::QuickPaste
         | CommandLineAction::ScratchpadOpen
         | CommandLineAction::ShelfOpen
@@ -500,7 +501,7 @@ fn feature_focus_target(feature_id: &str) -> FocusTarget {
         kestrel::SCRATCHPAD_ID => FocusTarget::Scratchpad,
         kestrel_platform::file_actions::FEATURE_ID => FocusTarget::Shelf,
         kestrel_platform::global_shortcuts::FEATURE_ID => FocusTarget::Shortcuts,
-        kestrel::OVERLAY_ID => FocusTarget::Settings,
+        kestrel::OVERLAY_ID | kestrel::WINDOW_SWITCHER_ID => FocusTarget::Settings,
         _ => FocusTarget::FeatureHub,
     }
 }
@@ -754,6 +755,8 @@ pub(crate) struct ApplicationController {
     tray_update: RefCell<Option<kestrel::TrayUpdateSink>>,
     /// Pushes the Shelf item to the same tray.
     tray_shelf: RefCell<Option<kestrel::TrayShelfSink>>,
+    /// Pushes the window switcher items to the same tray.
+    tray_switcher: RefCell<Option<kestrel::TraySwitcherSink>>,
     /// Pushes the recording stop item and tooltip to the same tray.
     tray_recording: RefCell<Option<kestrel::TrayRecordingSink>>,
     /// One update check runs at a time; its result returns to this thread.
@@ -928,6 +931,11 @@ impl ApplicationController {
                 status_notifier
                     .as_ref()
                     .and_then(StatusNotifierIntegration::shelf_sink),
+            ),
+            tray_switcher: RefCell::new(
+                status_notifier
+                    .as_ref()
+                    .and_then(StatusNotifierIntegration::switcher_sink),
             ),
             tray_recording: RefCell::new(
                 status_notifier
@@ -1137,7 +1145,11 @@ impl ApplicationController {
             return;
         }
         if target == FocusTarget::WindowSwitcher {
-            self.open_window_switcher(application);
+            self.open_window_switcher(application, None);
+            return;
+        }
+        if target == FocusTarget::WindowSwitcherAll {
+            self.open_window_switcher(application, Some(kestrel::SwitcherMode::AllWindows));
             return;
         }
         if matches!(target, FocusTarget::CommandBar | FocusTarget::QuickPanel) {
@@ -1426,6 +1438,7 @@ impl ApplicationController {
         self.publish_tray_keep_awake(&view_model);
         self.publish_tray_update(&view_model);
         self.publish_tray_shelf(&view_model);
+        self.publish_tray_switcher(&view_model);
         self.publish_tray_recording(&view_model.recording);
         let window = self.window.borrow();
         let Some(view) = window.as_ref() else {
@@ -1450,6 +1463,7 @@ impl ApplicationController {
             let keep_awake = integration.keep_awake_sink();
             let update = integration.update_sink();
             let shelf = integration.shelf_sink();
+            let switcher = integration.switcher_sink();
             let recording = integration.recording_sink();
             if sink.is_none() {
                 log::warn!(
@@ -1461,6 +1475,7 @@ impl ApplicationController {
             *self.tray_keep_awake.borrow_mut() = keep_awake;
             *self.tray_update.borrow_mut() = update;
             *self.tray_shelf.borrow_mut() = shelf;
+            *self.tray_switcher.borrow_mut() = switcher;
             *self.tray_recording.borrow_mut() = recording;
             *self.status_notifier.borrow_mut() = Some(integration);
         } else if !wanted && present {
@@ -1474,6 +1489,7 @@ impl ApplicationController {
         let keep_awake = self.tray_keep_awake.borrow_mut().take();
         let update = self.tray_update.borrow_mut().take();
         let shelf = self.tray_shelf.borrow_mut().take();
+        let switcher = self.tray_switcher.borrow_mut().take();
         let recording = self.tray_recording.borrow_mut().take();
         let integration = self.status_notifier.borrow_mut().take();
         thread::Builder::new()
@@ -1485,6 +1501,7 @@ impl ApplicationController {
                 drop(keep_awake);
                 drop(update);
                 drop(shelf);
+                drop(switcher);
                 drop(recording);
                 drop(integration);
             })

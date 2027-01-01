@@ -4,6 +4,7 @@ mod media;
 mod panels;
 mod tools;
 mod url_cleanup;
+mod window_switcher;
 
 pub(super) use tools::SavedPinRows;
 
@@ -128,6 +129,11 @@ pub(super) fn build_settings_group(
             let (overlay, row) = add_overlay_group(view_model, commands, &mut filter_rows);
             extra_groups.push(overlay);
             accessory_row = row;
+            extra_groups.extend(window_switcher::add_window_switcher_groups(
+                view_model,
+                commands,
+                &mut filter_rows,
+            ));
             extra_groups.push(add_uninstall_group(window, commands, &mut filter_rows));
         }
     }
