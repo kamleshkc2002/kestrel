@@ -83,6 +83,11 @@ use kestrel_platform::{
         WindowProviderUnavailable, discover_window_provider, probe_window_backend,
     },
 };
+/// The shared window provider slot. Background refreshes clone the Arc so
+/// they can read the provider without holding the controller state lock;
+/// dropping replaces the slot so a stalled worker cannot block teardown.
+type WindowProviderSlot = Arc<Mutex<Option<Box<dyn WindowProvider>>>>;
+
 use kestrel_services::{
     FeatureRegistry, RegistryError, ServiceLifecycle, ServiceRegistration,
     alerts::{AlertEngine, AlertEvent, AlertPolicy},
@@ -312,7 +317,11 @@ pub struct ApplicationRuntime {
     command_scripts: Vec<kestrel_core::CommandScriptConfiguration>,
     command_max_results: usize,
     command_launcher: Option<ExternalLauncher>,
-    window_provider: Option<Box<dyn WindowProvider>>,
+    window_provider: WindowProviderSlot,
+    window_provider_backend: Option<WindowBackend>,
+    /// Bumped whenever the provider slot is replaced so a stale worker result
+    /// cannot touch a newer connection.
+    window_provider_generation: u64,
     window_provider_unavailable: Option<WindowProviderUnavailable>,
     window_provider_discovery:
         Arc<dyn Fn() -> Result<Box<dyn WindowProvider>, WindowProviderUnavailable> + Send + Sync>,
@@ -322,6 +331,11 @@ pub struct ApplicationRuntime {
     /// persisted, and the list is cleared when the switcher stops or the
     /// provider drops.
     last_known_windows: Vec<WindowInfo>,
+    /// Latest request id handed to a background switcher refresh.
+    window_switcher_request_counter: u64,
+    /// The request whose refresh may update the open switcher; clearing it
+    /// invalidates older in-flight refreshes.
+    window_switcher_refresh_request: Option<u64>,
     window_switcher: SwitcherSession,
     window_switcher_settings: kestrel_core::WindowSwitcherSettings,
     system_monitor: SystemMonitorService<ProcSysMonitor>,
@@ -810,11 +824,15 @@ impl ApplicationRuntime {
             command_scripts: configuration.command_bar.scripts.clone(),
             command_max_results,
             command_launcher,
-            window_provider: None,
+            window_provider: Arc::new(Mutex::new(None)),
+            window_provider_backend: None,
+            window_provider_generation: 0,
             window_provider_unavailable: None,
             window_provider_discovery,
             last_external_active: None,
             last_known_windows: Vec::new(),
+            window_switcher_request_counter: 0,
+            window_switcher_refresh_request: None,
             window_switcher: SwitcherSession::new(),
             window_switcher_settings: configuration.window_switcher,
             system_monitor: SystemMonitorService::new(
@@ -1200,16 +1218,16 @@ impl ApplicationRuntime {
                 ));
             }
             if feature.id == COMMAND_BAR_ID {
-                let windows = match &self.window_provider {
-                    Some(provider) => provider.backend().evidence_value(),
+                let windows = match self.window_provider_backend {
+                    Some(backend) => backend.evidence_value(),
                     None if self.window_provider_unavailable.is_some() => "unavailable",
                     None => "inactive",
                 };
                 line.push_str(&format!("\twindows={windows}"));
             }
             if feature.id == WINDOW_SWITCHER_ID {
-                let provider = match &self.window_provider {
-                    Some(provider) => provider.backend().evidence_value(),
+                let provider = match self.window_provider_backend {
+                    Some(backend) => backend.evidence_value(),
                     None if self.window_provider_unavailable.is_some() => "unavailable",
                     None => "inactive",
                 };
@@ -1321,9 +1339,8 @@ impl ApplicationRuntime {
                 file_roots: self.command_file_roots.len(),
                 scripts: self.command_scripts.len(),
                 windows_status: self
-                    .window_provider
-                    .as_ref()
-                    .map(|provider| provider.backend().label().to_owned())
+                    .window_provider_backend
+                    .map(|backend| backend.label().to_owned())
                     .or_else(|| {
                         self.window_provider_unavailable
                             .as_ref()
@@ -1514,24 +1531,52 @@ impl ApplicationRuntime {
     fn reconcile_window_provider(&mut self) {
         if !self.window_switcher_running() {
             self.window_switcher.cancel();
+            self.window_switcher_refresh_request = None;
             self.last_known_windows.clear();
         }
         let needed = self.window_switcher_running()
             || (self.command_bar_running() && self.command_providers.windows);
         if !needed {
-            self.window_provider = None;
             self.window_provider_unavailable = None;
-            self.window_switcher.reset_provider_history();
-            self.last_known_windows.clear();
+            self.drop_window_provider();
             return;
         }
-        if self.window_provider.is_some() || self.window_provider_unavailable.is_some() {
+        if self.window_provider_backend.is_some() || self.window_provider_unavailable.is_some() {
             return;
         }
         match (self.window_provider_discovery)() {
-            Ok(provider) => self.window_provider = Some(provider),
+            Ok(provider) => self.install_window_provider(provider),
             Err(unavailable) => self.window_provider_unavailable = Some(unavailable),
         }
+    }
+
+    fn install_window_provider(&mut self, provider: Box<dyn WindowProvider>) {
+        self.window_provider_backend = Some(provider.backend());
+        self.window_provider = Arc::new(Mutex::new(Some(provider)));
+        self.window_provider_generation = self.window_provider_generation.wrapping_add(1);
+        self.window_provider_unavailable = None;
+    }
+
+    /// Replaces the provider slot without locking the old slot, so a stalled
+    /// background refresh cannot delay teardown. The old worker's connection
+    /// generation no longer matches and its result is discarded.
+    fn drop_window_provider(&mut self) {
+        self.window_provider = Arc::new(Mutex::new(None));
+        self.window_provider_backend = None;
+        self.window_provider_generation = self.window_provider_generation.wrapping_add(1);
+        self.last_known_windows.clear();
+        self.window_switcher_refresh_request = None;
+        self.window_switcher.reset_provider_history();
+    }
+
+    fn disconnect_window_provider(&mut self, error: &WindowError) -> WindowProviderUnavailable {
+        self.drop_window_provider();
+        let unavailable = WindowProviderUnavailable {
+            summary: format!("The window list stopped responding: {error}"),
+            remediation: "Refresh capabilities to reconnect.".to_owned(),
+        };
+        self.window_provider_unavailable = Some(unavailable.clone());
+        unavailable
     }
 
     fn default_enabled(feature_id: &str) -> bool {
@@ -1657,7 +1702,10 @@ pub use processes::run_process_action;
 pub use snippets::SnippetSaveError;
 pub use window_decision::ApplicationWindowDecision;
 use window_decision::{decide_application_window_action, is_kestrel_window};
-pub use window_switcher::WindowSwitcherCommitOutcome;
+pub use window_switcher::{
+    WindowSwitcherCommitOutcome, WindowSwitcherOpen, WindowSwitcherRefresh,
+    WindowSwitcherRefreshApplied, WindowSwitcherRefreshOutcome,
+};
 
 #[cfg(test)]
 mod tests {

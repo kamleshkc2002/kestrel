@@ -547,24 +547,22 @@ impl ApplicationRuntime {
     /// Records the front window before the bar takes focus; compositors may
     /// stop reporting it as active while an overlay holds the keyboard.
     pub fn remember_front_window(&mut self) {
-        let windows = match self
-            .window_provider
-            .as_mut()
-            .map(|provider| provider.windows())
-        {
-            Some(Ok(windows)) => windows,
-            Some(Err(error)) => {
-                self.window_provider = None;
-                self.last_known_windows.clear();
-                self.window_switcher.reset_provider_history();
-                self.window_provider_unavailable =
-                    Some(kestrel_platform::windows::WindowProviderUnavailable {
-                        summary: format!("The window list stopped responding: {error}"),
-                        remediation: "Refresh capabilities to reconnect.".to_owned(),
-                    });
+        let windows = {
+            let mut slot = self
+                .window_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match slot.as_mut() {
+                Some(provider) => provider.windows(),
+                None => return,
+            }
+        };
+        let windows = match windows {
+            Ok(windows) => windows,
+            Err(error) => {
+                let _ = self.disconnect_window_provider(&error);
                 return;
             }
-            None => return,
         };
         if self.window_switcher_running() {
             self.last_known_windows = windows.clone();
@@ -579,24 +577,24 @@ impl ApplicationRuntime {
     }
 
     fn window_items(&mut self) -> Vec<CommandItem> {
-        let Some(provider) = self.window_provider.as_mut() else {
+        let Some(backend) = self.window_provider_backend else {
             return Vec::new();
         };
-        let backend = provider.backend();
-        let snapshot = match provider.windows() {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
+        let snapshot = {
+            let mut slot = self
+                .window_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.as_mut().map(|provider| provider.windows())
+        };
+        let snapshot = match snapshot {
+            Some(Ok(snapshot)) => snapshot,
+            Some(Err(error)) => {
                 // The connection is not reused; a capability refresh reconnects.
-                self.window_provider = None;
-                self.last_known_windows.clear();
-                self.window_switcher.reset_provider_history();
-                self.window_provider_unavailable =
-                    Some(kestrel_platform::windows::WindowProviderUnavailable {
-                        summary: format!("The window list stopped responding: {error}"),
-                        remediation: "Refresh capabilities to reconnect.".to_owned(),
-                    });
+                let _ = self.disconnect_window_provider(&error);
                 return Vec::new();
             }
+            None => return Vec::new(),
         };
         if self.window_switcher_running() {
             self.last_known_windows = snapshot.clone();
@@ -752,8 +750,11 @@ impl ApplicationRuntime {
 
     pub fn activate_command_window(&mut self, handle: u64) -> Result<(), String> {
         self.require_command_bar()?;
-        let provider = self
+        let mut slot = self
             .window_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let provider = slot
             .as_mut()
             .ok_or_else(|| "window provider is unavailable".to_owned())?;
         let backend = provider.backend();
@@ -793,11 +794,14 @@ impl ApplicationRuntime {
             .cloned()
             .ok_or_else(|| format!("application {index} is no longer available"))?;
         // Without a readable window list the application is simply launched.
-        let snapshot = match self
-            .window_provider
-            .as_mut()
-            .map(|provider| provider.windows())
-        {
+        let provider_result = {
+            let mut slot = self
+                .window_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.as_mut().map(|provider| provider.windows())
+        };
+        let snapshot = match provider_result {
             Some(Ok(snapshot)) => {
                 if self.window_switcher_running() {
                     self.last_known_windows = snapshot.clone();
@@ -805,14 +809,7 @@ impl ApplicationRuntime {
                 snapshot
             }
             Some(Err(error)) => {
-                self.window_provider = None;
-                self.last_known_windows.clear();
-                self.window_switcher.reset_provider_history();
-                self.window_provider_unavailable =
-                    Some(kestrel_platform::windows::WindowProviderUnavailable {
-                        summary: format!("The window list stopped responding: {error}"),
-                        remediation: "Refresh capabilities to reconnect.".to_owned(),
-                    });
+                let _ = self.disconnect_window_provider(&error);
                 Vec::new()
             }
             None => Vec::new(),
@@ -830,9 +827,15 @@ impl ApplicationRuntime {
         }
         let decision =
             decide_application_window_action(&external, self.last_external_active, &application);
-        let provider = self.window_provider.as_mut();
-        match (decision, provider) {
-            (ApplicationWindowDecision::Hide(handle), Some(provider)) => {
+        match decision {
+            ApplicationWindowDecision::Hide(handle) if self.window_provider_backend.is_some() => {
+                let mut slot = self
+                    .window_provider
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let provider = slot
+                    .as_mut()
+                    .ok_or_else(|| "window provider is unavailable".to_owned())?;
                 if !provider.backend().can_minimize() {
                     return Err(format!(
                         "{} cannot minimize windows",
@@ -843,7 +846,16 @@ impl ApplicationRuntime {
                     .minimize(handle)
                     .map_err(|error| error.to_string())?;
             }
-            (ApplicationWindowDecision::Restore(handle), Some(provider)) => {
+            ApplicationWindowDecision::Restore(handle)
+                if self.window_provider_backend.is_some() =>
+            {
+                let mut slot = self
+                    .window_provider
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let provider = slot
+                    .as_mut()
+                    .ok_or_else(|| "window provider is unavailable".to_owned())?;
                 provider
                     .activate(handle)
                     .map_err(|error| error.to_string())?;

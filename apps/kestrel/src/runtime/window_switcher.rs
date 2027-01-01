@@ -9,6 +9,78 @@ use kestrel_services::window_switcher::{
     SwitcherAvailability, SwitcherCommit, SwitcherDirection, SwitcherMode, SwitcherOptions,
 };
 
+/// Result of trying to open the switcher from the already-known list.
+pub enum WindowSwitcherOpen {
+    /// The switcher opened from memory; run the refresh off the controller thread.
+    Cached(WindowSwitcherRefresh),
+    /// Nothing is cached yet; the caller must use the synchronous open path.
+    Uncached,
+}
+
+/// A refresh of the switcher's window list, safe to run on a worker thread.
+///
+/// It carries a clone of the shared provider slot and the connection
+/// generation it belongs to; it never touches controller state.
+pub struct WindowSwitcherRefresh {
+    request: u64,
+    connection: u64,
+    backend: WindowBackend,
+    options: SwitcherOptions,
+    availability: SwitcherAvailability,
+    provider: Arc<Mutex<Option<Box<dyn WindowProvider>>>>,
+}
+
+impl WindowSwitcherRefresh {
+    /// Reads the provider's current window list. Blocks only on the provider
+    /// slot, never on the controller state mutex.
+    pub fn run(self) -> WindowSwitcherRefreshOutcome {
+        let result = {
+            let mut slot = self
+                .provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match slot.as_mut() {
+                Some(provider) => provider.windows(),
+                None => Err(WindowError {
+                    kind: WindowErrorKind::Disconnected,
+                    message: "window provider is unavailable".to_owned(),
+                }),
+            }
+        };
+        WindowSwitcherRefreshOutcome {
+            request: self.request,
+            connection: self.connection,
+            backend: self.backend,
+            options: self.options,
+            availability: self.availability,
+            result,
+        }
+    }
+}
+
+/// The finished provider read returned to the controller thread.
+pub struct WindowSwitcherRefreshOutcome {
+    request: u64,
+    connection: u64,
+    backend: WindowBackend,
+    options: SwitcherOptions,
+    availability: SwitcherAvailability,
+    result: Result<Vec<WindowInfo>, WindowError>,
+}
+
+/// What applying a finished refresh did to the runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowSwitcherRefreshApplied {
+    /// The open switcher now shows the refreshed list.
+    Updated,
+    /// The provider failed but the already-open cached list stays visible.
+    FailedKeepingKnownList,
+    /// The provider failed with no cached list; the switcher is closed.
+    Failed(String),
+    /// The result was stale or belonged to another provider connection.
+    Stale,
+}
+
 /// What a commit did, so the controller knows whether to close the surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowSwitcherCommitOutcome {
@@ -82,27 +154,158 @@ impl ApplicationRuntime {
         self.open_window_switcher_in(None)
     }
 
-    /// Opens the switcher in `mode`, or the configured default when `None`.
-    pub fn open_window_switcher_in(&mut self, mode: Option<SwitcherMode>) -> Result<(), String> {
+    /// Opens the switcher immediately from the list already held in memory.
+    ///
+    /// Returns [`WindowSwitcherOpen::Cached`] with a refresh to run off the
+    /// controller thread when a known list exists, and
+    /// [`WindowSwitcherOpen::Uncached`] when the caller must use the
+    /// synchronous path. Errors match the synchronous open's unavailable and
+    /// stopped cases and never open an empty switcher.
+    pub fn open_window_switcher_from_cache(
+        &mut self,
+        mode: Option<SwitcherMode>,
+    ) -> Result<WindowSwitcherOpen, String> {
         if !self.window_switcher_running() {
-            self.window_switcher.cancel();
-            self.last_known_windows.clear();
+            self.cancel_window_switcher();
             return Err(
                 "the window switcher is not running; enable windows.switcher in the Feature Hub"
                     .to_owned(),
             );
         }
-        let backend = match self.window_provider.as_ref() {
-            Some(provider) => provider.backend(),
-            None => {
-                let reason = self
-                    .window_provider_unavailable
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "window provider is unavailable".to_owned());
-                self.window_switcher.cancel();
-                return Err(reason);
+        let Some(backend) = self.window_provider_backend else {
+            let reason = self
+                .window_provider_unavailable
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "window provider is unavailable".to_owned());
+            self.window_switcher.cancel();
+            self.window_switcher_refresh_request = None;
+            return Err(reason);
+        };
+        if self.last_known_windows.is_empty() {
+            return Ok(WindowSwitcherOpen::Uncached);
+        }
+        let settings = self.window_switcher_settings;
+        let options = SwitcherOptions {
+            mode: mode.unwrap_or(settings.mode),
+            include_minimized: settings.include_minimized,
+            include_fullscreen: settings.include_fullscreen,
+        };
+        let availability = switcher_availability(backend);
+        let external = external_windows(&self.last_known_windows);
+        self.window_switcher
+            .open(&external, options, availability.clone());
+        if !availability.can_activate {
+            self.window_switcher
+                .set_status(Some(format!("{} cannot activate windows", backend.label())));
+        }
+        self.window_switcher_request_counter = self.window_switcher_request_counter.wrapping_add(1);
+        let request = self.window_switcher_request_counter;
+        self.window_switcher_refresh_request = Some(request);
+        let provider = Arc::clone(&self.window_provider);
+        log::debug!(
+            target: "windows.switcher",
+            "opened from the known list with {} entries in {:?} mode",
+            self.window_switcher.snapshot().entries.len(),
+            options.mode
+        );
+        Ok(WindowSwitcherOpen::Cached(WindowSwitcherRefresh {
+            request,
+            connection: self.window_provider_generation,
+            backend,
+            options,
+            availability,
+            provider,
+        }))
+    }
+
+    /// Applies a worker's refresh result on the controller thread.
+    pub fn apply_window_switcher_refresh(
+        &mut self,
+        outcome: WindowSwitcherRefreshOutcome,
+    ) -> WindowSwitcherRefreshApplied {
+        let current_request = self.window_switcher_refresh_request == Some(outcome.request);
+        let same_connection = self.window_provider_generation == outcome.connection
+            && self.window_provider_backend == Some(outcome.backend);
+        match outcome.result {
+            Ok(windows) => {
+                if !self.window_switcher_running() || !same_connection {
+                    return WindowSwitcherRefreshApplied::Stale;
+                }
+                if !current_request {
+                    if outcome.request == self.window_switcher_request_counter {
+                        self.last_known_windows = windows;
+                    }
+                    return WindowSwitcherRefreshApplied::Stale;
+                }
+                self.window_switcher_refresh_request = None;
+                self.last_known_windows = windows.clone();
+                self.record_window_focus(&windows);
+                let external = external_windows(&windows);
+                let can_activate = outcome.availability.can_activate;
+                self.window_switcher
+                    .open(&external, outcome.options, outcome.availability);
+                if !self.window_switcher.snapshot().can_activate {
+                    self.window_switcher.set_status(Some(format!(
+                        "{} cannot activate windows",
+                        outcome.backend.label()
+                    )));
+                }
+                log::debug!(
+                    target: "windows.switcher",
+                    "refreshed with {} entries in {:?} mode (activation {})",
+                    self.window_switcher.snapshot().entries.len(),
+                    outcome.options.mode,
+                    if can_activate {
+                        "supported"
+                    } else {
+                        "unsupported"
+                    }
+                );
+                WindowSwitcherRefreshApplied::Updated
             }
+            Err(error) => {
+                if !current_request {
+                    return WindowSwitcherRefreshApplied::Stale;
+                }
+                let unavailable = self.disconnect_window_provider(&error);
+                if self.window_switcher.is_open()
+                    && !self.window_switcher.snapshot().entries.is_empty()
+                {
+                    self.window_switcher
+                        .set_status(Some(unavailable.to_string()));
+                    log::warn!(
+                        target: "windows.switcher",
+                        "window list refresh failed; keeping the known list open"
+                    );
+                    WindowSwitcherRefreshApplied::FailedKeepingKnownList
+                } else {
+                    self.window_switcher.cancel();
+                    WindowSwitcherRefreshApplied::Failed(unavailable.to_string())
+                }
+            }
+        }
+    }
+
+    /// Opens the switcher in `mode`, or the configured default when `None`,
+    /// reading the provider synchronously. Used when nothing is cached yet.
+    pub fn open_window_switcher_in(&mut self, mode: Option<SwitcherMode>) -> Result<(), String> {
+        if !self.window_switcher_running() {
+            self.cancel_window_switcher();
+            return Err(
+                "the window switcher is not running; enable windows.switcher in the Feature Hub"
+                    .to_owned(),
+            );
+        }
+        let Some(backend) = self.window_provider_backend else {
+            let reason = self
+                .window_provider_unavailable
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "window provider is unavailable".to_owned());
+            self.window_switcher.cancel();
+            self.window_switcher_refresh_request = None;
+            return Err(reason);
         };
         let settings = self.window_switcher_settings;
         let options = SwitcherOptions {
@@ -110,78 +313,64 @@ impl ApplicationRuntime {
             include_minimized: settings.include_minimized,
             include_fullscreen: settings.include_fullscreen,
         };
-        let availability = SwitcherAvailability {
-            can_activate: backend.can_activate(),
-            can_restore_minimized: backend.can_restore_minimized(),
-            workspace_filter_unavailable: filter_unavailable_reason(
-                backend,
-                backend.supports_workspace_filter(),
-                "which workspace a window is on",
-            ),
-            display_filter_unavailable: filter_unavailable_reason(
-                backend,
-                backend.supports_display_filter(),
-                "which display holds a window",
-            ),
-        };
+        let availability = switcher_availability(backend);
         let can_activate = availability.can_activate;
         let known = self.last_known_windows.clone();
-        // Show the already-known list before asking the provider again, so a
-        // slow or failing refresh never empties the switcher.
         if !known.is_empty() {
             let external = external_windows(&known);
             self.window_switcher
                 .open(&external, options, availability.clone());
         }
-        let windows = match self
-            .window_provider
-            .as_mut()
-            .map(|provider| provider.windows())
-        {
-            Some(Ok(windows)) => windows,
-            Some(Err(error)) => {
-                // The connection is not reused; a capability refresh reconnects.
-                self.window_provider = None;
-                self.last_known_windows.clear();
-                self.window_switcher.reset_provider_history();
-                let unavailable = WindowProviderUnavailable {
-                    summary: format!("The window list stopped responding: {error}"),
-                    remediation: "Refresh capabilities to reconnect.".to_owned(),
-                };
-                self.window_provider_unavailable = Some(unavailable.clone());
+        let windows = {
+            let mut slot = self
+                .window_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match slot.as_mut() {
+                Some(provider) => provider.windows(),
+                None => Err(WindowError {
+                    kind: WindowErrorKind::Disconnected,
+                    message: "window provider is unavailable".to_owned(),
+                }),
+            }
+        };
+        self.window_switcher_request_counter = self.window_switcher_request_counter.wrapping_add(1);
+        match windows {
+            Ok(windows) => {
+                self.window_switcher_refresh_request = None;
+                self.last_known_windows = windows.clone();
+                self.record_window_focus(&windows);
+                let external = external_windows(&windows);
+                self.window_switcher.open(&external, options, availability);
+                if !can_activate {
+                    self.window_switcher
+                        .set_status(Some(format!("{} cannot activate windows", backend.label())));
+                }
+                log::debug!(
+                    target: "windows.switcher",
+                    "opened with {} entries in {:?} mode (activation {})",
+                    self.window_switcher.snapshot().entries.len(),
+                    options.mode,
+                    if can_activate { "supported" } else { "unsupported" }
+                );
+                Ok(())
+            }
+            Err(error) => {
+                let unavailable = self.disconnect_window_provider(&error);
                 if !known.is_empty() {
-                    let message = unavailable.to_string();
-                    self.window_switcher.set_status(Some(message));
+                    self.window_switcher
+                        .set_status(Some(unavailable.to_string()));
                     log::warn!(
                         target: "windows.switcher",
                         "window list refresh failed; keeping the known list open"
                     );
-                    return Ok(());
+                    Ok(())
+                } else {
+                    self.window_switcher.cancel();
+                    Err(unavailable.to_string())
                 }
-                self.window_switcher.cancel();
-                return Err(unavailable.to_string());
             }
-            None => {
-                self.window_switcher.cancel();
-                return Err("window provider is unavailable".to_owned());
-            }
-        };
-        self.last_known_windows = windows.clone();
-        self.record_window_focus(&windows);
-        let external = external_windows(&windows);
-        self.window_switcher.open(&external, options, availability);
-        if !can_activate {
-            self.window_switcher
-                .set_status(Some(format!("{} cannot activate windows", backend.label())));
         }
-        log::debug!(
-            target: "windows.switcher",
-            "opened with {} entries in {:?} mode (activation {})",
-            self.window_switcher.snapshot().entries.len(),
-            options.mode,
-            if can_activate { "supported" } else { "unsupported" }
-        );
-        Ok(())
     }
 
     /// Remembers newly reported provider focus sequences for ordering lists.
@@ -219,10 +408,7 @@ impl ApplicationRuntime {
         if let Some(handle) = handle {
             self.window_switcher.select(handle);
         }
-        let backend = self
-            .window_provider
-            .as_ref()
-            .map(|provider| provider.backend());
+        let backend = self.window_provider_backend;
         let entries = self.window_switcher.snapshot().entries;
         match self.window_switcher.commit() {
             SwitcherCommit::None => {
@@ -242,12 +428,16 @@ impl ApplicationRuntime {
                     .iter()
                     .find(|entry| entry.handle == handle)
                     .and_then(|entry| entry.app_id.clone());
-                let result = self
-                    .window_provider
-                    .as_mut()
-                    .map(|provider| provider.activate(handle));
+                let result = {
+                    let mut slot = self
+                        .window_provider
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    slot.as_mut().map(|provider| provider.activate(handle))
+                };
                 match result {
                     Some(Ok(())) => {
+                        self.window_switcher_refresh_request = None;
                         self.window_switcher.record_focus(handle, app_id.as_deref());
                         log::debug!(target: "windows.switcher", "activated the selected window");
                         Ok(WindowSwitcherCommitOutcome::Activated)
@@ -283,13 +473,14 @@ impl ApplicationRuntime {
         if self.window_switcher.is_open() {
             log::debug!(target: "windows.switcher", "closed without switching");
         }
+        self.window_switcher_refresh_request = None;
         self.window_switcher.cancel();
     }
 
     /// Test-only: whether the shared window provider is currently held.
     #[cfg(test)]
     pub(crate) fn window_provider_active(&self) -> bool {
-        self.window_provider.is_some()
+        self.window_provider_backend.is_some()
     }
 
     /// Test-only: how many windows the in-memory list holds.
@@ -307,6 +498,23 @@ fn external_windows(windows: &[WindowInfo]) -> Vec<WindowInfo> {
         .collect()
 }
 
+fn switcher_availability(backend: WindowBackend) -> SwitcherAvailability {
+    SwitcherAvailability {
+        can_activate: backend.can_activate(),
+        can_restore_minimized: backend.can_restore_minimized(),
+        workspace_filter_unavailable: filter_unavailable_reason(
+            backend,
+            backend.supports_workspace_filter(),
+            "which workspace a window is on",
+        ),
+        display_filter_unavailable: filter_unavailable_reason(
+            backend,
+            backend.supports_display_filter(),
+            "which display holds a window",
+        ),
+    }
+}
+
 fn filter_unavailable_reason(
     backend: WindowBackend,
     supported: bool,
@@ -317,9 +525,13 @@ fn filter_unavailable_reason(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
     };
 
     use kestrel_core::{CapabilityReport, CapabilityStatus};
@@ -334,6 +546,163 @@ mod tests {
     use crate::runtime::{WINDOW_SWITCHER_ID, WindowAccess};
 
     type RecordedHandles = Arc<Mutex<Vec<WindowHandle>>>;
+
+    struct ProviderControl {
+        windows: Mutex<Vec<WindowInfo>>,
+        fail: AtomicBool,
+        block_next: AtomicBool,
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    impl ProviderControl {
+        fn new(windows: Vec<WindowInfo>) -> Self {
+            Self {
+                windows: Mutex::new(windows),
+                fail: AtomicBool::new(false),
+                block_next: AtomicBool::new(false),
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        fn arm_block(&self) {
+            self.block_next.store(true, Ordering::SeqCst);
+        }
+
+        fn wait_entered(&self) {
+            let (lock, cvar) = &self.entered;
+            let mut entered = lock.lock().expect("entered lock");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "the provider was not called");
+                let (guard, timeout) = cvar.wait_timeout(entered, remaining).expect("entered wait");
+                entered = guard;
+                assert!(
+                    !timeout.timed_out() || *entered,
+                    "timed out waiting for the blocked provider"
+                );
+            }
+            *entered = false;
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &self.release;
+            *lock.lock().expect("release lock") = true;
+            cvar.notify_all();
+        }
+
+        fn set_windows(&self, windows: Vec<WindowInfo>) {
+            *self.windows.lock().expect("windows lock") = windows;
+        }
+
+        fn set_fail(&self, fail: bool) {
+            self.fail.store(fail, Ordering::SeqCst);
+        }
+    }
+
+    struct ControlledProvider {
+        control: Arc<ProviderControl>,
+        activated: RecordedHandles,
+    }
+
+    impl WindowProvider for ControlledProvider {
+        fn backend(&self) -> WindowBackend {
+            WindowBackend::WlrForeignToplevel
+        }
+
+        fn windows(&mut self) -> Result<Vec<WindowInfo>, WindowError> {
+            if self.control.block_next.swap(false, Ordering::SeqCst) {
+                {
+                    let (lock, cvar) = &self.control.entered;
+                    *lock.lock().expect("entered lock") = true;
+                    cvar.notify_all();
+                }
+                {
+                    let (lock, cvar) = &self.control.release;
+                    let mut released = lock.lock().expect("release lock");
+                    while !*released {
+                        released = cvar.wait(released).expect("release wait");
+                    }
+                    *released = false;
+                }
+            }
+            if self.control.fail.load(Ordering::SeqCst) {
+                return Err(WindowError {
+                    kind: WindowErrorKind::Disconnected,
+                    message: "the compositor connection closed".to_owned(),
+                });
+            }
+            Ok(self.control.windows.lock().expect("windows lock").clone())
+        }
+
+        fn active_app_id(&mut self) -> Result<Option<String>, WindowError> {
+            Ok(self
+                .control
+                .windows
+                .lock()
+                .expect("windows lock")
+                .iter()
+                .find(|window| window.active)
+                .and_then(|window| window.app_id.clone()))
+        }
+
+        fn activate(&mut self, window: WindowHandle) -> Result<(), WindowError> {
+            self.activated.lock().expect("activation list").push(window);
+            Ok(())
+        }
+
+        fn minimize(&mut self, _window: WindowHandle) -> Result<(), WindowError> {
+            Err(WindowError {
+                kind: WindowErrorKind::Unsupported,
+                message: "minimizing is not tested".to_owned(),
+            })
+        }
+    }
+
+    fn runtime_with_controlled_provider(
+        configuration: &ApplicationConfiguration,
+        windows: Vec<WindowInfo>,
+    ) -> (ApplicationRuntime, Arc<ProviderControl>) {
+        let control = Arc::new(ProviderControl::new(windows));
+        let discovery_control = Arc::clone(&control);
+        let access = WindowAccess {
+            probe: Arc::new(|| window_switcher_capability(Ok(WindowBackend::WlrForeignToplevel))),
+            discover: Arc::new(move || {
+                Ok(Box::new(ControlledProvider {
+                    control: Arc::clone(&discovery_control),
+                    activated: Arc::new(Mutex::new(Vec::new())),
+                }) as Box<dyn WindowProvider>)
+            }),
+        };
+        (
+            ApplicationRuntime::new_with_window_access_for_tests(configuration, access)
+                .expect("runtime builds"),
+            control,
+        )
+    }
+
+    fn preload_cache(runtime: &mut ApplicationRuntime, mode: Option<SwitcherMode>) {
+        runtime
+            .open_window_switcher_in(mode)
+            .expect("the provider preloads the cache");
+        runtime.cancel_window_switcher();
+        assert!(!runtime.last_known_windows.is_empty());
+    }
+
+    fn open_cached(
+        runtime: &mut ApplicationRuntime,
+        mode: Option<SwitcherMode>,
+    ) -> WindowSwitcherRefresh {
+        match runtime
+            .open_window_switcher_from_cache(mode)
+            .expect("cached open succeeds")
+        {
+            WindowSwitcherOpen::Cached(refresh) => refresh,
+            WindowSwitcherOpen::Uncached => panic!("expected a cached open"),
+        }
+    }
 
     struct FakeProvider {
         backend: WindowBackend,
@@ -494,7 +863,7 @@ mod tests {
         runtime.start();
         assert!(runtime.window_switcher_running());
         assert!(
-            runtime.window_provider.is_some(),
+            runtime.window_provider_active(),
             "the switcher starts the shared window provider"
         );
 
@@ -504,7 +873,7 @@ mod tests {
             .expect("valid ID");
         runtime.apply_configuration(&disabled).expect("applies");
         assert!(
-            runtime.window_provider.is_none(),
+            !runtime.window_provider_active(),
             "with the command bar off too, the provider is dropped"
         );
 
@@ -517,7 +886,7 @@ mod tests {
         runtime.apply_configuration(&both).expect("applies");
         assert!(runtime.command_bar_running());
         assert!(runtime.window_switcher_running());
-        assert!(runtime.window_provider.is_some());
+        assert!(runtime.window_provider_active());
 
         let mut bar_only = both.clone();
         bar_only
@@ -525,7 +894,7 @@ mod tests {
             .expect("valid ID");
         runtime.apply_configuration(&bar_only).expect("applies");
         assert!(
-            runtime.window_provider.is_some(),
+            runtime.window_provider_active(),
             "the command bar's window results keep the provider while the switcher is off"
         );
 
@@ -534,7 +903,7 @@ mod tests {
             .set_feature_enabled(COMMAND_BAR_ID, false)
             .expect("valid ID");
         runtime.apply_configuration(&neither).expect("applies");
-        assert!(runtime.window_provider.is_none());
+        assert!(!runtime.window_provider_active());
     }
 
     #[test]
@@ -1156,5 +1525,274 @@ mod tests {
         assert_eq!(snapshot.options.mode, SwitcherMode::AllWindows);
         assert!(!snapshot.options.include_minimized);
         assert!(!snapshot.options.include_fullscreen);
+    }
+
+    #[test]
+    fn cached_open_is_instant_while_the_provider_is_blocked_and_refresh_updates_the_list() {
+        let configuration = enabled_configuration();
+        let (mut runtime, control) = runtime_with_controlled_provider(
+            &configuration,
+            vec![window(1, "Editor", true), window(2, "Browser", false)],
+        );
+        runtime.start();
+        preload_cache(&mut runtime, Some(SwitcherMode::AllWindows));
+        assert_eq!(runtime.last_known_windows_count(), 2);
+
+        control.arm_block();
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let snapshot = runtime.window_switcher_snapshot();
+        assert!(snapshot.open);
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.selected, Some(WindowHandle(1)));
+        assert_eq!(
+            runtime.window_switcher_view_model().entries.len(),
+            2,
+            "the cached list renders while the provider is blocked"
+        );
+
+        let worker = thread::spawn(move || refresh.run());
+        control.wait_entered();
+        assert!(
+            runtime.move_window_switcher_selection(SwitcherDirection::Forward),
+            "selection moves while the refresh blocks"
+        );
+        assert_eq!(
+            runtime.window_switcher_snapshot().selected,
+            Some(WindowHandle(2))
+        );
+        assert_eq!(runtime.window_switcher_snapshot().entries.len(), 2);
+
+        control.set_windows(vec![
+            window(1, "Editor", true),
+            window(2, "Browser", false),
+            window(3, "Terminal", false),
+        ]);
+        control.release();
+        let outcome = worker.join().expect("the refresh worker joins");
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(outcome),
+            WindowSwitcherRefreshApplied::Updated
+        );
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| entry.handle.0)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            snapshot.selected,
+            Some(WindowHandle(2)),
+            "the valid selection survives the refresh"
+        );
+        assert_eq!(runtime.last_known_windows_count(), 3);
+    }
+
+    #[test]
+    fn blocked_refresh_failure_keeps_the_cached_list_with_a_stopped_status() {
+        let configuration = enabled_configuration();
+        let mut first = window(1, "Editor", true);
+        first.focus_sequence = Some(1);
+        let (mut runtime, control) = runtime_with_controlled_provider(
+            &configuration,
+            vec![first, window(2, "Browser", false)],
+        );
+        runtime.start();
+        preload_cache(&mut runtime, Some(SwitcherMode::AllWindows));
+        assert!(
+            !runtime.window_switcher.focus_history().is_empty(),
+            "the preload recorded focus history"
+        );
+
+        control.set_fail(true);
+        control.arm_block();
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let worker = thread::spawn(move || refresh.run());
+        control.wait_entered();
+        control.release();
+        let outcome = worker.join().expect("the refresh worker joins");
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(outcome),
+            WindowSwitcherRefreshApplied::FailedKeepingKnownList
+        );
+        let snapshot = runtime.window_switcher_snapshot();
+        assert!(snapshot.open, "the cached list stays open on failure");
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.selected, Some(WindowHandle(1)));
+        assert!(
+            snapshot
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("stopped responding")),
+            "{:?}",
+            snapshot.status
+        );
+        assert_eq!(runtime.last_known_windows_count(), 0);
+        assert!(!runtime.window_provider_active());
+        assert!(
+            runtime.window_switcher.focus_history().is_empty(),
+            "the dropped provider resets focus history"
+        );
+        runtime.cancel_window_switcher();
+        assert!(!runtime.window_switcher_snapshot().open);
+    }
+
+    #[test]
+    fn closing_while_a_refresh_is_in_flight_discards_it_and_reopening_shows_fresh_data() {
+        let configuration = enabled_configuration();
+        let (mut runtime, control) = runtime_with_controlled_provider(
+            &configuration,
+            vec![window(1, "Editor", true), window(2, "Browser", false)],
+        );
+        runtime.start();
+        preload_cache(&mut runtime, Some(SwitcherMode::AllWindows));
+
+        control.arm_block();
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let worker = thread::spawn(move || refresh.run());
+        control.wait_entered();
+        runtime.cancel_window_switcher();
+        assert!(!runtime.window_switcher_snapshot().open);
+
+        control.set_windows(vec![
+            window(1, "Editor", true),
+            window(2, "Browser", false),
+            window(3, "Terminal", false),
+        ]);
+        control.release();
+        let outcome = worker.join().expect("the refresh worker joins");
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(outcome),
+            WindowSwitcherRefreshApplied::Stale
+        );
+        assert!(
+            !runtime.window_switcher_snapshot().open,
+            "a stale refresh never reopens the closed switcher"
+        );
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            3,
+            "a closed switcher still accepts the fresh known list"
+        );
+
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let snapshot = runtime.window_switcher_snapshot();
+        assert!(snapshot.open);
+        assert_eq!(snapshot.entries.len(), 3);
+        drop(refresh);
+        runtime.cancel_window_switcher();
+    }
+
+    #[test]
+    fn disabling_the_switcher_while_a_refresh_is_in_flight_does_not_block_or_reopen() {
+        let configuration = enabled_configuration();
+        let (mut runtime, control) = runtime_with_controlled_provider(
+            &configuration,
+            vec![window(1, "Editor", true), window(2, "Browser", false)],
+        );
+        runtime.start();
+        preload_cache(&mut runtime, Some(SwitcherMode::AllWindows));
+
+        control.arm_block();
+        let refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let worker = thread::spawn(move || refresh.run());
+        control.wait_entered();
+
+        let mut disabled = configuration.clone();
+        disabled
+            .set_feature_enabled(WINDOW_SWITCHER_ID, false)
+            .expect("valid ID");
+        runtime.apply_configuration(&disabled).expect("applies");
+        assert!(!runtime.window_switcher_running());
+        assert!(!runtime.window_switcher_snapshot().open);
+        assert_eq!(runtime.last_known_windows_count(), 0);
+        assert!(!runtime.window_provider_active());
+
+        control.release();
+        let outcome = worker.join().expect("the refresh worker joins");
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(outcome),
+            WindowSwitcherRefreshApplied::Stale
+        );
+        assert!(!runtime.window_switcher_snapshot().open);
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            0,
+            "a stale refresh never refills the cache while the feature is off"
+        );
+    }
+
+    #[test]
+    fn a_stale_refresh_from_an_older_mode_does_not_overwrite_a_newer_open() {
+        let configuration = enabled_configuration();
+        let mut first = window(1, "Editor", true);
+        first.app_id = Some("org.example.Editor".to_owned());
+        let mut second = window(2, "Editor notes", false);
+        second.app_id = Some("org.example.Editor".to_owned());
+        let (mut runtime, control) = runtime_with_controlled_provider(
+            &configuration,
+            vec![first, second, window(3, "Browser", false)],
+        );
+        runtime.start();
+        preload_cache(&mut runtime, Some(SwitcherMode::AllWindows));
+
+        control.arm_block();
+        let old_refresh = open_cached(&mut runtime, Some(SwitcherMode::Applications));
+        assert_eq!(
+            runtime.window_switcher_snapshot().entries.len(),
+            2,
+            "applications mode groups the two editor windows"
+        );
+        let old_worker = thread::spawn(move || old_refresh.run());
+        control.wait_entered();
+
+        let new_refresh = open_cached(&mut runtime, Some(SwitcherMode::AllWindows));
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(snapshot.mode, SwitcherMode::AllWindows);
+        assert_eq!(snapshot.entries.len(), 3);
+
+        control.set_windows(vec![
+            window(1, "Editor", true),
+            window(2, "Editor notes", false),
+            window(3, "Browser", false),
+            window(4, "Terminal", false),
+            window(5, "Files", false),
+        ]);
+        let new_worker = thread::spawn(move || new_refresh.run());
+        control.release();
+        let old_outcome = old_worker.join().expect("the old refresh joins");
+        let new_outcome = new_worker.join().expect("the new refresh joins");
+
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(old_outcome),
+            WindowSwitcherRefreshApplied::Stale
+        );
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(
+            snapshot.mode,
+            SwitcherMode::AllWindows,
+            "the stale refresh keeps the newer mode"
+        );
+        assert_eq!(
+            snapshot.entries.len(),
+            3,
+            "the stale refresh does not replace the newer cached list"
+        );
+        assert_eq!(
+            runtime.last_known_windows_count(),
+            3,
+            "the stale refresh does not replace the newer cache"
+        );
+
+        assert_eq!(
+            runtime.apply_window_switcher_refresh(new_outcome),
+            WindowSwitcherRefreshApplied::Updated
+        );
+        let snapshot = runtime.window_switcher_snapshot();
+        assert_eq!(snapshot.mode, SwitcherMode::AllWindows);
+        assert_eq!(snapshot.entries.len(), 5);
+        assert_eq!(runtime.last_known_windows_count(), 5);
     }
 }

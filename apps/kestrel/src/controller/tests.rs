@@ -45,6 +45,7 @@ fn controller_with_runtime(
 ) {
     let (commands, _command_receiver) = async_channel::unbounded();
     let (tick_results, tick_receiver) = async_channel::unbounded();
+    let (window_switcher_results, _window_switcher_receiver) = async_channel::unbounded();
     let (update_results, _update_receiver) = async_channel::unbounded();
     let (update_install_results, update_install_receiver) = async_channel::unbounded();
     let controller = ApplicationController::new(
@@ -56,6 +57,7 @@ fn controller_with_runtime(
             offer_setup: false,
             refresh_results,
             tick_results,
+            window_switcher_results,
             update_results,
             update_install_results,
             update_install_receiver,
